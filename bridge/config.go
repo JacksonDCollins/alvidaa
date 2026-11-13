@@ -9,10 +9,10 @@ import (
 // Config mirrors server/config.json. Unknown fields are ignored so a Pi
 // config can be copied over without breaking the daemon.
 type Config struct {
-	Hidden     []string          `json:"hidden"`
-	Rename     map[string]string `json:"rename"`
-	Inputs     map[string]Input  `json:"inputs"`
-	Only       []string          `json:"only"`
+	Hidden []string          `json:"hidden"`
+	Rename map[string]string `json:"rename"`
+	Inputs map[string]Input  `json:"inputs"`
+	Only   []string          `json:"only"`
 	// Favorites are app names kept on the launcher's main view. Everything
 	// else stays behind the Apps tile. Names match the TV's applist.
 	Favorites  []string          `json:"favorites"`
@@ -28,8 +28,8 @@ type Input struct {
 	// Per-input visual identity (issue #34): BG is a wallpaper path and Logo
 	// an image path, both launcher-dir-relative URLs ("/next/assets/…") so
 	// they work offline. Empty means the page keeps its fallbacks.
-	BG    string `json:"bg"`
-	Logo  string `json:"logo"`
+	BG   string `json:"bg"`
+	Logo string `json:"logo"`
 }
 
 type Shortcut struct {
