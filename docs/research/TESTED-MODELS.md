@@ -57,6 +57,7 @@ builds.
 | 65UR9S | ? | MT9655 (32-bit ARM userland) | U09.0 (from the 09.60 firmware generation; not read from the device) | V0000.09.60V.Q0618 | untested | Chromium 111 "WebViewer/7.0.15" (Cobalt, aarch64 UA) | untested | achieved | unit owner |
 | 43E7HQ (internal 43A56FEVS) | FR (EU) | MTK9602 (armv7l) | U09.09 (build family; Hisense_GetOSVersion not read) | V0000.09.09G.P0930 | ? | Chromium 111 (Linux armv7l) | untested | achieved | [@AlexBsrd](https://github.com/AlexBsrd) |
 | 85U75LEVS (serial type 85U7LE) | EU_B (RUS) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | U09.61 | V0000.09.61B.Q0704 (EU_B) | ? | Chromium 111 "odin" (Browser/8.3.2, aarch64 UA) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
+| 55U77SL (internal 55U73SEVS_26, serial type 55U7SE) | EU_B (RUS) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | U09.60 | V0000.09.60B.Q0516 | ? | Chromium 111 "odin" (armv7l; UA PageReader/5.2.1) | untested | achieved | [@Malifer1](https://github.com/Malifer1) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit
@@ -245,6 +246,10 @@ never hand-edit between the markers.
 - `file_bridge_traversal` **open** — hiutils.fileRead traverses with a one-element array path (['../proc/uptime'] read); bare-string paths are rejected 'invalid path'.
 - `file_bridge_write` **open** — basic/fetcher fetchFile wrote markers, sw2.js, and installer.ipk as uid 314 (ret:true 'download finished') to /APPS and tv.vidaa.jsservice.basic/CHA/functions/fetch/; direct hiutils.fileWrite was not probed.
 - `root` **achieved** — fetcher.fetchFile -> superwatch 83/82 -> vendor opkg postinst as uid 0 (CapEff 0000003fffffffff); patched static ARMv7 musl Dropbear 2022.83 key-only on :22 with PTY; boot-persistent via re_sshd serviceList autostart (verified across /sbin/reboot on 2026-11-27, SSH back ~45-50 s after boot).
+
+**55U77SL (internal 55U73SEVS_26, serial type 55U7SE) — V0000.09.60B.Q0516**
+- `native_home` **working** — Free My TV (75U8QTUK port) component swap into the CHB operation-ui app.js (byte-identical to 65A85QEVS / 09.60A); rendering + cold-boot survival verified.
+- `root` **achieved** — Fetcher (basic/fetcher fetchFile, uid 314) → superwatch 83/82 → opkg postinst uid 0 (CapEff 0000003fffffffff) → key-only static ARMv7 Dropbear 2022.83 on :8008. Boot persistence via re_sshd serviceList autostart (re-arms ~30s after cold boot, verified across two cold boots).
 <!-- INVENTORY_DETAIL:END -->
 
 ## Community reports awaiting details

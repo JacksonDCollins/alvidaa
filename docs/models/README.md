@@ -60,6 +60,7 @@ in the TV's system information and compare it character by character.
 New guides start from [_TEMPLATE.md](_TEMPLATE.md), which carries the
 fingerprint, the evidence labels and the required *What this guide includes
 and leaves out* section.
+| `55U77SL` | `V0000.09.60B.Q0516` (VIDAA `U09.60`, EU_B (RUS)) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | TODO: root method | TODO: persistence | [README](55U77SL/V0000.09.60B.Q0516/README.md) · [EVIDENCE](55U77SL/V0000.09.60B.Q0516/EVIDENCE.md) · [MODDING](55U77SL/V0000.09.60B.Q0516/MODDING.md) |
 
 This table is hand-maintained; the [tested-model matrix](../../README.md#tested-models)
 is generated from `inventory.json` and wins if the two disagree. `scripts/check.sh`
