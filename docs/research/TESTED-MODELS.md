@@ -57,6 +57,7 @@ builds.
 | 65UR9S | ? | MT9655 (32-bit ARM userland) | U09.0 (from the 09.60 firmware generation; not read from the device) | V0000.09.60V.Q0618 | untested | Chromium 111 "WebViewer/7.0.15" (Cobalt, aarch64 UA) | untested | achieved | unit owner |
 | 43E7HQ (internal 43A56FEVS) | FR (EU) | MTK9602 (armv7l) | U09.09 (build family; Hisense_GetOSVersion not read) | V0000.09.09G.P0930 | ? | Chromium 111 (Linux armv7l) | untested | achieved | [@AlexBsrd](https://github.com/AlexBsrd) |
 | 85U75LEVS (serial type 85U7LE) | EU_B (RUS) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | U09.61 | V0000.09.61B.Q0704 (EU_B) | ? | Chromium 111 "odin" (Browser/8.3.2, aarch64 UA) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
+| 55U61KEVS | EU_A (DNK) | MTK9618 | U07.50 | V0000.07.50T.N1222 | ? | Chromium 100.0.4896.127 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit
@@ -245,6 +246,12 @@ never hand-edit between the markers.
 - `file_bridge_traversal` **open** — hiutils.fileRead traverses with a one-element array path (['../proc/uptime'] read); bare-string paths are rejected 'invalid path'.
 - `file_bridge_write` **open** — basic/fetcher fetchFile wrote markers, sw2.js, and installer.ipk as uid 314 (ret:true 'download finished') to /APPS and tv.vidaa.jsservice.basic/CHA/functions/fetch/; direct hiutils.fileWrite was not probed.
 - `root` **achieved** — fetcher.fetchFile -> superwatch 83/82 -> vendor opkg postinst as uid 0 (CapEff 0000003fffffffff); patched static ARMv7 musl Dropbear 2022.83 key-only on :22 with PTY; boot-persistent via re_sshd serviceList autostart (verified across /sbin/reboot on 2026-11-27, SSH back ~45-50 s after boot).
+
+**55U61KEVS — V0000.07.50T.N1222**
+- `pairing` **working** — RemoteNow pairing and the MQTT control lane were exercised on 2026-11-28; not required by this chain.
+- `file_bridge_write` **open** — fileWrite mode 6 (base /APPS) works with the writedata key and ../ traversal; there is no mkdir/list/symlink API.
+- `identity_gate` **n-a** — serviceManager.checkIdentifier() returns true unconditionally; no appconfig/503 gate on this build.
+- `root` **achieved** — Verified uid 0 with CapEff 0000003fffffffff; key-only Dropbear 2022.83 on 8008; PTY; 8008 ACCEPT in INPUT + FIREWALL_IN_EULAON; boot-persistent across a cold boot.
 <!-- INVENTORY_DETAIL:END -->
 
 ## Community reports awaiting details
