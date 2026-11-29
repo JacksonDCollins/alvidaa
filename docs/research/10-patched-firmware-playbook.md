@@ -29,7 +29,7 @@
 | V0000.09.01O.P0814 (32A35HUV, CAN) | MTK9602 | open | open | untested | untested | achieved | [@EmoFa](https://github.com/EmoFa) |
 | V0000.06.12X.N1212 (50A7HAU (internal 50A6GA), AU (Australia)) | MTK9602 | untested | untested | untested | untested | untested | [@gonzule](https://github.com/gonzule) |
 | V0000.09.61B.Q0704 (55E75LEVS, EU_A (BIH)) | MTK9618 (mt5879; aarch64 kernel, armhf userland) | open | open | untested | untested | achieved | [@mustafaGlobal](https://github.com/mustafaGlobal) |
-| V0000.09.62C.Q0924 (55U61KEVS; 75E86GAVS (retail 75U8KQTUK); 75E7KQ Pro, EU_A (DEU); EU_A (HUN); AT/EU) | MTK9618 (aarch64 kernel, armhf userland) | open | open | untested | untested | achieved | [@miramaki](https://github.com/miramaki), [@jaypaulb](https://github.com/jaypaulb), [@JustSchwendi](https://github.com/JustSchwendi) |
+| V0000.09.62C.Q0924 (55U61KEVS; 75E86GAVS (retail 75U8KQTUK); 75E7KQ Pro; 65U6KE, EU_A (DEU); EU_A (HUN); AT/EU) | MTK9618 (aarch64 kernel, armhf userland) | open | open | untested | untested | achieved | [@miramaki](https://github.com/miramaki), [@jaypaulb](https://github.com/jaypaulb), [@JustSchwendi](https://github.com/JustSchwendi), [@phaltmea](https://github.com/phaltmea) |
 | V0000.09.09C.P0930 (43A6K (internal 43A53FEVS_0011), EU_A (SSDP region 0)) | MTK9602 (DevKit platform MTK9602_EU_A; armv7l) | open | open | untested | untested | achieved | [@Hlushok](https://github.com/Hlushok) |
 | V0000.09.09H.P0930 (65C350LE (Toshiba-branded), ?) | ? | untested | untested | untested | untested | untested | [@VaheSaroyan](https://github.com/VaheSaroyan) |
 | V0000.09.62N.Q0923 (50U7DSE (internal 50U73SEVS_01, serial type 50U7SE), EU_A (DEU)) | MTK9618 (mt16587/mt5879; aarch64 kernel, armhf userland) | open | gated | working | untested | achieved | [@roelven](https://github.com/roelven) |
@@ -265,6 +265,15 @@ New techniques worth stealing for other lanes: the in-process ISC bypass
 (permission checks vanish for anything running inside phoenix), the PFM/eval
 boot primitive (Hisense's own debug framework left in production firmware),
 and a wrapper-as-binary pattern that makes boot-time services fully logged.
+
+## IPv4 OTA filtering on 65U6KE
+
+The owner reported that a FRITZ!OS per-device domain blacklist failed to stop
+an OTA connection on V0000.09.62C.Q0924. The firmware's DoH configuration is
+consistent with that result. A TV-side hostname rule counted OTA traffic
+during an IPv4 test and reappeared after a cold boot. UDP coverage depended
+on the tested address and IPv6 coverage was untested. See the
+[network findings](../models/65U6KE/V0000.09.62C.Q0924/findings/01-sni-ota-freeze.md).
 
 ## Evidence
 
