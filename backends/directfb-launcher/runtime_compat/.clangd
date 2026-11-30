@@ -1,0 +1,2 @@
+CompileFlags:
+  Add: [-std=c++11, -I/home/jackson/alvidaa-bigscreen-archive-20261113-133021/private-builds/arm-runtime/sources/gcc-15.3.0/libstdc++-v3/libsupc++]

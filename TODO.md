@@ -108,6 +108,11 @@ without a device observation stays labelled as a claim.
 
 ## Later
 
+- [ ] **DirectFB launcher future wants** live in
+      [`backends/directfb-launcher/FUTURE-WANTS.md`](backends/directfb-launcher/FUTURE-WANTS.md):
+      a C++ root helper to replace the Node (`phoenix`) supervisor,
+      hardware-accelerated rendering, a QML front-end evaluation, a boot-time
+      install, and removal of the superseded JavaScript UI.
 - [ ] **CODEOWNERS + a written definition of "verified".** Path ownership so
       regulars can merge their own model's docs; a short statement of what
       evidence clears the "verified" bar so reviewers are not re-litigating it.

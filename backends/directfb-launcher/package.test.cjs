@@ -1,0 +1,27 @@
+'use strict';
+const test=require('node:test');const assert=require('node:assert/strict');const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');
+const {packageRuntime}=require('./package.cjs');const {verifyPackage}=require('./verify_package.cjs');
+const ROOT=path.resolve(__dirname,'../..');const hash=b=>crypto.createHash('sha256').update(b).digest('hex');
+test('offline package pins its exact files and plan, rejects tampering, and contains only controller/runtime payload',t=>{
+ const base=fs.mkdtempSync(path.join(ROOT,'firmware/directfb-package-test-'));t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+ const build=path.join(base,'build');fs.mkdirSync(build);const app=Buffer.from('host fixture, not executable'),loader=Buffer.from('masked helper fixture');
+ fs.writeFileSync(path.join(build,'alvidaa-directfb-launcher'),app);fs.writeFileSync(path.join(build,'loader-exec'),loader);
+ fs.writeFileSync(path.join(build,'manifest.json'),JSON.stringify({status:'cross-built-not-TV-tested',sha256:hash(app),launcher:{sha256:hash(loader)},inputs:{}}));
+ const expected=Object.fromEntries(['home','bootstrap','startgui','secureExec','renderer','directfb','fusion','wm','direct','configuration','preferences'].map(k=>[k,'a'.repeat(64)]));
+ const nodeFile=path.join(base,'phoenix');fs.writeFileSync(nodeFile,'native node fixture');
+ const baseline=path.join(base,'baseline.json');fs.writeFileSync(baseline,JSON.stringify({assets:[{path:'/lib/libc.so.6',sha256:'b'.repeat(64)},{path:'/cached/node',sha256:hash(fs.readFileSync(nodeFile))}],binaries:{phoenix:'/cached/node'},expected}));
+ const privateOut=path.join(base,'private-node');packageRuntime(build,baseline,privateOut,'/dev/shm/alvidaa-directfb-0123456789ac',nodeFile);
+ const privateManifest=hash(fs.readFileSync(path.join(privateOut,'manifest.json')));verifyPackage(privateOut,privateManifest);
+ const privatePlan=JSON.parse(fs.readFileSync(path.join(privateOut,'plan.json')));assert.equal(privatePlan.phoenix,'/dev/shm/alvidaa-directfb-0123456789ac/bin/phoenix');assert.ok(!privatePlan.assets.some(a=>a.path.startsWith('/opt/pkgs/')));
+ fs.appendFileSync(nodeFile,'tampered');assert.throws(()=>packageRuntime(build,baseline,path.join(base,'bad-node'),'/tmp/alvidaa-directfb-0123456789ad',nodeFile));
+ const out=path.join(base,'bundle');const receipt=packageRuntime(build,baseline,out,'/tmp/alvidaa-directfb-0123456789ab');const manifestHash=hash(fs.readFileSync(path.join(out,'manifest.json')));
+ const verified=verifyPackage(out,manifestHash);assert.equal(verified.liveReadiness,false);assert.equal(verified.files,receipt.files.length);
+ assert.ok(receipt.files.some(f=>f.relative.endsWith('/cli.cjs')));assert.ok(receipt.files.some(f=>f.relative.endsWith('/verify_package.cjs')));
+ assert.ok(!receipt.files.some(f=>/node_modules|\.test\.cjs/.test(f.relative)));
+ const unknown=path.join(out,'payload/unknown');fs.writeFileSync(unknown,'no');assert.throws(()=>verifyPackage(out,manifestHash),/unknown staged/);fs.unlinkSync(unknown);
+ const file=path.join(out,'payload/bin/alvidaa-directfb-launcher');fs.chmodSync(file,0o700);fs.writeFileSync(file,Buffer.alloc(app.length));fs.chmodSync(file,0o500);assert.throws(()=>verifyPackage(out,manifestHash),/payload changed/);
+ fs.chmodSync(file,0o700);fs.writeFileSync(file,app);fs.chmodSync(file,0o500);assert.equal(verifyPackage(out,manifestHash).files,receipt.files.length);
+ fs.appendFileSync(path.join(out,'plan.json'),' ');assert.throws(()=>verifyPackage(out,manifestHash),/plan changed/);
+ assert.throws(()=>packageRuntime(build,baseline,out,'/tmp/alvidaa-directfb-0123456789ab'),/fresh/);
+ assert.throws(()=>packageRuntime(build,baseline,path.join(base,'other'),'/tmp/../APPS'),/match/);
+});

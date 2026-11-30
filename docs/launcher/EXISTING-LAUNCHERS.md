@@ -115,19 +115,6 @@ control, Home routing and lifecycle management outside Cobalt. That reopens
 problems our working native module already avoids. Better for an external
 HTPC/Pi than this firmware.
 
-### 5. KDE Plasma Bigscreen — complete TV desktop, not a small launcher port
-
-- [Official project](https://plasma-bigscreen.org/)
-- [Source](https://invent.kde.org/plasma/plasma-bigscreen)
-- [Inspected mirror](https://github.com/KDE/plasma-bigscreen), `3ce7d9e`
-  (2026-11-05).
-- Mixed GPL/LGPL and asset licenses, recorded per file and under LICENSES.
-
-A Wayland TV desktop with Qt/KDE/Plasma dependencies, remote input, settings
-and applications. It is a whole desktop environment for HTPCs/SBCs, not
-something we can load into the TV's existing Home engine. Not recommended
-for this native-module approach.
-
 ## Other results worth excluding explicitly
 
 - [Borealis](https://github.com/Alogus/Borealis), inspected `024ea5b`:

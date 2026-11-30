@@ -27,3 +27,5 @@ tools/u7q/web/server.log
 
 # tools/audio build output (probe binary + pulled libasound)
 tools/audio/dist/
+/backends/directfb-launcher/alvidaa/README.md
+.pi-fable/

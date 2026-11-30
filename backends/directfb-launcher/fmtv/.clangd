@@ -1,0 +1,2 @@
+CompileFlags:
+  Add: [-D_POSIX_C_SOURCE=200809L, -I/usr/include/freetype2, -I/usr/include/harfbuzz]

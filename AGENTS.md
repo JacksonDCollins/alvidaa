@@ -23,6 +23,10 @@ Two lanes share one TV:
   The hook keeps a rolling backup (`/var/local/otaTest.v1.bak`); check
   `/var/local` state before overwriting — another agent session may be
   working the same TV. Check `git log` too.
+- **No reboot-based TV test resets.** This includes watchdog and error fallbacks.
+  Use identity-checked process stop/restart and ordinary removal of owned temporary
+  mounts. If cleanup fails, report it rather than resetting TV power. Do not claim
+  Wake-on-LAN caused recovery when the owner pressed Power concurrently.
 - **One MQTT server per TV.** The paired client identity is shared; two
   servers kick each other off the broker.
 - **Keys and tokens never leave `server/keys/`** (gitignored). LAN IPs in

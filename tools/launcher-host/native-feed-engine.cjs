@@ -55,13 +55,40 @@ function createEngine(options){
       const id=setTimeout(()=>{timers.delete(id);if(!stopped)callback();},delay);timers.add(id);return id;
     },clearTimeout:id=>{clearTimeout(id);timers.delete(id);}};
   vm.createContext(sandbox);
-  const code=[sources['i18n.js'],sources['strings.js'],sources['zones.js'],'window.ZONES=ZONES;',dataSource(sources['data.js']),
+  let strings=sources['strings.js'],data=dataSource(sources['data.js']),localePrelude='';
+  if(options.nativeLocale){
+    const adapter=require('../../backends/directfb-launcher/fmtv/locale-native.cjs');
+    localePrelude=adapter.prelude(options.nativeLocale);strings=adapter.adaptStrings(strings);
+    data=adapter.replaceOne(data,'v.toLocaleString(I18N.locale(), {minimumFractionDigits: digits, maximumFractionDigits: digits})','NativeLocale.number(v, digits, I18N.locale())');
+  }
+  const code=[localePrelude,sources['i18n.js'],strings,sources['zones.js'],'window.ZONES=ZONES;',data,
     'I18N.set(Prefs.language());'].join('\n');
   new vm.Script(code,{filename:'pinned-free-my-tv-data.js'}).runInContext(sandbox,{timeout:3000});
   sandbox.Data.setApps(apps);
   sandbox.Data.onChange(changed);
   return {
     refresh(){if(!stopped)sandbox.Data.refresh();},
+    setPreferences(prefs){
+      if(!prefs||typeof prefs!=='object'||Buffer.byteLength(JSON.stringify(prefs))>16384)throw new Error('Invalid feed preferences');
+      for(const key of ['language','temperature','theme','weather','quotes','coins'])if(Object.hasOwn(prefs,key))sandbox.Prefs.set(key,prefs[key]);
+      sandbox.I18N.set(sandbox.Prefs.language());
+      if(!stopped)sandbox.Data.settingsChanged();
+    },
+    // Read-only native presentation. Reuse upstream formatting and selection;
+    // never expose an executable launch payload or the private TMDB credential.
+    presentation(){
+      const d=sandbox.Data,w=d.weather;
+      const card=p=>({id:String(p.id),title:String(p.title||'').slice(0,240),meta:String(p.meta||'').slice(0,500),
+        appId:d.appFor(p.app)?.id||null,imageUrl:/^\/[A-Za-z0-9_-]+\.(jpg|png)$/.test(p.backdrop||'')?d.image(p.backdrop):null});
+      const picks={Explore:Array.from(d.picks(null),card),Movies:Array.from(d.picks('movie'),card),Shows:Array.from(d.picks('tv'),card)};
+      return {picks,showcase:Array.from(d.showcase(),card),city:d.city,currency:d.currency,
+        sunrise:w?.sunrise,sunset:w?.sunset,error:d.recsError(),
+        weather:w?{temperature:d.degrees(w.temp),condition:d.condition(w.code,w.isDay),symbol:d.symbol(w.code,w.isDay),
+          range:sandbox.I18N.trf('H:{max}',{max:d.degrees(w.max)})+'   '+sandbox.I18N.trf('L:{min}',{min:d.degrees(w.min)}),
+          hours:Array.from(w.hours||[]).slice(0,6).map(h=>({time:d.hour(h.at),temperature:d.degrees(h.temp),symbol:d.symbol(h.code,h.day)})),
+          stale:d.staleness(d.weatherAt,30*60000)}:null,
+        quotes:Array.from(d.activeCoins(),i=>({index:i,symbol:d.COINS[i],name:d.coinName(i),price:d.money(d.prices[i]),change:d.change(d.changes[i])}))};
+    },
     snapshot(){
       const cache={};
       for(const key of CACHE_KEYS){

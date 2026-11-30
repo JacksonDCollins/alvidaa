@@ -1,0 +1,3 @@
+# Optional editor database points into private firmware/ build outputs.
+/compile_commands.json
+/__pycache__/
