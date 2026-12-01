@@ -58,7 +58,8 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Web apps (Plex, 9Now, 4-step input/app journey) | Verified (TV trials + owner session) |
 | Native apps (YouTube, Netflix, Prime Video) | Verified via TV state trials (panel view + physical Home/Back inside native apps untested) |
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
-| Boot-time install, hot keys, GPU acceleration | Not implemented yet |
+| GPU rendering (GLES3 offscreen, CPU fallback) | Built and host-tested; never run on a TV |
+| Boot-time install, hot keys | Not implemented yet |
 
 Related research included in this PR:
 
@@ -71,10 +72,15 @@ Related research included in this PR:
 The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-runner/`:
 
 ```sh
+# One-time: download the Bootlin ARMv7 toolchain (GCC 8.4, glibc 2.30) and build
+# static zlib/FreeType plus HarfBuzz and Boost 1.68 headers (about 500 MB, gitignored):
+python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
+  --output firmware/55a7kau-09.09o/arm-runtime
+
 # Cross-build the ARMv7 binary (writes to gitignored firmware/directfb-launcher/):
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --native-ui \
-  --arm-runtime /path/to/armv7-sysroot-and-toolchain \
+  --arm-runtime firmware/55a7kau-09.09o/arm-runtime \
   --vendor-headers /path/to/private-vendor-directfb-headers
 
 # Run an interactive physical-remote session (restores stock hisenseUI when stopped):
@@ -94,9 +100,16 @@ no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
    image/pre-scaled icon caches, persistent HarfBuzz/FreeType glyph & shaping
    caches, order-preserving scene diff + dirty-rect redraw) are now implemented
    in `backends/directfb-launcher/fmtv/raster.c` (bit-for-bit parity verified
-   on x86_64 with `7.7x–48x` warm frame speedups; on-TV MTK9602 ARMv7 timing
-   pending an ARMv7 rebuild). Next GPU step is Mali EGL/GLES2 textured quads
-   or a lightweight QML spike (see
+   on x86_64 with `7.7x–48x` warm frame speedups). Stage 2 adds a GLES3
+   backend in `fmtv/gl_raster.c`: it loads the TV's EGL/GLES libraries with
+   `dlopen`, draws into an offscreen framebuffer and reads changed regions
+   back into the same pixel buffer, so DirectFB presentation is unchanged. Any
+   EGL/GL error falls back to the CPU renderer, and `ALVIDAA_GPU=0` turns it
+   off. On an x86_64 host it is `1.5x–3.6x` faster again on warm navigation
+   and about `88x` on full-screen animated photos, but the first frame is
+   slower (EGL start-up). **Neither stage has been timed or run on the TV
+   yet**; that, and a direct window-surface path that skips the readback,
+   are the open work (see
    [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
 2. **Replacing the Node (`phoenix`) supervisor** with a tiny C++ root helper
    while keeping the UI binary unprivileged (UID 311).

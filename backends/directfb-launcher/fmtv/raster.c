@@ -14,6 +14,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef ALVIDAA_FMTV_GL
+#include "gl_raster.h"
+#endif
 
 #define WIDTH 1920
 #define HEIGHT 1080
@@ -171,6 +174,15 @@ struct fmtv_raster {
  unsigned last_dirty_count;
  uint64_t last_dirty_area;
 
+#ifdef ALVIDAA_FMTV_GL
+ struct fmtv_gl *gl;
+ int gl_disabled;
+ unsigned gl_fallbacks;
+#ifdef FMTV_RASTER_TEST
+ int gl_fail_next;
+#endif
+#endif
+
  uint32_t pixels[WIDTH * HEIGHT];
 };
 
@@ -201,6 +213,22 @@ void fmtv_raster_test_stats(const struct fmtv_raster *r, struct fmtv_raster_stat
  out->last_dirty_count = r->last_dirty_count;
  out->last_dirty_area = r->last_dirty_area;
 }
+
+#ifdef ALVIDAA_FMTV_GL
+void fmtv_raster_gl_test_stats(const struct fmtv_raster *r, struct fmtv_gl_stats *out) {
+ if (!out) return;
+ memset(out, 0, sizeof *out);
+ if (!r) return;
+ if (r->gl) fmtv_gl_get_stats(r->gl, out);
+ out->fallbacks = r->gl_fallbacks;
+}
+
+void fmtv_raster_gl_test_fail_next(struct fmtv_raster *r) {
+ if (!r) return;
+ r->gl_fail_next = 1;
+ if (r->gl) fmtv_gl_test_arm_fail(r->gl);
+}
+#endif
 #endif
 
 static uint32_t word(const unsigned char *p) {
@@ -434,6 +462,18 @@ static uint64_t hash_shape_key(uint32_t size, uint32_t weight, const char *lang,
 
 /* ---- Lifecycle ---- */
 
+#ifdef ALVIDAA_FMTV_GL
+static int gl_load_fra1_cb(void *ctx, const char *name, int is_photo,
+                           const struct fmtv_gl_photo_sig *psig,
+                           uint32_t *sw_out, uint32_t *sh_out,
+                           int *opaque_out, uint32_t **pixels_out);
+static int gl_render_glyph_cb(void *ctx, uint8_t font, uint32_t size,
+                              uint32_t weight, uint32_t glyph_id,
+                              int16_t *left_out, int16_t *top_out,
+                              uint16_t *width_out, uint16_t *rows_out,
+                              uint8_t **alpha_out);
+#endif
+
 struct fmtv_raster *fmtv_raster_open_fd(int assets) {
  struct stat directory;
  if (fstat(assets, &directory) || !S_ISDIR(directory.st_mode) ||
@@ -492,6 +532,16 @@ struct fmtv_raster *fmtv_raster_open_fd(int assets) {
  if (!r->count) goto fail;
  r->hb_buf = hb_buffer_create();
  if (!r->hb_buf || !hb_buffer_allocation_successful(r->hb_buf)) goto fail;
+#ifdef ALVIDAA_FMTV_GL
+ {
+  unsigned axes_mask = 0;
+  for (unsigned i = 0; i < r->count; i++) {
+   if (r->axes[i]) axes_mask |= (1u << i);
+  }
+  r->gl = fmtv_gl_create(r, axes_mask, gl_load_fra1_cb, gl_render_glyph_cb);
+  if (!r->gl) r->gl_disabled = 1;
+ }
+#endif
  return r;
 fail:
  fmtv_raster_close(r);
@@ -517,11 +567,20 @@ int fmtv_raster_images(struct fmtv_raster *r, int directory) {
  r->images = fd;
  r->images_gen++;
  evict_all_photos(r);
+#ifdef ALVIDAA_FMTV_GL
+ if (r->gl) fmtv_gl_evict_all_photos(r->gl);
+#endif
  return 0;
 }
 
 void fmtv_raster_close(struct fmtv_raster *r) {
  if (!r) return;
+#ifdef ALVIDAA_FMTV_GL
+ if (r->gl) {
+  fmtv_gl_destroy(r->gl);
+  r->gl = NULL;
+ }
+#endif
  while (r->raw_tail) raw_evict(r, r->raw_tail);
  while (r->scaled_tail) scaled_evict(r, r->scaled_tail);
  while (r->glyph_tail) glyph_evict(r, r->glyph_tail);
@@ -1375,6 +1434,215 @@ static void clear_rect_black(struct fmtv_raster *r, int dx0, int dy0, int dx1, i
  }
 }
 
+#ifdef ALVIDAA_FMTV_GL
+static int gl_load_fra1_cb(void *ctx, const char *name, int is_photo,
+                           const struct fmtv_gl_photo_sig *psig,
+                           uint32_t *sw_out, uint32_t *sh_out,
+                           int *opaque_out, uint32_t **pixels_out) {
+ struct fmtv_raster *r = (struct fmtv_raster *)ctx;
+ *sw_out = 0;
+ *sh_out = 0;
+ *opaque_out = 0;
+ *pixels_out = NULL;
+ if (is_photo && (!psig || !psig->valid)) return 0;
+
+ size_t len;
+ unsigned char *bytes = load(is_photo ? r->images : r->dir, name,
+                             12u + (size_t)WIDTH * HEIGHT * 4u, &len);
+ if (!bytes) return 0;
+ if (len < 12 || memcmp(bytes, "FRA1", 4)) {
+  free(bytes);
+  return -1;
+ }
+ uint32_t sw = word(bytes + 4), sh = word(bytes + 8);
+ if (!sw || !sh || sw > WIDTH || sh > HEIGHT || len != 12u + (size_t)sw * sh * 4u) {
+  free(bytes);
+  return -1;
+ }
+ size_t count = (size_t)sw * (size_t)sh;
+ uint32_t *pixels = malloc(count * sizeof(uint32_t));
+ if (!pixels) {
+  free(bytes);
+  return -1;
+ }
+ int opaque = 1;
+ const unsigned char *src = bytes + 12;
+ for (size_t i = 0; i < count; i++) {
+  uint32_t px = word(src + i * 4);
+  pixels[i] = px;
+  if ((px >> 24) != 255) opaque = 0;
+ }
+ free(bytes);
+ *sw_out = sw;
+ *sh_out = sh;
+ *opaque_out = opaque;
+ *pixels_out = pixels;
+ return 1;
+}
+
+static int gl_render_glyph_cb(void *ctx, uint8_t font, uint32_t size,
+                              uint32_t weight, uint32_t glyph_id,
+                              int16_t *left_out, int16_t *top_out,
+                              uint16_t *width_out, uint16_t *rows_out,
+                              uint8_t **alpha_out) {
+ struct fmtv_raster *r = (struct fmtv_raster *)ctx;
+ *left_out = 0;
+ *top_out = 0;
+ *width_out = 0;
+ *rows_out = 0;
+ *alpha_out = NULL;
+ if (ensure_face_state(r, font, size, weight) < 0) return -1;
+ FT_Face face = r->fonts[font];
+ if (FT_Load_Glyph(face, glyph_id, FT_LOAD_DEFAULT) ||
+     FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL)) return -1;
+ FT_GlyphSlot glyph = face->glyph;
+ FT_Bitmap *bitmap = &glyph->bitmap;
+ if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY && bitmap->rows) return -1;
+
+ size_t pbytes = (size_t)bitmap->width * (size_t)bitmap->rows;
+ uint8_t *alpha = NULL;
+ if (pbytes) {
+  alpha = malloc(pbytes);
+  if (!alpha) return -1;
+  for (unsigned row = 0; row < bitmap->rows; row++) {
+   memcpy(alpha + (size_t)row * bitmap->width,
+          bitmap->buffer + (ptrdiff_t)row * bitmap->pitch,
+          bitmap->width);
+  }
+ }
+ *left_out = (int16_t)glyph->bitmap_left;
+ *top_out = (int16_t)glyph->bitmap_top;
+ *width_out = (uint16_t)bitmap->width;
+ *rows_out = (uint16_t)bitmap->rows;
+ *alpha_out = alpha;
+ return 0;
+}
+
+static void to_gl_psig(const struct photo_sig *src, struct fmtv_gl_photo_sig *dst) {
+ memset(dst, 0, sizeof *dst);
+ dst->images_gen = src->images_gen;
+ dst->valid = src->valid;
+ if (src->valid) {
+  dst->dev = (uint64_t)src->dev;
+  dst->ino = (uint64_t)src->ino;
+  dst->size = (int64_t)src->size;
+  dst->mtime_sec = (int64_t)src->mtime_sec;
+  dst->mtime_nsec = src->mtime_nsec;
+  dst->ctime_sec = (int64_t)src->ctime_sec;
+  dst->ctime_nsec = src->ctime_nsec;
+ }
+}
+
+static int draw_scene_gl(struct fmtv_raster *r, const struct dirty_list *dl, size_t curr_n) {
+ int rc = fmtv_gl_begin_frame(r->gl, dl->full);
+ if (rc < 0) return rc;
+#ifdef FMTV_RASTER_TEST
+ if (r->gl_fail_next) {
+  r->gl_fail_next = 0;
+  fmtv_gl_test_arm_fail(r->gl);
+ }
+#endif
+
+ for (int k = 0; k < dl->count; k++) {
+  int dx0 = dl->rects[k].x0, dy0 = dl->rects[k].y0, dx1 = dl->rects[k].x1, dy1 = dl->rects[k].y1;
+  size_t start_idx = 0;
+  int need_clear = dl->full ? 0 : 1;
+
+  for (size_t s = 0; s < curr_n; s++) {
+   const struct scene_cmd *cmd = &r->curr_cmds[s];
+   int covers = ((int)cmd->x <= dx0 && (int)(cmd->x + cmd->w) >= dx1 &&
+                 (int)cmd->y <= dy0 && (int)(cmd->y + cmd->h) >= dy1);
+   if (cmd->op == 1 || cmd->op == 8) {
+    if (covers && cmd->style == 0 && (cmd->c >> 24) == 255) {
+     uint32_t bottom = (cmd->op == 8) ? word(r->curr_bytes + cmd->offset + 32) : cmd->c;
+     if ((bottom >> 24) == 255) {
+      start_idx = s;
+      need_clear = 0;
+     }
+    }
+    continue;
+   }
+   break;
+  }
+
+  rc = fmtv_gl_begin_rect(r->gl, dx0, dy0, dx1, dy1, need_clear);
+  if (rc < 0) return rc;
+
+  for (size_t s = start_idx; s < curr_n; s++) {
+   const struct scene_cmd *cmd = &r->curr_cmds[s];
+   if ((int)cmd->x >= dx1 || (int)(cmd->x + cmd->w) <= dx0 ||
+       (int)cmd->y >= dy1 || (int)(cmd->y + cmd->h) <= dy0) continue;
+   const unsigned char *payload = r->curr_bytes + cmd->offset + 32;
+   if (cmd->op == 1 || cmd->op == 8) {
+    uint32_t bottom = (cmd->op == 8) ? word(payload) : cmd->c;
+    rc = fmtv_gl_draw_rect(r->gl, (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                           cmd->c, (int)cmd->style, bottom);
+    if (rc < 0) return rc;
+   } else if (cmd->op == 2 || cmd->op == 6 || cmd->op == 7) {
+    unsigned weight = (cmd->style >> 16) ? (cmd->style >> 16) : 400;
+    unsigned size = cmd->style & 65535;
+    struct shape_entry fb_shape;
+    fb_shape.glyphs = NULL;
+    const struct shaped_glyph *glyphs = cmd->temp_glyphs;
+    uint32_t gcount = cmd->temp_count;
+    int gextent = cmd->temp_extent;
+    if (!glyphs && cmd->n > 0) {
+     const struct shape_entry *se = get_shape(r, payload, cmd->n, size, weight, cmd->lang, &fb_shape);
+     if (!se) return -1;
+     glyphs = se->glyphs;
+     gcount = se->count;
+     gextent = se->extent;
+    }
+    if (gcount > 0) {
+     struct fmtv_gl_shaped_glyph sbuf[128];
+     struct fmtv_gl_shaped_glyph *gbuf = sbuf;
+     if (gcount > 128u) {
+      gbuf = malloc((size_t)gcount * sizeof *gbuf);
+      if (!gbuf) {
+       free(fb_shape.glyphs);
+       return -1;
+      }
+     }
+     for (uint32_t gi = 0; gi < gcount; gi++) {
+      gbuf[gi].font = glyphs[gi].font;
+      gbuf[gi].glyph_id = glyphs[gi].glyph_id;
+      gbuf[gi].rel_pen = glyphs[gi].rel_pen;
+      gbuf[gi].rel_baseline = glyphs[gi].rel_baseline;
+      gbuf[gi].x_off = glyphs[gi].x_off;
+      gbuf[gi].y_off = glyphs[gi].y_off;
+     }
+     rc = fmtv_gl_draw_text(r->gl, gbuf, gcount, gextent,
+                            (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                            cmd->c, size, weight, cmd->op >= 6, cmd->op == 7,
+                            dx0, dy0, dx1, dy1);
+     if (gbuf != sbuf) free(gbuf);
+    }
+    free(fb_shape.glyphs);
+    if (rc < 0) return rc;
+   } else if (cmd->op == 3 || cmd->op == 5) {
+    if (!asset_key(payload, cmd->n)) return -1;
+    char name[90];
+    memcpy(name, payload, cmd->n);
+    memcpy(name + cmd->n, ".rgba", 6);
+    struct fmtv_gl_photo_sig gsig;
+    if (cmd->is_photo) to_gl_psig(&cmd->psig, &gsig);
+    rc = fmtv_gl_draw_image(r->gl, name, cmd->is_photo,
+                            cmd->is_photo ? &gsig : NULL,
+                            (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                            cmd->c, cmd->style, cmd->op == 5);
+    if (rc < 0) return rc;
+   }
+  }
+ }
+
+ struct fmtv_gl_rect grects[MAX_DIRTY_RECTS];
+ for (int k = 0; k < dl->count; k++) {
+  grects[k] = (struct fmtv_gl_rect){dl->rects[k].x0, dl->rects[k].y0, dl->rects[k].x1, dl->rects[k].y1};
+ }
+ return fmtv_gl_end_frame(r->gl, grects, dl->count, dl->full, r->pixels);
+}
+#endif
+
 int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t length) {
  if (!r || !data || length < 16 || length > 131072 || memcmp(data, "FMTV2\0\0\0", 8)) return -1;
  uint32_t count = word(data + 8);
@@ -1592,6 +1860,26 @@ int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t le
  /* Invalidate previous snapshot BEFORE mutating r->pixels. */
  r->has_prev = 0;
 
+#ifdef ALVIDAA_FMTV_GL
+ if (r->gl && !r->gl_disabled) {
+  int gl_rc = draw_scene_gl(r, &dl, curr_n);
+  if (gl_rc == -1) {
+   free_temp_shapes(r->curr_cmds, curr_n);
+   return -1;
+  }
+  if (gl_rc == 0) {
+   goto draw_done;
+  }
+  fmtv_gl_destroy(r->gl);
+  r->gl = NULL;
+  r->gl_disabled = 1;
+  r->gl_fallbacks++;
+  dl.full = 1;
+  dl.count = 1;
+  dl.rects[0] = (struct rect){0, 0, WIDTH, HEIGHT};
+ }
+#endif
+
  for (int k = 0; k < dl.count; k++) {
   int dx0 = dl.rects[k].x0, dy0 = dl.rects[k].y0, dx1 = dl.rects[k].x1, dy1 = dl.rects[k].y1;
   size_t start_idx = 0;
@@ -1666,6 +1954,9 @@ int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t le
   }
  }
 
+#ifdef ALVIDAA_FMTV_GL
+draw_done:
+#endif
  free_temp_shapes(r->curr_cmds, curr_n);
  r->revision = word(data + 12);
  memcpy(r->language, lang, sizeof r->language);
