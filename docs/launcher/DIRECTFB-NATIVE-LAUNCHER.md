@@ -90,10 +90,14 @@ no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
 
 ## Where collaboration would help most
 
-1. **Rendering performance & GPU path:** full-screen CPU rasterizing currently
-   takes ~0.7 s for the full Apps grid. Next choices are dirty-rect updates,
-   DirectFB hardware blits, Mali EGL/GLES, or a lightweight QML spike
-   (see [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
+1. **Rendering performance & GPU path:** Stage 1 CPU optimizations (bounded
+   image/pre-scaled icon caches, persistent HarfBuzz/FreeType glyph & shaping
+   caches, order-preserving scene diff + dirty-rect redraw) are now implemented
+   in `backends/directfb-launcher/fmtv/raster.c` (bit-for-bit parity verified
+   on x86_64 with `7.7x–48x` warm frame speedups; on-TV MTK9602 ARMv7 timing
+   pending an ARMv7 rebuild). Next GPU step is Mali EGL/GLES2 textured quads
+   or a lightweight QML spike (see
+   [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
 2. **Replacing the Node (`phoenix`) supervisor** with a tiny C++ root helper
    while keeping the UI binary unprivileged (UID 311).
 3. **Testing on other SoCs / VIDAA versions** (MTK9618, MTK9655, HiSilicon) to
