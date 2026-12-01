@@ -61,7 +61,7 @@ panel.
 - Native apps were launched and exited by trial only; nobody watched the
   panel, no playback was tried, and physical Home/Back inside them is untested.
 
-Host suites: 68 Python, 158 Node, emulator (19/19), CLI and runtime-compat pass.
+Host suites: 68 native Python, 28 tv-runner Python, 28 runtime-compat Python, and 168 Node (including 19/19 emulator) pass.
 
 ## Trial commands
 

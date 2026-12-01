@@ -54,9 +54,9 @@ link map, checker, and GNU exception header hashes.
 
 ## Mandatory gate
 
-Both copied private `build-fmtv.py` (including `--native-ui`) and `build.py`
-link this helper and call `check_abi` after linking and before writing
-`build.json`. They invalidate any stale success receipt before building.
+`tv-runner/build-fmtv.py` (including `--native-ui`) links this helper and calls
+`check_abi` after linking and before writing `build.json`. It invalidates any
+stale success receipt before building.
 An incompatible binary may remain for inspection, but no success manifest is
 produced. Do not deploy a binary merely because it exists.
 

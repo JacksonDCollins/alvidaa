@@ -17,6 +17,8 @@ It implements the `alvidaa` Home layout (inputs dock, second view, 7-column
 Apps grid, Home settings, scalar TV settings) in C++ (`backends/directfb-launcher/alvidaa/`)
 using the same visual design as `tools/launcher-host/native-alvidaa.js`.
 
+![DirectFB native alvidaa launcher dock rendered by the C/C++ software TV emulator](../img/directfb-launcher-dock.png)
+
 ## Try the runnable example locally (no TV required)
 
 Requirements on Linux:
