@@ -80,9 +80,12 @@ for(const mode of ['callback-throw','malformed','forced','missing-release','hang
  assert.ok(f.kills.includes('SIGKILL'));assert.ok(!f.kills.includes('SIGTERM'));
 });
 
-test('gpu=off reaches the UI child environment only, and renderer lines are reported',()=>{
-  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:data\.gpu==='off'\?\{\.\.\.env,ALVIDAA_GPU:'0'\}:env,stdio:/);
-  assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,1);
+test('gpu=off and gpu=direct reach the UI child environment only, and renderer lines are reported',()=>{
+  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:\{\.\.\.\(data\.gpu==='off'\|\|data\.gpu==='direct'\?\{\.\.\.env,ALVIDAA_GPU:data\.gpu==='off'\?'0':'direct'\}:env\),/);
+  assert.match(source,/ALVIDAA_GPU_SWAP_INTERVAL:String\(data\.gpuSwapInterval\)/);
+  assert.match(source,/ALVIDAA_GPU_FINISH:'1'/);
+  assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,3);
   assert.match(source,/startsWith\('fmtv-raster:'\)/);
-  assert.match(source,/raster:rasterLines\.concat\(rasterSummary\|\|\[\]\)/);
+  assert.match(source,/startsWith\('fmtv-raster: gpu_ms '\)/);
+  assert.match(source,/raster:rasterLines\.concat\(rasterSummary\|\|\[\],rasterSplit\|\|\[\]\)/);
 });

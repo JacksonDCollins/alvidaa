@@ -58,7 +58,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Web apps (Plex, 9Now, 4-step input/app journey) | Verified (TV trials + owner session) |
 | Native apps (YouTube, Netflix, Prime Video) | Verified via TV state trials (panel view + physical Home/Back inside native apps untested) |
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
-| GPU rendering (GLES3 offscreen, CPU fallback) | Runs on the TV but is slower than the CPU path there; off by default ([finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
+| GPU rendering (GLES3, optional direct-to-window presentation, CPU fallback) | Runs on the TV; about level with the CPU for navigation and slower on first draws, so off by default ([finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
 | Boot-time install, hot keys | Not implemented yet |
 
 Related research included in this PR:

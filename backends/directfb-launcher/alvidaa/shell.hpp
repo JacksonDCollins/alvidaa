@@ -65,7 +65,13 @@ public:
     // After resume(): the integration refused an app admission before any release or request.
     void appLaunchRefused();
     // Draws to the native raster; caller owns DirectFB Lock/copy/Flip/release.
-    bool render();
+    // window: the caller's IDirectFBSurface, presented directly by the GPU under
+    // ALVIDAA_GPU=direct; suspend() detaches it, so suspend before releasing it.
+    bool render(void *window=nullptr);
+    // After render(): the window already shows the frame; skip Lock/copy/Flip.
+    bool presentedOnWindow() const;
+    // Nanoseconds the caller spent on Lock/copy/Flip for the last CPU frame, for the raster timing summary.
+    void notePresent(uint64_t ns);
     const uint32_t *pixels() const;
     unsigned revision() const;
     unsigned missingGlyphs() const;

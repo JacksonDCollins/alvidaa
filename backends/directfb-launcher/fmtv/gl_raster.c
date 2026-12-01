@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT
- * GLES 3.0/3.1 surfaceless-EGL FBO backend for fmtv/raster.c.
+ * GLES 3.0/3.1 surfaceless-EGL FBO backend for fmtv/raster.c. Frames are read back into the
+ * raster's pixels, or (direct presentation) composited from the FBO onto an EGL window surface.
  */
 #include "gl_raster.h"
 
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
 
 #define WIDTH 1920
 #define HEIGHT 1080
@@ -44,6 +46,23 @@ typedef void (*EGLFunc)(void);
 #define EGL_NO_CONTEXT ((EGLContext)0)
 #define EGL_NO_SURFACE ((EGLSurface)0)
 #define EGL_TRUE 1u
+#define EGL_SUCCESS 0x3000
+#define EGL_ALPHA_SIZE 0x3021
+#define EGL_BLUE_SIZE 0x3022
+#define EGL_GREEN_SIZE 0x3023
+#define EGL_RED_SIZE 0x3024
+#define EGL_CONFIG_ID 0x3028
+#define EGL_SURFACE_TYPE 0x3033
+#define EGL_RENDERABLE_TYPE 0x3040
+#define EGL_HEIGHT 0x3056
+#define EGL_WIDTH 0x3057
+#define EGL_SWAP_BEHAVIOR 0x3093
+#define EGL_BUFFER_AGE_EXT 0x313D
+#define EGL_MIN_SWAP_INTERVAL 0x303B
+#define EGL_MAX_SWAP_INTERVAL 0x303C
+#define EGL_PBUFFER_BIT 0x0001
+#define EGL_WINDOW_BIT 0x0004
+#define EGL_OPENGL_ES3_BIT 0x0040
 #define EGL_NONE 0x3038
 #define EGL_EXTENSIONS 0x3055
 #define EGL_OPENGL_ES_API 0x30A0u
@@ -80,6 +99,7 @@ typedef ssize_t GLsizeiptr;
 #define GL_UNPACK_ROW_LENGTH 0x0CF2u
 #define GL_UNPACK_ALIGNMENT 0x0CF5u
 #define GL_TEXTURE_2D 0x0DE1u
+#define GL_BACK 0x0405u
 #define GL_UNSIGNED_BYTE 0x1401u
 #define GL_UNSIGNED_SHORT 0x1403u
 #define GL_FLOAT 0x1406u
@@ -122,6 +142,15 @@ struct egl_api {
  EGLBoolean (*MakeCurrent)(EGLDisplay dpy, EGLSurface draw, EGLSurface read, EGLContext ctx);
  EGLContext (*GetCurrentContext)(void);
  EGLDisplay (*GetPlatformDisplayEXT)(EGLenum platform, void *native_display, const EGLint *attrib_list);
+ /* Direct presentation only; loaded optionally so the offscreen path never depends on them. */
+ EGLBoolean (*ChooseConfig)(EGLDisplay dpy, const EGLint *attrib_list, EGLConfig *configs, EGLint config_size, EGLint *num_config);
+ EGLBoolean (*GetConfigAttrib)(EGLDisplay dpy, EGLConfig config, EGLint attribute, EGLint *value);
+ EGLSurface (*CreateWindowSurface)(EGLDisplay dpy, EGLConfig config, void *win, const EGLint *attrib_list);
+ EGLSurface (*CreatePbufferSurface)(EGLDisplay dpy, EGLConfig config, const EGLint *attrib_list);
+ EGLBoolean (*DestroySurface)(EGLDisplay dpy, EGLSurface surface);
+ EGLBoolean (*QuerySurface)(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint *value);
+ EGLBoolean (*SwapBuffers)(EGLDisplay dpy, EGLSurface surface);
+ EGLBoolean (*SwapInterval)(EGLDisplay dpy, EGLint interval);
 };
 
 struct gl_api {
@@ -152,6 +181,7 @@ struct gl_api {
  void (*DeleteShader)(GLuint shader);
  void (*ShaderSource)(GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length);
  void (*CompileShader)(GLuint shader);
+ void (*Finish)(void);
  void (*GetShaderiv)(GLuint shader, GLenum pname, GLint *params);
  GLuint (*CreateProgram)(void);
  void (*DeleteProgram)(GLuint program);
@@ -175,6 +205,10 @@ struct gl_api {
  void (*EnableVertexAttribArray)(GLuint index);
  void (*VertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer);
  void (*DrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices);
+ /* Optional, direct presentation. */
+ void (*DrawArrays)(GLenum mode, GLint first, GLsizei count);
+ void (*DrawBuffers)(GLsizei n, const GLenum *bufs);
+ void (*ReadBuffer)(GLenum src);
 };
 
 static pthread_mutex_t g_egl_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -272,6 +306,16 @@ struct fmtv_gl {
  unsigned last_draw_calls;
  unsigned last_readback_calls;
  size_t last_readback_bytes;
+
+ /* Direct presentation: window surface, its composite program and what it reported. */
+ EGLSurface win;
+ GLuint prog_blit;
+ GLuint vao_blit;
+ struct fmtv_gl_window_info win_info;
+ unsigned swaps;
+ int test_fail_direct;
+ struct fmtv_gl_timing tm;
+ int first_present_seen;
 };
 
 /* ---- Helpers ---- */
@@ -290,13 +334,30 @@ static int ascii_ieq(const char *a, const char *b) {
 
 /* Last init stage entered; on failure it names the stage that failed. */
 static const char *g_step = "none";
+static unsigned g_err; /* EGL or GL error recorded with the failing step */
 static int g_gl_major, g_gl_minor;
+
+static uint64_t tm_now(void) {
+ struct timespec t;
+ clock_gettime(CLOCK_MONOTONIC, &t);
+ return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
+/* ALVIDAA_GPU_SWAP_INTERVAL=0..9; unset or anything else leaves the driver default untouched. */
+static int env_swap_interval(void) {
+ const char *v = getenv("ALVIDAA_GPU_SWAP_INTERVAL");
+ return v && v[0] >= '0' && v[0] <= '9' && !v[1] ? v[0] - '0' : -1;
+}
 
 int fmtv_gl_env_disabled(void) {
  const char *v = getenv("ALVIDAA_GPU");
  if (!v || !*v) return 0;
  return ascii_ieq(v, "0") || ascii_ieq(v, "off") ||
         ascii_ieq(v, "false") || ascii_ieq(v, "cpu");
+}
+
+int fmtv_gl_env_direct(void) {
+ return ascii_ieq(getenv("ALVIDAA_GPU"), "direct");
 }
 
 static int has_ext(const char *exts, const char *name) {
@@ -510,6 +571,19 @@ static int load_libs_locked(void) {
  LOAD_GL(VertexAttribPointer, "glVertexAttribPointer");
  LOAD_GL(DrawElements, "glDrawElements");
 
+ (void)load_egl_sym(g_lib_egl, "eglChooseConfig", &g_egl.ChooseConfig, sizeof g_egl.ChooseConfig);
+ (void)load_egl_sym(g_lib_egl, "eglGetConfigAttrib", &g_egl.GetConfigAttrib, sizeof g_egl.GetConfigAttrib);
+ (void)load_egl_sym(g_lib_egl, "eglCreateWindowSurface", &g_egl.CreateWindowSurface, sizeof g_egl.CreateWindowSurface);
+ (void)load_egl_sym(g_lib_egl, "eglCreatePbufferSurface", &g_egl.CreatePbufferSurface, sizeof g_egl.CreatePbufferSurface);
+ (void)load_egl_sym(g_lib_egl, "eglDestroySurface", &g_egl.DestroySurface, sizeof g_egl.DestroySurface);
+ (void)load_egl_sym(g_lib_egl, "eglQuerySurface", &g_egl.QuerySurface, sizeof g_egl.QuerySurface);
+ (void)load_egl_sym(g_lib_egl, "eglSwapBuffers", &g_egl.SwapBuffers, sizeof g_egl.SwapBuffers);
+ (void)load_egl_sym(g_lib_egl, "eglSwapInterval", &g_egl.SwapInterval, sizeof g_egl.SwapInterval);
+ (void)load_gl_sym(g_lib_gles, "glFinish", &g_gl.Finish, sizeof g_gl.Finish);
+ (void)load_gl_sym(g_lib_gles, "glDrawArrays", &g_gl.DrawArrays, sizeof g_gl.DrawArrays);
+ (void)load_gl_sym(g_lib_gles, "glDrawBuffers", &g_gl.DrawBuffers, sizeof g_gl.DrawBuffers);
+ (void)load_gl_sym(g_lib_gles, "glReadBuffer", &g_gl.ReadBuffer, sizeof g_gl.ReadBuffer);
+
 #undef LOAD_EGL
 #undef LOAD_GL
 
@@ -569,7 +643,31 @@ static void release_egl_display(void) {
 static int ensure_current(struct fmtv_gl *g) {
  if (!g || g->dpy == EGL_NO_DISPLAY || g->ctx == EGL_NO_CONTEXT) return 0;
  if (g_egl.GetCurrentContext() == g->ctx) return 1;
- return g_egl.MakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx) == EGL_TRUE;
+ return g_egl.MakeCurrent(g->dpy, g->win, g->win, g->ctx) == EGL_TRUE;
+}
+
+static int fail_egl(const char *step) {
+ g_step = step;
+ g_err = (unsigned)g_egl.GetError();
+ return -2;
+}
+
+/* Unbind before destroying so no current context keeps the native surface in use. */
+static int release_window(struct fmtv_gl *g) {
+ if (g->win == EGL_NO_SURFACE) return 1;
+ int ok = 1;
+ if (g_egl.MakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, g->ctx) != EGL_TRUE) {
+  ok = 0;
+  fail_egl("egl-window-unbind");
+  if (g_egl.MakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT) != EGL_TRUE)
+   fail_egl("egl-window-unbind-context");
+ }
+ if (g_egl.DestroySurface(g->dpy, g->win) != EGL_TRUE) {
+  ok = 0;
+  fail_egl("egl-window-destroy");
+ }
+ g->win = EGL_NO_SURFACE;
+ return ok;
 }
 
 /* ---- Shaders & Programs ---- */
@@ -684,6 +782,24 @@ static const char *IMG_FS =
  " } else {\n"
  "  fragColor = tex * uTint.a;\n"
  " }\n"
+ "}\n";
+
+/* Direct presentation: one full-screen triangle copies the FBO (top-down rows, BGRA in the
+ * RGBA channels) to the window back buffer (bottom-up rows, real RGBA). */
+static const char *BLIT_VS =
+ "#version 300 es\n"
+ "void main() {\n"
+ " gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0);\n"
+ "}\n";
+
+static const char *BLIT_FS =
+ "#version 300 es\n"
+ "precision highp float;\n"
+ "uniform sampler2D uTex;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " ivec2 p = ivec2(gl_FragCoord.xy);\n"
+ " fragColor = texelFetch(uTex, ivec2(p.x, 1079 - p.y), 0).bgra;\n"
  "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src) {
@@ -975,11 +1091,13 @@ struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
  return g;
 }
 
-int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform, const char **step) {
+int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform,
+                 const char **step, unsigned *err) {
  *major = g_gl_major;
  *minor = g_gl_minor;
  *platform = (unsigned)g_egl_platform;
  *step = g_step;
+ *err = g_err;
  return g && g->initialized && !g->failed;
 }
 
@@ -988,6 +1106,8 @@ void fmtv_gl_destroy(struct fmtv_gl *g) {
  if (g->dpy != EGL_NO_DISPLAY) {
   int can_delete_gl = 0;
   if (g->ctx != EGL_NO_CONTEXT) {
+   /* The window surface goes first: the caller releases the native surface after this. */
+   (void)release_window(g);
    can_delete_gl = ensure_current(g);
    if (can_delete_gl) {
     while (g->tex_tail) evict_tex(g, g->tex_tail, 1);
@@ -1002,6 +1122,8 @@ void fmtv_gl_destroy(struct fmtv_gl *g) {
     if (g->prog_rect) g_gl.DeleteProgram(g->prog_rect);
     if (g->prog_text) g_gl.DeleteProgram(g->prog_text);
     if (g->prog_img) g_gl.DeleteProgram(g->prog_img);
+    if (g->prog_blit) g_gl.DeleteProgram(g->prog_blit);
+    if (g->vao_blit) g_gl.DeleteVertexArrays(1, &g->vao_blit);
     g_egl.MakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
    }
    g_egl.DestroyContext(g->dpy, g->ctx);
@@ -1042,7 +1164,10 @@ void fmtv_gl_evict_photo(struct fmtv_gl *g, const char *name) {
 int fmtv_gl_begin_frame(struct fmtv_gl *g, int full) {
  if (!g || g->failed) return -2;
  if (!g->initialized) {
-  if (!init_gl_resources(g)) return -2;
+  uint64_t start_t0 = tm_now();
+  int ready = init_gl_resources(g);
+  g->tm.start_ns += tm_now() - start_t0;
+  if (!ready) return -2;
  } else if (!ensure_current(g)) {
   g->failed = 1;
   return -2;
@@ -1158,8 +1283,10 @@ static int get_or_upload_glyph(struct fmtv_gl *g, uint8_t font, uint32_t size,
  int16_t left = 0, top = 0;
  uint16_t gw = 0, gh = 0;
  uint8_t *alpha = NULL;
- if (g->render_glyph(g->cb_ctx, font, size, weight, glyph_id,
-                     &left, &top, &gw, &gh, &alpha) < 0) {
+ uint64_t decode_t0 = tm_now();
+ int glyph_rc = g->render_glyph(g->cb_ctx, font, size, weight, glyph_id, &left, &top, &gw, &gh, &alpha);
+ g->tm.decode_ns += tm_now() - decode_t0;
+ if (glyph_rc < 0) {
   return -1;
  }
 
@@ -1197,8 +1324,10 @@ static int get_or_upload_glyph(struct fmtv_gl *g, uint8_t font, uint32_t size,
   }
   g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
   g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  uint64_t upload_t0 = tm_now();
   g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, (GLint)ax, (GLint)ay, (GLsizei)gw, (GLsizei)gh,
                      GL_RED, GL_UNSIGNED_BYTE, alpha);
+  g->tm.upload_ns += tm_now() - upload_t0;
   free(alpha);
  } else {
   free(alpha);
@@ -1323,7 +1452,9 @@ static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
  uint32_t sw = 0, sh = 0;
  int opaque = 0;
  uint32_t *pixels = NULL;
+ uint64_t decode_t0 = tm_now();
  int lrc = g->load_fra1(g->cb_ctx, name, is_photo, psig, &sw, &sh, &opaque, &pixels);
+ g->tm.decode_ns += tm_now() - decode_t0;
  if (lrc <= 0) {
   free(pixels);
   if (is_photo) fmtv_gl_evict_photo(g, name);
@@ -1372,8 +1503,10 @@ static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
  g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
  g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 4);
  g_gl.PixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+ uint64_t upload_t0 = tm_now();
  g_gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)sw, (GLsizei)sh, 0,
                  GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+ g->tm.upload_ns += tm_now() - upload_t0;
  free(pixels);
 
  if (g_gl.GetError() != GL_NO_ERROR) {
@@ -1568,6 +1701,228 @@ int fmtv_gl_end_frame(struct fmtv_gl *g, const struct fmtv_gl_rect *rects,
  return 0;
 }
 
+/* ---- Direct presentation ---- */
+
+static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
+ g_step = "egl-window-symbols";
+ g_err = 0;
+ if (!g_egl.ChooseConfig || !g_egl.GetConfigAttrib || !g_egl.CreateWindowSurface ||
+     !g_egl.DestroySurface || !g_egl.QuerySurface || !g_egl.SwapBuffers || !g_gl.DrawArrays ||
+     !g_gl.DrawBuffers || !g_gl.ReadBuffer) return -2;
+ int pbuffer = 0;
+#ifdef FMTV_RASTER_TEST
+ pbuffer = native_window == fmtv_gl_test_pbuffer_window();
+ if (pbuffer && !g_egl.CreatePbufferSurface) return -2;
+#endif
+
+ const EGLint want[] = {EGL_SURFACE_TYPE, pbuffer ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT,
+                        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+ EGLConfig configs[32];
+ EGLint count = 0;
+ if (g_egl.ChooseConfig(g->dpy, want, configs, 32, &count) != EGL_TRUE) return fail_egl("egl-window-config");
+ /* First exact 8888, else first 888 without alpha: the window is ARGB8888. */
+ EGLConfig pick = NULL;
+ struct fmtv_gl_window_info *wi = &g->win_info;
+ memset(wi, 0, sizeof *wi);
+ for (EGLint i = 0; i < count && i < 32; i++) {
+  EGLint red = 0, green = 0, blue = 0, alpha = 0;
+  if (g_egl.GetConfigAttrib(g->dpy, configs[i], EGL_RED_SIZE, &red) != EGL_TRUE ||
+      g_egl.GetConfigAttrib(g->dpy, configs[i], EGL_GREEN_SIZE, &green) != EGL_TRUE ||
+      g_egl.GetConfigAttrib(g->dpy, configs[i], EGL_BLUE_SIZE, &blue) != EGL_TRUE ||
+      g_egl.GetConfigAttrib(g->dpy, configs[i], EGL_ALPHA_SIZE, &alpha) != EGL_TRUE)
+   return fail_egl("egl-window-config-attrib");
+  if (red != 8 || green != 8 || blue != 8 || (alpha != 8 && alpha != 0)) continue;
+  if (pick && (wi->alpha == 8 || alpha == 0)) continue;
+  pick = configs[i];
+  wi->red = red;
+  wi->green = green;
+  wi->blue = blue;
+  wi->alpha = alpha;
+ }
+ if (!pick) {
+  g_step = "egl-window-config-none";
+  return -2;
+ }
+ EGLint config_id = 0, surface_type = 0;
+ if (g_egl.GetConfigAttrib(g->dpy, pick, EGL_CONFIG_ID, &config_id) != EGL_TRUE ||
+     g_egl.GetConfigAttrib(g->dpy, pick, EGL_SURFACE_TYPE, &surface_type) != EGL_TRUE)
+  return fail_egl("egl-window-config-attrib");
+ wi->config_id = config_id;
+ wi->surface_type = surface_type;
+
+ if (pbuffer) {
+  const EGLint size[] = {EGL_WIDTH, WIDTH, EGL_HEIGHT, HEIGHT, EGL_NONE};
+  g->win = g_egl.CreatePbufferSurface(g->dpy, pick, size);
+ } else {
+  g->win = g_egl.CreateWindowSurface(g->dpy, pick, native_window, NULL);
+ }
+ if (g->win == EGL_NO_SURFACE) return fail_egl("egl-window-surface");
+ /* From here every failure leaves g->win for release_window. */
+ if (g->test_fail_direct == 1) {
+  g->test_fail_direct = 0;
+  g_step = "egl-window-surface-test";
+  return -2;
+ }
+ EGLint width = 0, height = 0, swap = 0;
+ if (g_egl.QuerySurface(g->dpy, g->win, EGL_WIDTH, &width) != EGL_TRUE ||
+     g_egl.QuerySurface(g->dpy, g->win, EGL_HEIGHT, &height) != EGL_TRUE)
+  return fail_egl("egl-window-size");
+ if (width != WIDTH || height != HEIGHT) {
+  g_step = "egl-window-size";
+  return -2;
+ }
+ if (g_egl.QuerySurface(g->dpy, g->win, EGL_SWAP_BEHAVIOR, &swap) != EGL_TRUE)
+  return fail_egl("egl-window-swap-behavior");
+ wi->swap_behavior = swap;
+ wi->buffer_age_ext = has_ext(g_egl.QueryString(g->dpy, EGL_EXTENSIONS), "EGL_EXT_buffer_age");
+ wi->buffer_age = wi->buffer_age_ext ? 0 : -1;
+ if (g_egl.MakeCurrent(g->dpy, g->win, g->win, g->ctx) != EGL_TRUE) return fail_egl("egl-window-current");
+ /* A context first made current without a surface may start with draw/read buffer NONE on
+  * the default framebuffer (host Mesa does): select the back buffer explicitly. */
+ const GLenum back = GL_BACK;
+ g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+ g_gl.DrawBuffers(1, &back);
+ g_gl.ReadBuffer(GL_BACK);
+ struct fmtv_gl_timing *tm = &g->tm;
+ tm->interval = -1;
+ tm->min_swap = tm->max_swap = -1;
+ (void)g_egl.GetConfigAttrib(g->dpy, pick, EGL_MIN_SWAP_INTERVAL, &tm->min_swap);
+ (void)g_egl.GetConfigAttrib(g->dpy, pick, EGL_MAX_SWAP_INTERVAL, &tm->max_swap);
+ if (env_swap_interval() >= 0) { /* EGL cannot read the interval back: this is the one requested, if accepted */
+  tm->interval = g_egl.SwapInterval && g_egl.SwapInterval(g->dpy, env_swap_interval()) == EGL_TRUE ? env_swap_interval() : -2;
+  (void)g_egl.GetError();
+ }
+ tm->finish = g_gl.Finish && getenv("ALVIDAA_GPU_FINISH") && getenv("ALVIDAA_GPU_FINISH")[0] == '1';
+
+ g_step = "direct-shaders";
+ if (!g->prog_blit) {
+  g->prog_blit = link_program(BLIT_VS, BLIT_FS);
+  if (!g->prog_blit) return -2;
+  g_gl.UseProgram(g->prog_blit);
+  g_gl.Uniform1i(g_gl.GetUniformLocation(g->prog_blit, "uTex"), 0);
+  g_gl.GenVertexArrays(1, &g->vao_blit);
+ }
+ GLenum e = g_gl.GetError();
+ if (e != GL_NO_ERROR) {
+  g_err = e;
+  return -2;
+ }
+ g_step = "ok";
+ return 0;
+}
+
+static int attach_window(struct fmtv_gl *g, void *native_window) {
+ uint64_t start_t0 = tm_now();
+ int rc = attach_window_untimed(g, native_window);
+ g->tm.start_ns += tm_now() - start_t0;
+ return rc;
+}
+
+int fmtv_gl_attach_window(struct fmtv_gl *g, void *native_window) {
+ if (!g || g->failed || !native_window) return -2;
+ if (g->win != EGL_NO_SURFACE) return 0;
+ if (!g->initialized) {
+  uint64_t start_t0 = tm_now();
+  int ready = init_gl_resources(g);
+  g->tm.start_ns += tm_now() - start_t0;
+  if (!ready) return -2;
+ }
+ if (!ensure_current(g)) {
+  g->failed = 1;
+  return fail_egl("egl-current");
+ }
+ for (int drain = 0; g_gl.GetError() != GL_NO_ERROR; drain++) {
+  if (drain >= 16) {
+   g->failed = 1;
+   return -2;
+  }
+ }
+ if (attach_window(g, native_window) < 0) {
+  g->failed = 1;
+  return -2;
+ }
+ return 0;
+}
+
+int fmtv_gl_detach_window(struct fmtv_gl *g) {
+ if (!g || g->win == EGL_NO_SURFACE) return 0;
+ if (release_window(g)) return 0;
+ g->failed = 1;
+ return -2;
+}
+
+int fmtv_gl_present(struct fmtv_gl *g) {
+ if (!g || g->failed || g->win == EGL_NO_SURFACE) return -2;
+ if (g->win_info.buffer_age_ext) {
+  EGLint age = 0;
+  if (g_egl.QuerySurface(g->dpy, g->win, EGL_BUFFER_AGE_EXT, &age) == EGL_TRUE) {
+   g->win_info.buffer_age = age;
+  } else {
+   g->win_info.buffer_age = -2; /* diagnostic only: the composite never reads the back buffer */
+   (void)g_egl.GetError();
+  }
+ }
+ uint64_t t0 = tm_now();
+ if (g->tm.finish) g_gl.Finish(); /* debug: charges the queued scene to the scene, not to the pass */
+ uint64_t t1 = tm_now();
+ g->tm.finish_ns += t1 - t0;
+ g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+ g_gl.Viewport(0, 0, WIDTH, HEIGHT);
+ g_gl.Disable(GL_SCISSOR_TEST);
+ g_gl.Disable(GL_BLEND);
+ g_gl.UseProgram(g->prog_blit);
+ g_gl.BindVertexArray(g->vao_blit);
+ g_gl.ActiveTexture(GL_TEXTURE0);
+ g_gl.BindTexture(GL_TEXTURE_2D, g->fbo_tex);
+ g->active_tex0 = g->fbo_tex;
+ g_gl.DrawArrays(GL_TRIANGLES, 0, 3);
+ g_gl.BindVertexArray(0);
+ g_gl.Enable(GL_BLEND);
+ GLenum e = g_gl.GetError();
+ if (e != GL_NO_ERROR) {
+  g_step = "direct-composite";
+  g_err = e;
+  g->failed = 1;
+  return -2;
+ }
+ if (g->test_fail_direct == 2) {
+  g->test_fail_direct = 0;
+  g_step = "egl-swap-test";
+  g_err = 0;
+  g->failed = 1;
+  return -2;
+ }
+ if (g->tm.finish) g_gl.Finish();
+ uint64_t t2 = tm_now();
+ g->tm.pass_ns += t2 - t1;
+ if (g_egl.SwapBuffers(g->dpy, g->win) != EGL_TRUE) {
+  g->failed = 1;
+  return fail_egl("egl-swap");
+ }
+ uint64_t swap_dt = tm_now() - t2;
+ g->tm.swap_ns += swap_dt;
+ if (swap_dt > g->tm.swap_max_ns) g->tm.swap_max_ns = swap_dt;
+ if (!g->first_present_seen) {
+  g->first_present_seen = 1;
+  g->tm.upload_first_ns = g->tm.upload_ns;
+ }
+ g->swaps++;
+ return 0;
+}
+
+void fmtv_gl_get_timing(const struct fmtv_gl *g, struct fmtv_gl_timing *out) {
+ memset(out, 0, sizeof *out);
+ out->interval = out->min_swap = out->max_swap = -1;
+ if (g) *out = g->tm;
+}
+
+int fmtv_gl_window_info(const struct fmtv_gl *g, struct fmtv_gl_window_info *out) {
+ if (!g || !out || g->win == EGL_NO_SURFACE) return 0;
+ *out = g->win_info;
+ return 1;
+}
+
 #ifdef FMTV_RASTER_TEST
 void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out) {
  if (!out) return;
@@ -1582,9 +1937,40 @@ void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out) {
  out->last_draw_calls = g->last_draw_calls;
  out->last_readback_calls = g->last_readback_calls;
  out->last_readback_bytes = g->last_readback_bytes;
+ out->direct = g->win != EGL_NO_SURFACE;
+ out->swaps = g->swaps;
 }
 
 void fmtv_gl_test_arm_fail(struct fmtv_gl *g) {
  if (g) g->fail_next = 1;
+}
+
+void *fmtv_gl_test_pbuffer_window(void) {
+ static char tag;
+ return &tag;
+}
+
+void fmtv_gl_test_fail_direct(struct fmtv_gl *g, int where) {
+ if (g) g->test_fail_direct = where;
+}
+
+int fmtv_gl_test_read_window(struct fmtv_gl *g, uint32_t *out) {
+ if (!g || !out || g->win == EGL_NO_SURFACE || !ensure_current(g)) return -1;
+ unsigned char *rgba = malloc((size_t)WIDTH * HEIGHT * 4u);
+ if (!rgba) return -1;
+ g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+ g_gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
+ g_gl.PixelStorei(GL_PACK_ROW_LENGTH, 0);
+ g_gl.ReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+ int rc = g_gl.GetError() == GL_NO_ERROR ? 0 : -1;
+ for (size_t y = 0; y < HEIGHT; y++) {
+  const unsigned char *row = rgba + ((size_t)HEIGHT - 1u - y) * WIDTH * 4u;
+  for (size_t x = 0; x < WIDTH; x++) {
+   const unsigned char *p = row + x * 4u;
+   out[y * WIDTH + x] = (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
+  }
+ }
+ free(rgba);
+ return rc;
 }
 #endif
