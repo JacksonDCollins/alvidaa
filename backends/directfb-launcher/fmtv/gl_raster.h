@@ -61,6 +61,9 @@ struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
                                fmtv_gl_load_fra1_fn load_fra1,
                                fmtv_gl_render_glyph_fn render_glyph);
 void fmtv_gl_destroy(struct fmtv_gl *g);
+int fmtv_gl_env_disabled(void);
+/* Returns 1 when the context is live; always fills the last init step (the failing one on failure). */
+int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform, const char **step);
 
 void fmtv_gl_evict_all_photos(struct fmtv_gl *g);
 void fmtv_gl_evict_photo(struct fmtv_gl *g, const char *name);

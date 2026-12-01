@@ -32,6 +32,7 @@ parser.add_argument('--settings-target', type=int, help='Settings trial only: ta
 parser.add_argument('--source-trial', action='store_true', help='One bounded native input switch through the Dock tile path, 5 s hold, injected Home return; no app/settings actions')
 parser.add_argument('--source-input', choices=['TV', 'AVS', 'HDMI1', 'HDMI2', 'HDMI3'], help='Source trial only: input to select (default: the model current input; must be in the model input list)')
 parser.add_argument('--journey-trial', action='store_true', help='One native process: current input view, Plex (42) round trip, the same input again, 9Now (1671) round trip; injected Home/owned exits, bounded 150 s')
+parser.add_argument('--gpu', choices=['auto', 'off'], default='off', help='Renderer for the UI process: off (default) sets ALVIDAA_GPU=0 (CPU raster, faster on the 55A7KAU); auto tries the GPU with CPU fallback and keeps the mali group')
 parser.add_argument('--candidate', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-candidate')
 parser.add_argument('--baseline-dir', type=Path, default=Path(os.environ.get('ALVIDAA_DIRECTFB_BASELINE', str(ROOT / 'firmware/55a7kau-09.09o/directfb-launcher'))),
                     help='Directory containing private independence-audit-002 and native-baseline-001 JSONs')
@@ -129,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
             'sourceTrial': args.source_trial, 'sourceTrialSource': (B / 'source-trial.cjs').read_text() if args.source_trial else None,
             'sourceInput': args.source_input,
             'journeyTrial': args.journey_trial, 'journeyTrialSource': (B / 'journey-trial.cjs').read_text() if args.journey_trial else None,
-            'nativeBack': False, 'nativeCycles': 1 if app_trial or args.journey_trial else 2, 'interactive': args.interactive, 'statusOnly': args.status_only, 'fmtv': True, 'nativeAlvidaa': native_ui, 'uiFiles': records,
+            'nativeBack': False, 'nativeCycles': 1 if app_trial or args.journey_trial else 2, 'interactive': args.interactive, 'statusOnly': args.status_only, 'gpu': args.gpu, 'fmtv': True, 'nativeAlvidaa': native_ui, 'uiFiles': records,
             'nativeService': (backend / 'native_service.cjs').read_text(), 'nativeAppProfile': (backend / 'native_app_profile.cjs').read_text(),
             'plexProfile': (backend / 'native_plex_profile.cjs').read_text(),
             'nativeCatalog': (backend / 'native_catalog.cjs').read_text() if native_ui else None,
@@ -138,7 +139,7 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
     script = (B / 'takeover.cjs').read_text().replace('__DATA__', json.dumps(data))
     header = json.dumps({'interactive': args.interactive, 'navigationOnly': args.navigation_only, 'script': script, 'upload': (backend / 'fmtv/upload.cjs').read_text()}) + '\n'
     print(json.dumps({'mode': 'plex-trial' if args.plex_trial else 'app-trial' if app_trial else 'settings-trial' if args.settings_trial else 'source-trial' if args.source_trial else 'journey-trial' if args.journey_trial else 'navigation-only' if args.navigation_only else 'offline-native' if native_ui and not args.execute else 'interactive' if args.interactive else 'status' if args.status_only else 'two-cycle', 'files': len(records), 'bundleBytes': sum(r['bytes'] for r in records),
-                      'bootstrapBytes': len(header), 'binarySha256': receipt['sha256'], 'execute': args.execute}), flush=True)
+                      'bootstrapBytes': len(header), 'binarySha256': receipt['sha256'], 'execute': args.execute, 'gpu': args.gpu}), flush=True)
     if args.bundle:
         output = args.bundle.resolve()
         shutil.copytree(bundle, output)
@@ -269,7 +270,9 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
     settings_verified = next((x for x in events if x.get('stage') == 'settings-trial-verified'), None)
     source_verified = next((x for x in events if x.get('stage') == 'source-trial-verified'), None)
     journey_steps = [x for x in events if x.get('stage') == 'journey-step' and x.get('result') == 'ok']
+    ended = next((x for x in events if x.get('stage') == 'trial-ended'), {})
     summary = {'firstFrame': first_frame_seen, 'interactive': args.interactive, 'recovery': recovered,
+               'gpuRequested': args.gpu, 'rasterDiagnostics': ended.get('raster', []),
                'stageRemoved': any(x.get('stage') == 'stage-removed' for x in events),
                'trialErrors': [x.get('message') for x in events if x.get('stage') in ['trial-error', 'preparation-error', 'upload-error']],
                'uploadErrors': upload_errors, 'statusOnly': args.status_only, 'navigationOnly': args.navigation_only,

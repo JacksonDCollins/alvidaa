@@ -58,7 +58,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Web apps (Plex, 9Now, 4-step input/app journey) | Verified (TV trials + owner session) |
 | Native apps (YouTube, Netflix, Prime Video) | Verified via TV state trials (panel view + physical Home/Back inside native apps untested) |
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
-| GPU rendering (GLES3 offscreen, CPU fallback) | Built and host-tested; never run on a TV |
+| GPU rendering (GLES3 offscreen, CPU fallback) | Runs on the TV but is slower than the CPU path there; off by default ([finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
 | Boot-time install, hot keys | Not implemented yet |
 
 Related research included in this PR:
@@ -105,12 +105,14 @@ no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
    `dlopen`, draws into an offscreen framebuffer and reads changed regions
    back into the same pixel buffer, so DirectFB presentation is unchanged. Any
    EGL/GL error falls back to the CPU renderer, and `ALVIDAA_GPU=0` turns it
-   off. On an x86_64 host it is `1.5x–3.6x` faster again on warm navigation
-   and about `88x` on full-screen animated photos, but the first frame is
-   slower (EGL start-up). **Neither stage has been timed or run on the TV
-   yet**; that, and a direct window-surface path that skips the readback,
-   are the open work (see
-   [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
+   off. On the 55A7KAU the CPU stage draws the Apps grid in about 170 ms
+   first time and about 20 ms per focus move (it was about 700 ms per frame).
+   The GPU backend starts and draws correctly there, but is slower than the
+   CPU in every case measured, because of the readback; the faster host
+   numbers came from a software GL driver. A direct window-surface path that
+   skips the readback is the open work (see
+   [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)
+   and [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
 2. **Replacing the Node (`phoenix`) supervisor** with a tiny C++ root helper
    while keeping the UI binary unprivileged (UID 311).
 3. **Testing on other SoCs / VIDAA versions** (MTK9618, MTK9655, HiSilicon) to

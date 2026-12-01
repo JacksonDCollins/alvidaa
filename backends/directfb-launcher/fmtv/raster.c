@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef ALVIDAA_FMTV_GL
 #include "gl_raster.h"
@@ -173,6 +174,11 @@ struct fmtv_raster {
 
  unsigned last_dirty_count;
  uint64_t last_dirty_area;
+
+ int gpu_state; /* 0 undecided, 1 active, 2 inactive: renderer line already printed */
+ int drew, drew_gpu; /* set by the draw that repainted pixels; read by fmtv_raster_draw */
+ unsigned frames, gpu_frames;
+ uint64_t first_ns, sum_ns, max_ns;
 
 #ifdef ALVIDAA_FMTV_GL
  struct fmtv_gl *gl;
@@ -460,6 +466,45 @@ static uint64_t hash_shape_key(uint32_t size, uint32_t weight, const char *lang,
  return h;
 }
 
+/* ---- Diagnostics (stderr, a few lines per run, never per frame) ---- */
+
+static void gpu_report(struct fmtv_raster *r, int ok) {
+#ifdef ALVIDAA_FMTV_GL
+ int major = 0, minor = 0;
+ unsigned platform = 0;
+ const char *step = "none";
+ if (r->gl) fmtv_gl_info(r->gl, &major, &minor, &platform, &step);
+ if (ok && r->gpu_state == 0) {
+  fprintf(stderr, "fmtv-raster: gpu=active gl=%d.%d platform=0x%x\n", major, minor, platform);
+  r->gpu_state = 1;
+ } else if (!ok && r->gpu_state == 1) {
+  fprintf(stderr, "fmtv-raster: gpu=fallback\n");
+  r->gpu_state = 2;
+ } else if (!ok && r->gpu_state == 0) {
+  if (fmtv_gl_env_disabled()) fprintf(stderr, "fmtv-raster: gpu=disabled\n");
+  else fprintf(stderr, "fmtv-raster: gpu=unavailable step=%s\n", !r->gl ? "create" : strcmp(step, "ok") ? step : "draw");
+  r->gpu_state = 2;
+ }
+#else
+ (void)ok;
+ if (r->gpu_state == 0) fprintf(stderr, "fmtv-raster: gpu=not-built\n");
+ r->gpu_state = 2;
+#endif
+}
+
+static void timing_report(const struct fmtv_raster *r) {
+ if (!r->frames) return;
+ fprintf(stderr, "fmtv-raster: frames=%u gpu_frames=%u first_ms=%.2f avg_ms=%.2f max_ms=%.2f\n",
+         r->frames, r->gpu_frames, (double)r->first_ns / 1e6,
+         (double)r->sum_ns / r->frames / 1e6, (double)r->max_ns / 1e6);
+}
+
+static uint64_t now_ns(void) {
+ struct timespec t;
+ clock_gettime(CLOCK_MONOTONIC, &t);
+ return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
+}
+
 /* ---- Lifecycle ---- */
 
 #ifdef ALVIDAA_FMTV_GL
@@ -575,6 +620,7 @@ int fmtv_raster_images(struct fmtv_raster *r, int directory) {
 
 void fmtv_raster_close(struct fmtv_raster *r) {
  if (!r) return;
+ timing_report(r);
 #ifdef ALVIDAA_FMTV_GL
  if (r->gl) {
   fmtv_gl_destroy(r->gl);
@@ -1643,7 +1689,28 @@ static int draw_scene_gl(struct fmtv_raster *r, const struct dirty_list *dl, siz
 }
 #endif
 
+static int raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t length);
+
+/* Timed frames are those that repainted pixels; revision-only (no-change) frames and rejected frames are not counted. */
 int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t length) {
+ if (!r) return -1;
+ r->drew = r->drew_gpu = 0;
+ uint64_t t0 = now_ns();
+ int rc = raster_draw(r, data, length);
+ if (rc == 0 && r->drew) {
+  uint64_t dt = now_ns() - t0;
+  if (!r->frames) r->first_ns = dt;
+  r->frames++;
+  r->gpu_frames += (unsigned)r->drew_gpu;
+  r->sum_ns += dt;
+  if (dt > r->max_ns) r->max_ns = dt;
+  /* The UI may leave via _exit without closing the raster; keep the summary flowing. */
+  if (r->frames % 64 == 0) timing_report(r);
+ }
+ return rc;
+}
+
+static int raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t length) {
  if (!r || !data || length < 16 || length > 131072 || memcmp(data, "FMTV2\0\0\0", 8)) return -1;
  uint32_t count = word(data + 8);
  if (count > 512) return -1;
@@ -1859,6 +1926,7 @@ int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t le
 
  /* Invalidate previous snapshot BEFORE mutating r->pixels. */
  r->has_prev = 0;
+ r->drew = 1;
 
 #ifdef ALVIDAA_FMTV_GL
  if (r->gl && !r->gl_disabled) {
@@ -1868,8 +1936,11 @@ int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t le
    return -1;
   }
   if (gl_rc == 0) {
+   gpu_report(r, 1);
+   r->drew_gpu = 1;
    goto draw_done;
   }
+  gpu_report(r, 0);
   fmtv_gl_destroy(r->gl);
   r->gl = NULL;
   r->gl_disabled = 1;
@@ -1877,7 +1948,11 @@ int fmtv_raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t le
   dl.full = 1;
   dl.count = 1;
   dl.rects[0] = (struct rect){0, 0, WIDTH, HEIGHT};
+ } else {
+  gpu_report(r, 0);
  }
+#else
+ gpu_report(r, 0);
 #endif
 
  for (int k = 0; k < dl.count; k++) {

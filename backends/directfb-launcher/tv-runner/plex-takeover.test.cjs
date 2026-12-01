@@ -79,3 +79,10 @@ for(const mode of ['callback-throw','malformed','forced','missing-release','hang
  assert.ok(!f.output.some(e=>e.stage==='trial-ended'));
  assert.ok(f.kills.includes('SIGKILL'));assert.ok(!f.kills.includes('SIGTERM'));
 });
+
+test('gpu=off reaches the UI child environment only, and renderer lines are reported',()=>{
+  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:data\.gpu==='off'\?\{\.\.\.env,ALVIDAA_GPU:'0'\}:env,stdio:/);
+  assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,1);
+  assert.match(source,/startsWith\('fmtv-raster:'\)/);
+  assert.match(source,/raster:rasterLines\.concat\(rasterSummary\|\|\[\]\)/);
+});

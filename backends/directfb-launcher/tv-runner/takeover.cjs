@@ -145,7 +145,7 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
     if(hash('/proc/self/fd/'+profileFd)!=='b8eaf4c0b434efd188f35fec8ab9c743b6a3c2f9ea9bc7a45901e0e41452b085')throw Error('opened profile changed');
    }
    if(data.fmtv){assetsFd=fs.openSync(recovery.uiRoot+'/assets',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);sceneFd=fs.openSync(recovery.uiRoot+'/state',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);}
-   child=cp.spawn(file,[data.plexTrial?(data.trialApp&&data.trialApp!=='42'?'--replacement-fmtv-app-trial='+data.trialApp:'--replacement-fmtv-plex-trial'):data.journeyTrial?'--replacement-fmtv-journey-trial':data.sourceTrial?'--replacement-fmtv-source-trial':data.settingsTrial?'--replacement-fmtv-settings-trial':data.navigationOnly?'--replacement-fmtv-navigation':data.fmtv?'--replacement-fmtv-session':data.nativePlex?'--replacement-firmware-session':'--replacement-trial'],{env,stdio:data.nativePlex?['ignore','pipe','pipe','pipe','pipe','ignore','pipe',profileFd,'pipe',...(data.fmtv?[assetsFd,sceneFd]:[])]:['ignore','pipe','pipe','pipe','pipe']});
+   child=cp.spawn(file,[data.plexTrial?(data.trialApp&&data.trialApp!=='42'?'--replacement-fmtv-app-trial='+data.trialApp:'--replacement-fmtv-plex-trial'):data.journeyTrial?'--replacement-fmtv-journey-trial':data.sourceTrial?'--replacement-fmtv-source-trial':data.settingsTrial?'--replacement-fmtv-settings-trial':data.navigationOnly?'--replacement-fmtv-navigation':data.fmtv?'--replacement-fmtv-session':data.nativePlex?'--replacement-firmware-session':'--replacement-trial'],{env:data.gpu==='off'?{...env,ALVIDAA_GPU:'0'}:env,stdio:data.nativePlex?['ignore','pipe','pipe','pipe','pipe','ignore','pipe',profileFd,'pipe',...(data.fmtv?[assetsFd,sceneFd]:[])]:['ignore','pipe','pipe','pipe','pipe']});
   }finally{for(const fd of [profileFd,assetsFd,sceneFd])if(fd!==null)fs.closeSync(fd);} 
   // Bounded early capture so an immediate child exit is diagnosable; later listeners are unchanged.
   const early={code:null,signal:null,error:null,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)},earlyClosed=new Promise(resolve=>child.once('close',(code,signal)=>{early.code=code;early.signal=signal;resolve();}));
@@ -234,6 +234,9 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
   const ended=new Promise((resolve,reject)=>{child.on('error',reject);child.on('close',(code,signal)=>{closed=true;if(catalogArtwork)catalogArtwork.cancel();resolve({code,signal});});});
   function collect(list,x){if(!consume(x))return;list.push(x);if(data.interactive){while(list.length>1&&list.reduce((n,b)=>n+b.length,0)>65536)list.shift();if(list[0]?.length>65536)list[0]=list[0].subarray(-65536);}}
   child.stdout.on('data',x=>collect(out,x));child.stderr.on('data',x=>collect(err,x));
+  // Vendor stderr chatter shares the capture budget; keep only our few renderer lines, with the latest timing summary last.
+  let rasterPending='',rasterSummary='';const rasterLines=[];
+  child.stderr.on('data',x=>{const lines=(rasterPending+x.toString('latin1')).split('\n');rasterPending=lines.pop().slice(-512);for(const line of lines){if(!line.startsWith('fmtv-raster:'))continue;if(line.includes(' frames='))rasterSummary=line.slice(0,200);else if(rasterLines.length<8)rasterLines.push(line.slice(0,200));}});
   child.stdio[4].on('error',()=>{});
   child.stdio[3].on('data',x=>{
    try{
@@ -400,7 +403,7 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
   if(source&&(sourceFailure||!sourceReleased||!sourceUnregistered||!sourceExited||result.code!==0||result.signal))throw Error('source trial child cleanup failed');
   if(journey&&(journeyFailure||!journeyReleased||!journeyUnregistered||!journeyExited||result.code!==0||result.signal))throw Error('journey trial child cleanup failed');
   const after=baseline(),lowerUnchanged=before.filter(x=>x.exe!==originals[2]).every(x=>same(after.find(y=>y.pid===x.pid),x));
-  emit({stage:'trial-ended',result,lowerUnchanged,stockAbsent:!after.some(x=>x.exe===originals[2]),stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString(),receipts:Buffer.concat(receipts).toString()});
+  emit({stage:'trial-ended',result,lowerUnchanged,stockAbsent:!after.some(x=>x.exe===originals[2]),stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString(),raster:rasterLines.concat(rasterSummary||[]),gpu:data.gpu||'auto',receipts:Buffer.concat(receipts).toString()});
  }catch(e){emit({stage:'trial-error',message:e.message});if(childId)ownedKill(childId,'SIGKILL');}
  finally{
   artworkStopped=true;nativeDrawing=false;

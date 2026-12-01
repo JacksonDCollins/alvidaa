@@ -95,6 +95,7 @@ typedef ssize_t GLsizeiptr;
 #define GL_RGBA8 0x8058u
 #define GL_CLAMP_TO_EDGE 0x812F
 #define GL_MAJOR_VERSION 0x821Bu
+#define GL_MINOR_VERSION 0x821Cu
 #define GL_R8 0x8229u
 #define GL_TEXTURE0 0x84C0u
 #define GL_ARRAY_BUFFER 0x8892u
@@ -287,7 +288,11 @@ static int ascii_ieq(const char *a, const char *b) {
  return *a == *b;
 }
 
-static int gpu_env_disabled(void) {
+/* Last init stage entered; on failure it names the stage that failed. */
+static const char *g_step = "none";
+static int g_gl_major, g_gl_minor;
+
+int fmtv_gl_env_disabled(void) {
  const char *v = getenv("ALVIDAA_GPU");
  if (!v || !*v) return 0;
  return ascii_ieq(v, "0") || ascii_ieq(v, "off") ||
@@ -406,6 +411,7 @@ static int load_libs_locked(void) {
  if (g_loader_tried) return g_loader_ok;
  g_loader_tried = 1;
 
+ g_step = "dlopen";
  /* Never dlclose: vendor Mali callbacks may outlive transient tears. */
  g_lib_egl = dlopen("/vendor/lib/libEGL.so", RTLD_NOW | RTLD_GLOBAL);
  if (!g_lib_egl) g_lib_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
@@ -416,6 +422,7 @@ static int load_libs_locked(void) {
 #define LOAD_EGL(field, symname) \
  if (!load_egl_sym(g_lib_egl, symname, &g_egl.field, sizeof g_egl.field)) return 0
 
+ g_step = "egl-symbols";
  LOAD_EGL(GetProcAddress, "eglGetProcAddress");
  LOAD_EGL(GetError, "eglGetError");
  LOAD_EGL(QueryString, "eglQueryString");
@@ -427,6 +434,7 @@ static int load_libs_locked(void) {
  LOAD_EGL(MakeCurrent, "eglMakeCurrent");
  LOAD_EGL(GetCurrentContext, "eglGetCurrentContext");
 
+ g_step = "egl-platform";
  const char *client_exts = g_egl.QueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
  if (!has_ext(client_exts, "EGL_EXT_platform_base")) return 0;
  if (has_ext(client_exts, "EGL_MST_platform_directfb")) {
@@ -450,6 +458,7 @@ static int load_libs_locked(void) {
 #define LOAD_GL(field, symname) \
  if (!load_gl_sym(g_lib_gles, symname, &g_gl.field, sizeof g_gl.field)) return 0
 
+ g_step = "gl-symbols";
  LOAD_GL(GetError, "glGetError");
  LOAD_GL(GetIntegerv, "glGetIntegerv");
  LOAD_GL(Enable, "glEnable");
@@ -515,16 +524,19 @@ static EGLDisplay acquire_egl_display(void) {
   return EGL_NO_DISPLAY;
  }
  if (g_egl_refs == 0) {
+  g_step = "egl-display";
   EGLDisplay dpy = g_egl.GetPlatformDisplayEXT(g_egl_platform, NULL, NULL);
   if (dpy == EGL_NO_DISPLAY) {
    pthread_mutex_unlock(&g_egl_mu);
    return EGL_NO_DISPLAY;
   }
   EGLint major = 0, minor = 0;
+  g_step = "egl-init";
   if (g_egl.Initialize(dpy, &major, &minor) != EGL_TRUE) {
    pthread_mutex_unlock(&g_egl_mu);
    return EGL_NO_DISPLAY;
   }
+  g_step = "egl-ext";
   const char *dpy_exts = g_egl.QueryString(dpy, EGL_EXTENSIONS);
   if (!has_ext(dpy_exts, "EGL_KHR_no_config_context") ||
       !has_ext(dpy_exts, "EGL_KHR_surfaceless_context")) {
@@ -731,6 +743,7 @@ static int init_gl_resources(struct fmtv_gl *g) {
  if (g->failed) return 0;
 
  g->dpy = acquire_egl_display();
+ if (g->dpy != EGL_NO_DISPLAY) g_step = "egl-context";
  if (g->dpy == EGL_NO_DISPLAY) goto fail;
 
  if (g_egl.BindAPI(EGL_OPENGL_ES_API) != EGL_TRUE) goto fail;
@@ -750,9 +763,14 @@ static int init_gl_resources(struct fmtv_gl *g) {
  for (int drain = 0; g_gl.GetError() != GL_NO_ERROR; drain++) {
   if (drain >= 16) goto fail;
  }
- GLint gl_major = 0;
+ g_step = "gl-version";
+ GLint gl_major = 0, gl_minor = 0;
  g_gl.GetIntegerv(GL_MAJOR_VERSION, &gl_major);
+ g_gl.GetIntegerv(GL_MINOR_VERSION, &gl_minor);
  if (g_gl.GetError() != GL_NO_ERROR || gl_major < 3) goto fail;
+ g_gl_major = gl_major;
+ g_gl_minor = gl_minor;
+ g_step = "gl-resources";
 
  g_gl.GenTextures(1, &g->fbo_tex);
  g_gl.BindTexture(GL_TEXTURE_2D, g->fbo_tex);
@@ -784,11 +802,13 @@ static int init_gl_resources(struct fmtv_gl *g) {
  g->shelf_y = 1;
  g->shelf_h = 0;
 
+ g_step = "shaders";
  g->prog_rect = link_program(RECT_VS, RECT_FS);
  g->prog_text = link_program(TEXT_VS, TEXT_FS);
  g->prog_img = link_program(IMG_VS, IMG_FS);
  if (!g->prog_rect || !g->prog_text || !g->prog_img) goto fail;
 
+ g_step = "gl-buffers";
  g->u_text_atlas = g_gl.GetUniformLocation(g->prog_text, "uAtlas");
  g->u_img_tex = g_gl.GetUniformLocation(g->prog_img, "uTex");
  g->u_img_rect = g_gl.GetUniformLocation(g->prog_img, "uRect");
@@ -861,6 +881,7 @@ static int init_gl_resources(struct fmtv_gl *g) {
  if (g_gl.GetError() != GL_NO_ERROR) goto fail;
 
  g->initialized = 1;
+ g_step = "ok";
  return 1;
 
 fail:
@@ -942,7 +963,7 @@ static int ensure_batch(struct fmtv_gl *g, enum batch_kind mode, unsigned stride
 struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
                                fmtv_gl_load_fra1_fn load_fra1,
                                fmtv_gl_render_glyph_fn render_glyph) {
- if (gpu_env_disabled()) return NULL;
+ if (fmtv_gl_env_disabled()) return NULL;
  struct fmtv_gl *g = calloc(1, sizeof *g);
  if (!g) return NULL;
  g->cb_ctx = cb_ctx;
@@ -952,6 +973,14 @@ struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
  g->dpy = EGL_NO_DISPLAY;
  g->ctx = EGL_NO_CONTEXT;
  return g;
+}
+
+int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform, const char **step) {
+ *major = g_gl_major;
+ *minor = g_gl_minor;
+ *platform = (unsigned)g_egl_platform;
+ *step = g_step;
+ return g && g->initialized && !g->failed;
 }
 
 void fmtv_gl_destroy(struct fmtv_gl *g) {
