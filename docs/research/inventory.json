@@ -1123,6 +1123,36 @@
         "file_bridge_write": "basic/fetcher fetchFile wrote markers, sw2.js, and installer.ipk as uid 314 (ret:true 'download finished') to /APPS and tv.vidaa.jsservice.basic/CHA/functions/fetch/; direct hiutils.fileWrite was not probed.",
         "root": "fetcher.fetchFile -> superwatch 83/82 -> vendor opkg postinst as uid 0 (CapEff 0000003fffffffff); patched static ARMv7 musl Dropbear 2022.83 key-only on :22 with PTY; boot-persistent via re_sshd serviceList autostart (verified across /sbin/reboot on 2026-11-27, SSH back ~45-50 s after boot)."
       }
+    },
+    {
+      "id": "V0000.07.50T.N1222",
+      "model": "55U61KEVS",
+      "region": "EU_A (DNK)",
+      "soc": "MTK9618",
+      "vidaa_os": "U07.50",
+      "transport_protocol": "?",
+      "browser": "Chromium 100.0.4896.127",
+      "build_date": "2023-12-22",
+      "tested_by": [
+        "gh:davidfeldner"
+      ],
+      "capabilities": {
+        "pairing": "working",
+        "launcher": "untested",
+        "file_bridge_traversal": "open",
+        "file_bridge_write": "open",
+        "identity_gate": "n-a",
+        "euladpp_untar": "untested",
+        "devtools_forge": "untested",
+        "root": "achieved",
+        "notes": "Retail 55U7KQ, internal 55U61KEVS, EU_A/DNK, VIDAA U07.50, MTK9618 (aarch64 kernel, 32-bit ARM userland), Chromium 100.0.4896.127. No superwatch socket, opkg or /APPS/pkgs; /var/local is noexec. Two new primitives on this build: (1) FaaS require execution as uid 314 - POST /faas/<name> requires a module from the writable /APPS/phoenix/faas, so a browser page with hiutils fileWrite runs arbitrary JS as the phoenix uid (child_process, fs.mkdirSync); (2) noexec symlink boot hook - /var/local/otaTest.sh -> /APPS/<hook> resolves onto the exec /APPS mount and rc.local runs it as root every boot. Root verified 2026-11-29: uid 0, CapEff 0000003fffffffff, key-only Dropbear 2022.83 on 8008, PTY, 8008 ACCEPT in INPUT + FIREWALL_IN_EULAON, boot-persistent across a cold boot. First boot failed on root_home ownership; chown -R root:root fixed it. Root shell PATH is minimal (id/uname/tail absent; /usr/local/bin/busybox works). SELinux permissive. /OAD/AppUpgradeSwitch.json is a 10-byte file containing /dev/null. Launcher lane, devtools forge, euladpp and PFM untested; the FaaS primitive also unblocks PFM via fs.mkdirSync. Teardown in MODDING.md."
+      },
+      "capability_detail": {
+        "root": "Verified uid 0 with CapEff 0000003fffffffff; key-only Dropbear 2022.83 on 8008; PTY; 8008 ACCEPT in INPUT + FIREWALL_IN_EULAON; boot-persistent across a cold boot.",
+        "pairing": "RemoteNow pairing and the MQTT control lane were exercised on 2026-11-28; not required by this chain.",
+        "file_bridge_write": "fileWrite mode 6 (base /APPS) works with the writedata key and ../ traversal; there is no mkdir/list/symlink API.",
+        "identity_gate": "serviceManager.checkIdentifier() returns true unconditionally; no appconfig/503 gate on this build."
+      }
     }
   ]
 }
