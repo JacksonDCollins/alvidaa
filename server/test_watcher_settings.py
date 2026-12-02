@@ -1,4 +1,6 @@
+import errno
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -122,6 +124,35 @@ class WatcherSettingsTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
             thread.join(timeout=2)
+
+    def test_update_falls_back_to_inplace_write_on_readonly_dir_and_preserves_inode(self):
+        before_ino = os.stat(self.config_path).st_ino
+        with patch.object(
+            vidaa_server.tempfile,
+            "NamedTemporaryFile",
+            side_effect=OSError(errno.EROFS, "Read-only file system"),
+        ):
+            state = vidaa_server.update_watcher_settings("set_delay", 9)
+
+        self.assertEqual(state, {"delay": 9, "paused": False})
+        self.assertEqual(os.stat(self.config_path).st_ino, before_ino)
+        saved = json.loads(self.config_path.read_text())
+        self.assertEqual(saved["watcher"]["homeDelay"], 9)
+        self.assertEqual(list(Path(self.temp_dir.name).glob(".config-*.tmp")), [])
+
+    def test_update_falls_back_to_inplace_write_when_replace_returns_ebusy(self):
+        before_ino = os.stat(self.config_path).st_ino
+        with patch.object(
+            vidaa_server.os,
+            "replace",
+            side_effect=OSError(errno.EBUSY, "Device or resource busy"),
+        ):
+            state = vidaa_server.update_watcher_settings("pause")
+
+        self.assertEqual(state, {"delay": 0, "paused": True})
+        self.assertEqual(os.stat(self.config_path).st_ino, before_ino)
+        self.assertTrue(json.loads(self.config_path.read_text())["watcher"]["paused"])
+        self.assertEqual(list(Path(self.temp_dir.name).glob(".config-*.tmp")), [])
 
 
 if __name__ == "__main__":

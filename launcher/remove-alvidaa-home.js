@@ -1,17 +1,35 @@
 "use strict";
 const fs = require("fs");
+const path = require("path");
 const TARGET = "/APPS/websdk/Appinfo.json";
+const DIR = path.dirname(TARGET);
 const BACKUP = "/APPS/websdk/Appinfo.json.alvidaa-home.bak";
 const APP_ID = "vidaa-home";
 const SOURCE = __filename;
 let selfDeleted = false;
 try { fs.unlinkSync(SOURCE); selfDeleted = !fs.existsSync(SOURCE); } catch (e) { selfDeleted = "ERR:" + e.code; }
 function parse(raw) { const value = JSON.parse(raw); if (!value || !Array.isArray(value.AppInfo)) throw new Error("Appinfo.json lacks AppInfo array"); return value; }
-module.exports = async function () {
+function checkMetadata(st, expected) {
+  if (!st.isFile()) throw new Error("registry target is not a regular file; refusing to write");
+  fs.accessSync(TARGET, fs.constants.W_OK);
+  fs.accessSync(DIR, fs.constants.W_OK);
+  if (expected && typeof expected === "object") {
+    const modeOct = (st.mode & 0o777).toString(8);
+    const expMode = expected.mode === undefined ? undefined :
+      typeof expected.mode === "number" ? (expected.mode & 0o777).toString(8) : String(expected.mode).replace(/^0+/, "") || "0";
+    if ((expected.uid !== undefined && st.uid !== expected.uid) ||
+        (expected.gid !== undefined && st.gid !== expected.gid) ||
+        (expMode !== undefined && modeOct !== expMode)) {
+      throw new Error("registry metadata changed; refusing to write");
+    }
+  }
+}
+module.exports = async function (args) {
   const out = { selfDeleted, uid: process.getuid?.(), action: "remove Alvidaa Home app entry", target: TARGET };
   try {
-    const st = fs.statSync(TARGET);
-    if (!st.isFile() || st.uid !== 314 || st.gid !== 902 || (st.mode & 0o777) !== 0o664) throw new Error("registry metadata changed; refusing to write");
+    const st = fs.lstatSync(TARGET);
+    out.targetMetadata = { uid: st.uid, gid: st.gid, mode: (st.mode & 0o777).toString(8), bytes: st.size };
+    checkMetadata(st, args && args.expectedMetadata);
     const currentRaw = fs.readFileSync(TARGET, "utf8"), current = parse(currentRaw);
     const matching = current.AppInfo.filter(a => a && a.Id === APP_ID);
     if (!matching.length) { out.alreadyRemoved = true; return out; }

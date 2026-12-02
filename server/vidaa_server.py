@@ -17,6 +17,7 @@ Usage: venv/bin/python server/vidaa_server.py [tv-ip] [port]
 Config: server/config.json (hidden apps, renames, watcher toggle)
 """
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -210,22 +211,60 @@ def update_watcher_settings(action, delay=None):
             raise ValueError("unsupported watcher action")
 
         config["watcher"] = watcher
-        temp_path = None
+        previous_text = None
         try:
-            with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=os.path.dirname(CONFIG_FILE),
-                    prefix=".config-", suffix=".tmp", delete=False) as f:
-                temp_path = f.name
-                json.dump(config, f, indent=2)
-                f.write("\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, CONFIG_FILE)
+            with open(CONFIG_FILE, encoding="utf-8") as f:
+                previous_text = f.read()
         except OSError:
-            if temp_path and os.path.exists(temp_path):
-                os.unlink(temp_path)
-            raise
+            previous_text = None
+        new_text = json.dumps(config, indent=2) + "\n"
+        _write_config_file(CONFIG_FILE, new_text, previous_text)
         return watcher_settings()
+
+
+def _write_config_file(path, new_text, previous_text=None):
+    """Write config atomically via rename, falling back to in-place on RO dir/bind-mount."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".",
+                prefix=".config-", suffix=".tmp", delete=False) as f:
+            temp_path = f.name
+            f.write(new_text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+        return
+    except OSError as exc:
+        if temp_path and os.path.exists(temp_path):
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+        if exc.errno not in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EBUSY, errno.EXDEV):
+            raise
+
+    # Hardened units with ProtectSystem=strict + file-only ReadWritePaths bind-mount
+    # config.json into a read-only parent directory; write in place to preserve the inode.
+    try:
+        with open(path, "r+", encoding="utf-8") as f:
+            f.seek(0)
+            f.write(new_text)
+            f.truncate()
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        if previous_text is not None:
+            try:
+                with open(path, "r+", encoding="utf-8") as f:
+                    f.seek(0)
+                    f.write(previous_text)
+                    f.truncate()
+                    f.flush()
+                    os.fsync(f.fileno())
+            except OSError:
+                pass
+        raise
 
 def configured_server_urls():
     """Return the configured server origin, Home URL, and report endpoint."""

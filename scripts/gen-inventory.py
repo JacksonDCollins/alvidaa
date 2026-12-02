@@ -12,7 +12,7 @@ rendered into TESTED-MODELS.md. Single source of truth is the JSON — never
 hand-edit the rendered tables.
 Usage: scripts/gen-inventory.py [--check]  (--check fails if output would change)
 """
-import json, sys, os
+import json, pathlib, re, sys, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -157,13 +157,29 @@ def replace_between(text, start, end, new):
     e = text.index(end)
     return text[:s + len(start)] + "\n" + new + "\n" + text[e:]
 
+
+def sync_counts(text, builds, guides):
+    text = re.sub(
+        r"(<!-- COUNT:BUILDS -->).*?(<!-- /COUNT:BUILDS -->)",
+        rf"\g<1>{builds}\g<2>",
+        text,
+    )
+    text = re.sub(
+        r"(<!-- COUNT:GUIDES -->).*?(<!-- /COUNT:GUIDES -->)",
+        rf"\g<1>{guides}\g<2>",
+        text,
+    )
+    return text
+
+
 def main():
     check = "--check" in sys.argv
     inv = json.load(open(INV))
     fw = inv["firmwares"]
+    guide_count = len(list((pathlib.Path(ROOT) / "docs" / "models").glob("*/*/README.md")))
 
     rd = open(README).read()
-    rd_new = replace_between(rd, *MARK, readme_table(fw))
+    rd_new = sync_counts(replace_between(rd, *MARK, readme_table(fw)), len(fw), guide_count)
     pb = open(PLAYBOOK).read()
     pb_new = replace_between(pb, *MARK, playbook_table(fw))
     tm = open(TESTED).read()

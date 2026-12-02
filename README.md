@@ -2,7 +2,7 @@
 
 ![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
 
-**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (36 builds / 31 guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
+**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->40<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->37<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
 Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
 
@@ -26,15 +26,16 @@ Built with — and designed for — AI coding sessions: point your agent at [AGE
 
 ---
 
-## Three ways to run the launcher
+## Four ways to run the launcher
 
-Lanes 1 and 2 share the same canvas page, protocol, and `config.json`. Lane 3 replaces the `/Launcher` route directly inside the vendor home engine.
+Lanes 1 and 2 share the same canvas page, protocol, and `config.json`. Lane 3 replaces the `/Launcher` route directly inside the vendor home engine. Lane 4 (experimental) stops `hisenseUI` completely and runs a standalone C++/GLES3 UI on DirectFB.
 
 | Lane | Where it runs | Root | Notes |
 | --- | --- | --- | --- |
 | **1. External bridge** | Python/Go bridge on a Pi, NAS, or PC + watcher bounce | No | **Default for most owners** — safe, reversible, no root needed |
 | **2. On-TV bridge** | `alvidaa-bridge` on TV loopback (`127.0.0.1`), kept alive at boot | Yes | Self-contained on the TV — no external box to keep awake |
-| **3. Native Home** | Vue/DOM component inside the vendor `operation-ui` engine | Yes | **Zero browser bounce, zero stock flash** — `native-alvidaa` (shown above) and `Free My TV` variants on one scaffold |
+| **3. Native Home** | Vue/DOM component inside the vendor `operation-ui` engine | Yes | **Default for rooted TVs** — zero browser bounce, zero stock flash, preserves stock Settings (`native-alvidaa` & `Free My TV`) |
+| **4. DirectFB C++** | Standalone C++/GLES3 UI + C++ supervisor (`backends/directfb-launcher/`) | Yes | **Experimental (55A7KAU / MTK9602)** — stops `hisenseUI` completely, ~17 ms Mali GLES3 frames, offline software-TV emulator |
 
 ```text
 LANE 1 — bridge elsewhere (no root)
@@ -54,7 +55,7 @@ vendor home engine ─► route[0].component for /Launcher replaced ─► nativ
                       (no browser, no bounce, stock Settings preserved)
 ```
 
-Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](launcher/README.md), and [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md).
+Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](launcher/README.md), [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md), and [docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md).
 
 ---
 
@@ -110,7 +111,8 @@ Newer `09.09` / `09.60` / `09.62` builds use different paths (such as `basic/fet
 | --- | --- |
 | `launcher/`, `server/`, `bridge/` | No-root web launcher, Python MQTT server, and Go loopback bridge |
 | `tools/launcher-host/` | Lane 3 native Home scaffold (`native-alvidaa`, `Free My TV`, rollback & verification) |
-| `docs/models/<Model>/<FW>/` | **31 model- and firmware-specific guides**, evidence, and modding notes |
+| `backends/directfb-launcher/` | Lane 4 (experimental) standalone C++/GLES3 DirectFB launcher, C++ supervisor, and offline software-TV emulator |
+| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->37<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
 | `docs/research/` | `inventory.json`, `exploits.json`, [TESTED-MODELS.md](docs/research/TESTED-MODELS.md), [EXPLOITS.md](docs/research/EXPLOITS.md), and the patched-firmware playbook |
 | `docs/launcher/` | Deployment guides, lane architecture ([LANES.md](docs/launcher/LANES.md)), and Android launcher comparisons |
 | `docs/project/` | [STORY.md](docs/project/STORY.md) and the AI prompt ladder ([HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md)) |
