@@ -58,6 +58,7 @@ builds.
 | 43E7HQ (internal 43A56FEVS) | FR (EU) | MTK9602 (armv7l) | U09.09 (build family; Hisense_GetOSVersion not read) | V0000.09.09G.P0930 | ? | Chromium 111 (Linux armv7l) | untested | achieved | [@AlexBsrd](https://github.com/AlexBsrd) |
 | 85U75LEVS (serial type 85U7LE) | EU_B (RUS) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | U09.61 | V0000.09.61B.Q0704 (EU_B) | ? | Chromium 111 "odin" (Browser/8.3.2, aarch64 UA) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
 | 55U61KEVS | EU_A (DNK) | MTK9618 | U07.50 | V0000.07.50T.N1222 | ? | Chromium 100.0.4896.127 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
+| 55U77SL (internal 55U73SEVS_26, serial type 55U7SE) | EU_B (RUS) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | U09.60 | V0000.09.60B.Q0516 | ? | Chromium 111 "odin" (armv7l; UA PageReader/5.2.1) | working | achieved | [@Malifer1](https://github.com/Malifer1) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit
@@ -252,6 +253,12 @@ never hand-edit between the markers.
 - `file_bridge_write` **open** — fileWrite mode 6 (base /APPS) works with the writedata key and ../ traversal; there is no mkdir/list/symlink API.
 - `identity_gate` **n-a** — serviceManager.checkIdentifier() returns true unconditionally; no appconfig/503 gate on this build.
 - `root` **achieved** — Verified uid 0 with CapEff 0000003fffffffff; key-only Dropbear 2022.83 on 8008; PTY; 8008 ACCEPT in INPUT + FIREWALL_IN_EULAON; boot-persistent across a cold boot.
+
+**55U77SL (internal 55U73SEVS_26, serial type 55U7SE) — V0000.09.60B.Q0516**
+- `launcher` **working** — Lane-3 native Home (Free My TV 75U8QTUK port) via the 65a85qevs profile; Lanes 1/2 external/on-TV web bridge not exercised.
+- `native_home` **working** — Free My TV (75U8QTUK port) component swap into the CHB operation-ui app.js (byte-identical to 65A85QEVS / 09.60A); rendering + cold-boot survival verified.
+- `file_bridge_write` **open** — basic/fetcher fetchFile wrote sw2.js and installer.ipk as uid 314 ('download finished'); direct hiutils.fileWrite was not probed.
+- `root` **achieved** — Fetcher (basic/fetcher fetchFile, uid 314) → superwatch 83/82 → opkg postinst uid 0 (CapEff 0000003fffffffff) → key-only static ARMv7 Dropbear 2022.83 on :8008. Boot persistence via re_sshd serviceList autostart (re-arms ~30s after cold boot, verified across two cold boots).
 <!-- INVENTORY_DETAIL:END -->
 
 ## Community reports awaiting details

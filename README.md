@@ -164,6 +164,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 | 43E7HQ | V0000.09.09G.P0930 | untested | achieved | [@AlexBsrd](https://github.com/AlexBsrd) |
 | 85U75LEVS | V0000.09.61B.Q0704 (EU_B) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
 | 55U61KEVS | V0000.07.50T.N1222 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
+| 55U77SL | V0000.09.60B.Q0516 | working | achieved | [@Malifer1](https://github.com/Malifer1) |
 <!-- INVENTORY:END -->
 
 **Report yours by PR, not issue** — run `python3 scripts/report.py` (or add a row to [inventory.json](docs/research/inventory.json) and run `scripts/gen-inventory.py`). Model report PRs are **docs + JSON only** (`./scripts/check.sh` enforces this).
