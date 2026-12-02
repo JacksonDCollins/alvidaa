@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Offline tests for install-standalone.py (never-touch.json enforcement, install/disable/enable/uninstall, IPK/shell hook rollback) and alvidaa-directfb-boot.sh."""
+
+from pathlib import Path
+import gzip
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+HERE = Path(__file__).resolve().parent
+INSTALLER_PATH = HERE / 'tv-runner/install-standalone.py'
+BOOT_SCRIPT = HERE / 'tv-runner/alvidaa-directfb-boot.sh'
+
+
+def load_installer():
+    spec = importlib.util.spec_from_file_location('install_standalone', INSTALLER_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def make_synthetic_ipk(postinst_bytes: bytes) -> bytes:
+    """Build a minimal valid ar/IPK archive with debian-binary, control.tar.gz, and data.tar.gz."""
+    def ar_entry(name: str, body: bytes) -> bytes:
+        hdr = (
+            name.ljust(16)
+            + '0'.ljust(12)
+            + '0'.ljust(6)
+            + '0'.ljust(6)
+            + '100644'.ljust(8)
+            + str(len(body)).ljust(10)
+            + '`\n'
+        ).encode('ascii')
+        return hdr + body + (b'\n' if len(body) % 2 else b'')
+
+    ctrl_buf = io.BytesIO()
+    with tarfile.open(fileobj=ctrl_buf, mode='w') as tf:
+        info = tarfile.TarInfo('./postinst')
+        info.size = len(postinst_bytes)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(postinst_bytes))
+    ctrl_gz = gzip.compress(ctrl_buf.getvalue(), mtime=0)
+
+    data_buf = io.BytesIO()
+    with tarfile.open(fileobj=data_buf, mode='w') as tf:
+        payload = b'synthetic-root-payload\n'
+        info = tarfile.TarInfo('./README')
+        info.size = len(payload)
+        tf.addfile(info, io.BytesIO(payload))
+    data_gz = gzip.compress(data_buf.getvalue(), mtime=0)
+
+    return b'!<arch>\n' + ar_entry('debian-binary', b'2.0\n') + ar_entry('control.tar.gz', ctrl_gz) + ar_entry('data.tar.gz', data_gz)
+
+
+def make_candidate_dir(directory: Path, binary_name: str, content: bytes, role: str | None = None) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    bin_path = directory / binary_name
+    bin_path.write_bytes(content)
+    bin_path.chmod(0o755)
+    manifest = {
+        'cxxAbi': {'status': 'compatible'},
+        'glibcVersions': ['GLIBC_2.4', 'GLIBC_2.28'],
+        'bytes': len(content),
+        'sha256': hashlib.sha256(content).hexdigest(),
+    }
+    if role is not None:
+        manifest['role'] = role
+    (directory / 'build.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+
+class InstallStandaloneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_installer()
+        self.td = tempfile.TemporaryDirectory(prefix='alvidaa-inst-')
+        self.root = Path(self.td.name)
+        self.ui_dir = self.root / 'ui_build'
+        self.sup_dir = self.root / 'sup_build'
+        self.assets_dir = self.root / 'assets'
+        self.local_tv = self.root / 'tv_root'
+        self.local_tv.mkdir()
+
+        make_candidate_dir(self.ui_dir, 'native-replacement-fmtv', b'\x7fELF-mock-ui')
+        make_candidate_dir(self.sup_dir, 'alvidaa-supervisor', b'\x7fELF-mock-sup', role='alvidaa-supervisor')
+        self.assets_dir.mkdir()
+        (self.assets_dir / 'catalog.json').write_text('{"apps":[],"inputs":[]}\n', encoding='utf-8')
+        (self.assets_dir / 'font.ttf').write_bytes(b'mock-font-bytes')
+
+    def tearDown(self) -> None:
+        self.td.cleanup()
+
+    def test_never_touch_guard_refuses_all_forbidden_paths_and_traversals(self) -> None:
+        guard = self.mod.NeverTouchGuard()
+        forbidden = [
+            '/opt/hisenseUI/startgui.sh',
+            '/usr/local/scripts/start-hisense.sh',
+            '/OAD/pkgs/download/foo.ipk',
+            '/APPS/channelA/hisenseUI/index.html',
+            '/APPS/pkgs/NewUpdatedIPK.txt',
+            '/var/tvservice/reset_working',
+            '/var/local/oem/test',
+            '/var/local/alvidaa/config.json.bak-nativetest',
+            '/var/local/alvidaa/config.json.bak-native-home',
+            '/dev/mmcblk0p20',
+            '/var/local/alvidaa/../../../opt/hisenseUI/startgui.sh',
+            '/var/local/alvidaa/../../../OAD/evil',
+        ]
+        for p in forbidden:
+            with self.assertRaises(self.mod.NeverTouchError, msg=f'should refuse {p}'):
+                guard.assert_allowed(p)
+
+        # Allowed standalone paths pass.
+        self.assertEqual(guard.assert_allowed('/var/local/alvidaa/directfb'), '/var/local/alvidaa/directfb')
+        self.assertEqual(guard.assert_allowed('/var/local/alvidaa/directfb/bin/alvidaa-supervisor'),
+                         '/var/local/alvidaa/directfb/bin/alvidaa-supervisor')
+        self.assertEqual(guard.assert_allowed('/APPS/installer.ipk'), '/APPS/installer.ipk')
+
+    def test_live_host_requires_execute_flag(self) -> None:
+        r = subprocess.run(
+            ['python3', str(INSTALLER_PATH), 'install',
+             '--ui-dir', str(self.ui_dir),
+             '--supervisor-dir', str(self.sup_dir),
+             '--assets-dir', str(self.assets_dir),
+             '--host', '192.0.2.1'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('--execute', r.stderr)
+
+    def test_install_status_disable_enable_uninstall_with_shell_hook(self) -> None:
+        hook_rel = 'var/local/alvidaa/boot-hook.sh'
+        hook_host = self.local_tv / hook_rel
+        hook_host.parent.mkdir(parents=True, exist_ok=True)
+        orig_hook = b'#!/bin/sh\necho "existing boot hook"\n'
+        hook_host.write_bytes(orig_hook)
+        hook_host.chmod(0o755)
+
+        common = [
+            'python3', str(INSTALLER_PATH),
+            '--ui-dir', str(self.ui_dir),
+            '--supervisor-dir', str(self.sup_dir),
+            '--assets-dir', str(self.assets_dir),
+            '--local-root', str(self.local_tv),
+        ]
+
+        # 1) Plan (dry run)
+        p = subprocess.run(common + ['plan', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
+        plan = json.loads(p.stdout)
+        self.assertTrue(plan['neverTouchVerified'])
+        self.assertEqual(plan['hookType'], 'shell')
+
+        # 2) Install
+        inst = subprocess.run(common + ['install', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
+        inst_res = json.loads(inst.stdout)
+        self.assertTrue(inst_res['ok'])
+        self.assertTrue(inst_res['enabled'])
+        self.assertIn(b'BEGIN ALVIDAA_DIRECTFB_LAUNCHER_V1', hook_host.read_bytes())
+
+        # Save user prefs to verify --keep-prefs on uninstall.
+        prefs_file = self.local_tv / 'var/local/alvidaa/directfb/state/alvidaa-prefs.json'
+        prefs_file.write_text('{"alvidaa_favorites":["42"]}\n', encoding='utf-8')
+
+        # 3) Status
+        st = subprocess.run(common + ['status'], check=True, capture_output=True, text=True)
+        st_res = json.loads(st.stdout)
+        self.assertTrue(st_res['installed'])
+        self.assertTrue(st_res['enabled'])
+        self.assertFalse(st_res['disabled'])
+        self.assertTrue(st_res['filesIntact'])
+        self.assertTrue(st_res['hookIntact'])
+
+        # 4) Disable & Enable (clearing fallback marker)
+        fb_file = self.local_tv / 'var/local/alvidaa/directfb/runtime/fallback.json'
+        fb_file.write_text('{"bootId":"x"}\n', encoding='utf-8')
+        subprocess.run(common + ['disable'], check=True, capture_output=True, text=True)
+        self.assertTrue((self.local_tv / 'var/local/alvidaa/directfb/disabled').exists())
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/enabled').exists())
+
+        subprocess.run(common + ['enable', '--clear-fallback'], check=True, capture_output=True, text=True)
+        self.assertTrue((self.local_tv / 'var/local/alvidaa/directfb/enabled').exists())
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/disabled').exists())
+        self.assertFalse(fb_file.exists())
+
+        # 5) Uninstall with --keep-prefs -> exact byte-for-byte hook restoration!
+        un = subprocess.run(common + ['uninstall', '--keep-prefs'], check=True, capture_output=True, text=True)
+        un_res = json.loads(un.stdout)
+        self.assertTrue(un_res['ok'])
+        self.assertTrue(un_res['hookRestored'])
+        self.assertEqual(hook_host.read_bytes(), orig_hook)
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb').exists())
+        prefs_bak = self.local_tv / 'var/local/alvidaa/directfb-prefs.backup.json'
+        self.assertTrue(prefs_bak.exists())
+        self.assertIn('alvidaa_favorites', prefs_bak.read_text(encoding='utf-8'))
+
+    def test_install_and_exact_rollback_with_ipk_postinst(self) -> None:
+        ipk_rel = 'APPS/installer.ipk'
+        ipk_host = self.local_tv / ipk_rel
+        ipk_host.parent.mkdir(parents=True, exist_ok=True)
+        orig_postinst = (
+            b'#!/bin/sh\n'
+            b'echo "--- step: ssh ---"\n'
+            b'echo "--- native Home: no extra launcher server ---"\n'
+            b'  echo "--- step: done ---"\n'
+        )
+        orig_ipk = make_synthetic_ipk(orig_postinst)
+        ipk_host.write_bytes(orig_ipk)
+
+        common = [
+            'python3', str(INSTALLER_PATH),
+            '--ui-dir', str(self.ui_dir),
+            '--supervisor-dir', str(self.sup_dir),
+            '--assets-dir', str(self.assets_dir),
+            '--local-root', str(self.local_tv),
+        ]
+        subprocess.run(common + ['install', '--ipk-path', '/' + ipk_rel], check=True, capture_output=True, text=True)
+        self.assertNotEqual(ipk_host.read_bytes(), orig_ipk)
+
+        # Uninstall restores original IPK byte-for-byte.
+        un = subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True)
+        self.assertTrue(json.loads(un.stdout)['hookRestored'])
+        self.assertEqual(ipk_host.read_bytes(), orig_ipk)
+
+    def test_boot_script_kill_switch_and_invocation(self) -> None:
+        d = self.root / 'boot_test'
+        for sub in ('bin', 'assets', 'state', 'runtime'):
+            (d / sub).mkdir(parents=True)
+        called = d / 'called.txt'
+        sup = d / 'bin/alvidaa-supervisor'
+        sup.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > {called}\n', encoding='utf-8')
+        sup.chmod(0o755)
+        ui = d / 'bin/alvidaa-ui'
+        ui.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        ui.chmod(0o755)
+
+        env = {
+            **os.environ,
+            'ALVIDAA_DIRECTFB_ROOT': str(d),
+            'ALVIDAA_BOOT_WAIT_SEC': '2',
+            'ALVIDAA_MIN_UPTIME_SEC': '0',
+            'ALVIDAA_BOOT_SKIP_BASELINE': '1',
+            'ALVIDAA_LOG_FILE': str(d / 'boot.log'),
+        }
+
+        # Without enabled flag -> exits 0 silently without calling supervisor.
+        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
+        self.assertFalse(called.exists())
+
+        # With both enabled and disabled -> disabled wins.
+        (d / 'enabled').write_text('enabled\n', encoding='utf-8')
+        (d / 'disabled').write_text('disabled\n', encoding='utf-8')
+        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
+        self.assertFalse(called.exists())
+
+        # Removing disabled -> calls supervisor with --run and expected paths.
+        (d / 'disabled').unlink()
+        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
+        self.assertTrue(called.exists())
+        args_str = called.read_text(encoding='utf-8')
+        self.assertIn('--run', args_str)
+        self.assertIn('--stop-file ' + str(d / 'disabled'), args_str)
+        self.assertIn('--boot-state ' + str(d / 'runtime'), args_str)
+
+
+if __name__ == '__main__':
+    unittest.main()

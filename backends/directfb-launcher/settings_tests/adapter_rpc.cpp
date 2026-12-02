@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MIT
+#include "../native_settings_rpc.hpp"
+#include "../native_settings_adapter.hpp"
+#include "../native_settings_controller.hpp"
+#include <cassert>
+#include <map>
+#include <iostream>
+#include <stdexcept>
+using namespace native_settings;
+// Deterministic host-only pauses, independent of the shared RPC gate.
+struct RpcPause {
+    std::mutex mutex;std::condition_variable cv;unsigned remaining=0;bool entered=false,released=false;
+    void arm(unsigned calls=1){std::lock_guard<std::mutex> l(mutex);remaining=calls;entered=released=false;}
+    void hit(){std::unique_lock<std::mutex> l(mutex);if(!remaining||--remaining)return;entered=true;cv.notify_all();cv.wait(l,[&]{return released;});}
+    void wait(){std::unique_lock<std::mutex> l(mutex);assert(cv.wait_for(l,std::chrono::seconds(2),[&]{return entered;}));}
+    void release(){std::lock_guard<std::mutex> l(mutex);released=true;cv.notify_all();}
+};
+struct FakeModel;
+struct Object {virtual ~Object(){}FakeModel* owner=nullptr;std::string key,text;int value=40,min=0,max=100;std::vector<std::string> vector;lomodelapi::Observer* observer=nullptr;};
+struct FakeModel {
+    std::recursive_mutex gate;std::map<std::string,Object> objects;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
+    RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0,actionError=0;
+    bool allowed=true,apply=false,applyPictureMode=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
+    Object& object(const std::string& key){Object& o=objects[key];o.owner=this;o.key=key;return o;}
+    static int type(void*,const std::string& key){if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
+    static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
+    static void disconnect(void*,const std::string&,lomodelapi::Observer*,void* access){static_cast<Object*>(access)->observer=nullptr;}
+    static int integer(void* p){return static_cast<Object*>(p)->value;}
+    static int minimum(void* p){return static_cast<Object*>(p)->min;}
+    static int maximum(void* p){return static_cast<Object*>(p)->max;}
+    static void text(void* p,std::string& s){s=static_cast<Object*>(p)->text;}
+    static void size(void* p,int& n){n=int(static_cast<Object*>(p)->vector.size());}
+    static void vector(void* p,std::vector<std::string>& v){v=static_cast<Object*>(p)->vector;}
+    static int setInteger(void* p,int n){auto& o=*static_cast<Object*>(p);o.owner->setter.hit();o.owner->writes.push_back(o.key);o.owner->lastValue=n;if(o.owner->throwSetter)throw std::runtime_error("uncertain setter");if(o.owner->sendStatus)return o.owner->sendStatus;if(o.owner->apply)o.value=n;return 0;}
+    static void setString(void* p,const std::string& s){auto& o=*static_cast<Object*>(p);o.owner->writes.push_back(o.key);o.text=s;}
+    static void invoke(void* p,unsigned& request,const std::vector<lomodelapi::Argument>& args){
+        auto& o=*static_cast<Object*>(p);o.owner->args=args;o.owner->writes.push_back(o.key);request=71;
+        auto* observer=dynamic_cast<lomodelapi::ObserverAction*>(o.observer);assert(observer);o.owner->observer=observer;
+        observer->result(70,{});
+        if(o.owner->actionError){observer->error(71,o.owner->actionError);return;}
+        if(o.owner->applyPictureMode&&o.key=="kilby.sl2.action.video.set.picture.adjustment"&&!args.empty())
+            o.owner->object("kilby.sl2.i32.video.enum.picture.adjustment").value=std::stoi(args[0].value);
+        observer->result(71,{}); // synchronous and stale callbacks
+    }
+    NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;return a;}
+    void value(int n){std::lock_guard<std::recursive_mutex> l(gate);object(controls[0].key).value=n;}
+    size_t count(){std::lock_guard<std::recursive_mutex> l(gate);return writes.size();}
+};
+struct Transport:NativeSettingsRpc {
+    FakeModel& model;
+    explicit Transport(FakeModel& m):NativeSettingsRpc(m.abi(),m.gate),model(m){}
+    bool initializeWorker(){return true;}
+    bool policy(){std::lock_guard<std::recursive_mutex> l(model.gate);return model.allowed;}
+    bool ownership(unsigned& revision){std::lock_guard<std::recursive_mutex> l(model.gate);revision=model.source;return true;}
+};
+static Snapshot admitted(){Snapshot s;s.available=s.qualified=true;s.revision=1;s.expires=settingsMonotonicMs()+1000;s.minimum=0;s.maximum=100;s.value=40;return s;}
+static Request request(Contract id,uint64_t sequence=1){Request r;r.id=id;r.generation=1;r.sequence=sequence;r.revision=1;r.value=41;return r;}
+static void transportTests(){
+    { // Numeric send failures are not successful submissions.
+        FakeModel rejected;Transport transport(rejected);rejected.apply=true;
+        Snapshot state=admitted();Request attempt=request(Contract::Volume);
+        NativeSettingsRpc::Tag tag;tag.generation=tag.sequence=1;
+        for(int status:{-11,-22}){
+            rejected.sendStatus=status;
+            assert(!transport.execute(attempt,state,settingsMonotonicMs(),0,tag,[]{return true;}));
+            assert(rejected.object(controls[0].key).value==40);
+        }
+        rejected.sendStatus=0;
+        assert(transport.execute(attempt,state,settingsMonotonicMs(),0,tag,[]{return true;}));
+        // This fixture explicitly applies; production zero alone is not completion.
+        assert(rejected.object(controls[0].key).value==41);
+    }
+    FakeModel model;Transport rpc(model);Snapshot s;
+    assert(rpc.read(Contract::Volume,s)&&s.value==40&&s.minimum==0&&s.maximum==100);
+    assert(!rpc.read(Contract::ChangePin,s)&&!rpc.read(Contract::PinConfirm,s)&&!rpc.read(Contract::WifiConnect,s));
+    model.object("kilby.sl2.str.network.ip-address").text="192.0.2.2";
+    assert(rpc.read(Contract::NetworkAddress,s)&&s.display=="192.0.2.2");
+    model.object("kilby.sl2.str.network.ip-address").text=std::string(65,'a');assert(!rpc.read(Contract::NetworkAddress,s));
+    model.object("kilby.sl2.vstr.get.dvbt.channel.number").vector={"6","7"};
+    assert(rpc.read(Contract::ManualTune,s)&&s.tuningChannels.size()==2&&!s.qualified&&s.tunerProfile==TunerProfile::Unqualified);
+    model.object("kilby.sl2.vstr.get.dvbt.channel.number").vector.resize(257);assert(!rpc.read(Contract::ManualTune,s));
+    s=admitted();Request r=request(Contract::Volume);NativeSettingsRpc::Tag tag;tag.generation=tag.sequence=1;
+    unsigned admissions=0;const auto deny=[&]{++admissions;return false;};
+    assert(!rpc.execute(r,s,settingsMonotonicMs(),0,tag,deny)&&admissions==1&&model.count()==0);
+    assert(rpc.execute(r,s,settingsMonotonicMs(),0,tag,[]{return true;}));assert(model.lastValue==41&&model.writes.back()==controls[0].key);
+    tag.sequence=2;assert(!rpc.execute(r,s,settingsMonotonicMs(),0,tag,[]{return true;}));tag.sequence=1;
+    r=request(Contract::InputLocks);s.inputSources.push_back({"HDMI1","HDMI 1"});s.lockedSources={"OPAPP"};r.target="HDMI1";r.enabled=true;
+    assert(!rpc.execute(r,s,settingsMonotonicMs(),0,tag,deny)&&admissions==2&&model.count()==1);
+    assert(rpc.execute(r,s,settingsMonotonicMs(),0,tag,[]{return true;}));assert(model.object(descriptor(r.id)->key).text=="OPAPP,HDMI1");
+    r=request(Contract::PictureMode);r.value=2;s.choices={{2,"Cinema"}};
+    assert(!rpc.execute(r,s,settingsMonotonicMs(),0,tag,deny)&&admissions==3&&model.count()==2);
+    assert(rpc.execute(r,s,settingsMonotonicMs(),0,tag,[]{return true;}));assert(model.args.size()==3);
+    assert(model.args[0].value=="2"&&model.args[1].value=="1"&&model.args[2].value=="1");
+    for(unsigned i=0;i<3;++i)assert(model.args[i].index==int(i)&&model.args[i].reserved_type==0&&model.args[i].reserved_flags==0);
+    NativeSettingsRpc::Observation event;auto stale=tag;stale.stage=1;assert(!rpc.pollAction(stale,event));
+    assert(rpc.pollAction(tag,event)&&event.request==71&&!event.error&&event.tag==tag);
+    assert(!rpc.pollAction(tag,event));model.observer->error(71,9);assert(rpc.pollAction(tag,event)&&event.error&&event.code==9);
+    rpc.releaseAction();
+    r=request(Contract::PinConfirm);r.secret=reinterpret_cast<const char*>(1);r.secretSize=4;assert(!rpc.execute(r,s,settingsMonotonicMs(),0,tag,[]{return true;}));
+    for(const auto& key:model.reads)assert(key.find("parental.lock.pin")==std::string::npos&&key.find("passphrase")==std::string::npos);
+}
+typedef NativeSettingsAdapter<Transport> Service;
+static Snapshot awaitRead(Service& service,Contract id,uint64_t epoch=1){
+    Snapshot s;for(int i=0;i<100;++i){service.ownership(true,epoch);if(service.read(id,s))return s;std::this_thread::sleep_for(std::chrono::milliseconds(5));}assert(false);return s;
+}
+static Completion awaitCompletion(Service& service,Request r,uint64_t epoch=1){
+    Completion c;for(int i=0;i<100;++i){service.ownership(true,epoch);if(service.poll(r.generation,r.sequence,c))return c;std::this_thread::sleep_for(std::chrono::milliseconds(5));}assert(false);return c;
+}
+static void adapterTests(){
+    { // Stock bar: a returned non-zero legacy setter status settles as Failed.
+        FakeModel rejected;rejected.sendStatus=-22;Transport transport(rejected);
+        RpcQualification qualified;qualified.serializedWorkerReads=qualified.legacyScalarObservedWrites=true;
+        Service failed(transport,qualified);Snapshot fresh=awaitRead(failed,Contract::Volume);
+        Request attempt=request(Contract::Volume);attempt.revision=fresh.revision;
+        assert(failed.submit(attempt,true));
+        Completion result=awaitCompletion(failed,attempt);
+        assert(result.result==Result::Failed&&result.settled&&result.setterStatus==-22&&rejected.count()==1);
+        assert(rejected.object(controls[0].key).value==40);
+        assert(failed.ownership(false,2));
+    }
+    { // Status 0 without the requested getter value inside the window settles as Failed.
+        FakeModel unapplied;Transport transport(unapplied);
+        RpcQualification qualified;qualified.serializedWorkerReads=qualified.legacyScalarObservedWrites=true;
+        Service failed(transport,qualified);Snapshot fresh=awaitRead(failed,Contract::Volume);
+        Request attempt=request(Contract::Volume);attempt.revision=fresh.revision;
+        assert(failed.submit(attempt,true));Completion result;bool done=false;
+        for(int i=0;i<500&&!done;++i){failed.ownership(true,1);done=failed.poll(attempt.generation,attempt.sequence,result);if(!done)std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(done&&result.result==Result::Failed&&result.settled&&result.setterStatus==0&&unapplied.count()==1);
+    }
+    FakeModel model;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    Snapshot s=awaitRead(service,Contract::Volume);assert(s.qualified);
+    Snapshot unsupported=awaitRead(service,Contract::Colour);assert(!unsupported.qualified);
+    Request r=request(Contract::Volume);r.revision=s.revision;
+    assert(!service.submit(r,false));Request invalid=r;invalid.revision++;assert(!service.submit(invalid,true));
+    invalid=r;invalid.value=101;assert(!service.submit(invalid,true));
+    invalid.secret=reinterpret_cast<const char*>(1);invalid.secretSize=4;assert(!service.submit(invalid,true));
+    invalid=r;invalid.id=Contract::WifiConnect;assert(!service.submit(invalid,true));
+    assert(service.submit(r,true));assert(!service.submit(r,true));
+    for(int i=0;i<100&&!model.count();++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(model.count()==1);
+    Completion c;assert(!service.poll(9,9,c)&&!service.poll(r.generation,r.sequence,c)); // setter return != success
+    model.value(41);c=awaitCompletion(service,r);assert(c.result==Result::Succeeded&&c.settled);
+    assert(!service.submit(r,true)); // replay
+    s=awaitRead(service,Contract::Volume);r=request(Contract::Volume,2);r.revision=s.revision;r.value=42;
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.allowed=false;}
+    assert(service.submit(r,true));c=awaitCompletion(service,r);assert(c.result==Result::Rejected&&model.count()==1);
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.allowed=true;}
+    service.ownership(false,2);service.ownership(true,2);Snapshot absent;assert(!service.read(Contract::Volume,absent)); // revoked epoch cannot revive
+    s=awaitRead(service,Contract::Volume,3);r=request(Contract::Volume,3);r.revision=s.revision;r.value=43;
+    {std::lock_guard<std::recursive_mutex> blockedRpc(model.gate);
+     const uint64_t start=settingsMonotonicMs();
+     assert(service.submit(r,true));assert(!service.cancel(99,99));assert(!service.cancel(r.generation,r.sequence));
+     Completion pending;assert(!service.poll(r.generation,r.sequence,pending));
+     assert(settingsMonotonicMs()-start<100); // callbacks cannot wait on the blocked RPC gate
+    }
+    c=awaitCompletion(service,r,3);assert(c.result==Result::Cancelled);
+    s=awaitRead(service,Contract::Volume,3);r=request(Contract::Volume,4);r.revision=s.revision;r.value=44;assert(service.submit(r,true));
+    for(int i=0;i<100&&model.count()<2;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(model.count()==2);
+    assert(!service.cancel(r.generation,r.sequence));
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    assert(!service.poll(r.generation,r.sequence,c)&&model.count()==2); // old baseline is NOT cancellation
+    model.value(44); // authoritative apply observation in this ordered fake only
+    for(int i=0;i<100&&model.count()<3;++i){service.ownership(true,3);std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+    assert(model.count()==3);
+    model.value(41);c=awaitCompletion(service,r,3);assert(c.result==Result::Cancelled&&c.settled);
+    s=awaitRead(service,Contract::Volume,3);r=request(Contract::Volume,5);r.revision=s.revision;r.value=45;
+    {std::lock_guard<std::recursive_mutex> blockedRpc(model.gate);assert(service.submit(r,true));++model.source;}
+    c=awaitCompletion(service,r,3);assert(c.result==Result::Rejected&&model.count()==3); // stale source receipt
+    s=awaitRead(service,Contract::Volume,3);r=request(Contract::Volume,6);r.revision=s.revision;r.value=46;
+    {std::lock_guard<std::recursive_mutex> blockedRpc(model.gate);assert(service.submit(r,true));service.ownership(false,4);}
+    c=awaitCompletion(service,r,5);assert(c.result==Result::Rejected&&model.count()==3); // old epoch cannot authorize work
+    service.revoke(100);service.revoke(100);assert(!service.pairChoice(1,1,100,true));
+    // New persistent workflows cannot be enabled even with both legacy facts.
+    for(const auto& d:descriptors())if(d.legacy<0){Request denied=request(d.id,100);assert(!service.submit(denied,true));}
+    // No worker or reads by default; integration retains the nine-control lane.
+    Service disabled(rpc);assert(!disabled.enabled());disabled.ownership(true,1);assert(!disabled.read(Contract::Volume,s));
+}
+static Completion awaitTerminal(Service& service,const Request& r){
+    Completion c;for(int i=0;i<100;++i){if(service.poll(r.generation,r.sequence,c))return c;std::this_thread::sleep_for(std::chrono::milliseconds(5));}assert(false);return c;
+}
+enum class BoundaryLoss {Revoked,StaleEpoch,Cancelled,ExpiredCapability,ExpiredLease};
+static void finalAdmissionRejected(BoundaryLoss loss){
+    FakeModel model;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    const Snapshot s=awaitRead(service,Contract::Volume);Request r=request(Contract::Volume);r.revision=s.revision;
+    model.attachment.arm(2); // operation read, then actual setter attachment
+    assert(service.submit(r,true));model.attachment.wait();
+    const uint64_t start=settingsMonotonicMs();
+    switch(loss){
+    case BoundaryLoss::Revoked:assert(service.ownership(false,2));break;
+    case BoundaryLoss::StaleEpoch:assert(service.ownership(true,2));break;
+    case BoundaryLoss::Cancelled:
+        assert(!service.cancel(9,9));assert(!service.cancel(r.generation,r.sequence));break;
+    case BoundaryLoss::ExpiredCapability:
+        std::this_thread::sleep_for(std::chrono::milliseconds(275));
+        assert(service.ownership(true,1)); // lease fresh, original capability expired
+        break;
+    case BoundaryLoss::ExpiredLease:std::this_thread::sleep_for(std::chrono::milliseconds(525));break;
+    }
+    if(loss!=BoundaryLoss::ExpiredCapability&&loss!=BoundaryLoss::ExpiredLease)assert(settingsMonotonicMs()-start<100);
+    Request replacement=r;++replacement.sequence;assert(!service.submit(replacement,true));
+    model.attachment.release();
+    const Completion c=awaitTerminal(service,r);
+    assert(c.settled&&(c.result==Result::Rejected||c.result==Result::Cancelled));
+    assert(model.count()==0); // acknowledged revocation must precede ZERO writes
+    assert(service.ownership(false,3));
+}
+static void admittedRevocation(){
+    FakeModel model;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    Snapshot s=awaitRead(service,Contract::Volume);Request r=request(Contract::Volume);r.revision=s.revision;
+    model.setter.arm();assert(service.submit(r,true));model.setter.wait();
+    const uint64_t start=settingsMonotonicMs();
+    assert(!service.ownership(false,2)); // admitted, but setter has not written yet
+    assert(!service.cancel(r.generation,r.sequence));Completion c;assert(!service.poll(r.generation,r.sequence,c));
+    Request next=r;++next.sequence;assert(!service.submit(next,true));
+    assert(settingsMonotonicMs()-start<100); // no UI callback waits for vendor call
+    model.setter.release();assert(model.count()==1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    assert(!service.ownership(false,2)&&!service.poll(r.generation,r.sequence,c));
+    assert(!service.cancel(r.generation,r.sequence)&&model.count()==1); // no rollback under revoked scope
+    assert(!service.ownership(true,3)&&!service.submit(next,true)); // new epoch cannot discard pending work
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    assert(!service.poll(r.generation,r.sequence,c)&&model.count()==1);
+}
+static void uncertainSetter(){
+    FakeModel model;model.throwSetter=true;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    Snapshot s=awaitRead(service,Contract::Volume);Request r=request(Contract::Volume);r.revision=s.revision;
+    model.setter.arm();assert(service.submit(r,true));model.setter.wait();model.setter.release();
+    assert(model.count()==1);std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    Completion c;assert(!service.poll(r.generation,r.sequence,c));
+    assert(!service.cancel(r.generation,r.sequence));assert(!service.ownership(false,2));
+    Request next=r;++next.sequence;assert(!service.submit(next,true));
+}
+static void rollbackAdmissionRevoked(){
+    FakeModel model;model.apply=true;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    Snapshot s=awaitRead(service,Contract::Volume);Request r=request(Contract::Volume);r.revision=s.revision;
+    model.setter.arm();assert(service.submit(r,true));model.setter.wait();
+    assert(!service.cancel(r.generation,r.sequence));model.attachment.arm(2);model.setter.release();
+    model.attachment.wait(); // observed apply, but rollback is not yet admitted
+    assert(!service.ownership(false,2));model.attachment.release();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    Completion c;assert(!service.poll(r.generation,r.sequence,c)&&!service.cancel(r.generation,r.sequence));
+    assert(model.count()==1&&!service.ownership(false,2));
+}
+static void reviewedScalarSurvivesSlowReview(){
+    FakeModel model;model.apply=true;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    awaitRead(service,Contract::Brightness);
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Picture));
+    auto rows=ui.rows();size_t row=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Brightness"){row=i;break;}
+    assert(row<rows.size());
+    ui.activate(row);assert(ui.screen()==Controller::Screen::Scalar);
+    ui.adjust(1);ui.adjust(1);ui.adjust(1);
+    // Spend >1000ms (past a single snapshot TTL) across Scalar and Confirm while ticking.
+    for(int i=0;i<24;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    for(int i=0;i<24;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(0);assert(ui.pending()&&ui.screen()==Controller::Screen::Pending);
+    for(int i=0;i<100&&ui.pending();++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(!ui.pending()&&model.count()==1&&ui.screen()==Controller::Screen::Message);
+    assert(ui.rows()[0].label=="Device confirmed the operation.");
+    Snapshot after=awaitRead(service,Contract::Brightness);assert(after.value==43);
+    // External change during review must still bump revision and refuse submission.
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Items);
+    ui.activate(row);assert(ui.screen()==Controller::Screen::Scalar);
+    ui.adjust(1);ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.brightness").value=44;}
+    for(int i=0;i<30;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(0);assert(!ui.pending()&&model.count()==1&&ui.screen()==Controller::Screen::Message);
+    assert(ui.suspend());
+}
+static void pictureSoundChoicesAndActions(){
+    FakeModel model;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=1;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").min=0;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").max=11;
+    model.object("kilby.sl2.i32.video.hdr.flag").value=0;
+    model.object("kilby.sl2.i32.video.hdr.flag").min=0;
+    model.object("kilby.sl2.i32.video.hdr.flag").max=3;
+    model.object("kilby.sl2.i32.video.colour.intensity").value=50;
+    model.object("kilby.sl2.i32.video.hue").min=-50;
+    model.object("kilby.sl2.i32.video.hue").max=50;
+    model.object("kilby.sl2.i32.video.hue").value=0;
+    model.object("kilby.sl2.i32.video.color.space").min=0;
+    model.object("kilby.sl2.i32.video.color.space").max=1;
+    model.object("kilby.sl2.i32.video.color.space").value=1;
+    model.object("kilby.sl2.i32.video.autodimming.video").min=0;
+    model.object("kilby.sl2.i32.video.autodimming.video").max=4;
+    model.object("kilby.sl2.i32.video.autodimming.video").value=1;
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=0;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").min=0;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").max=4;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").value=0;
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=2;
+    model.object("kilby.sl2.i32.video.overscan").min=0;
+    model.object("kilby.sl2.i32.video.overscan").max=1;
+    model.object("kilby.sl2.i32.video.overscan").value=1;
+    model.object("kilby.sl2.i32.sound.enum.adjust").min=0;
+    model.object("kilby.sl2.i32.sound.enum.adjust").max=5;
+    model.object("kilby.sl2.i32.sound.enum.adjust").value=0;
+    model.object("kilby.sl2.i32.sound.spdif.mode").min=0;
+    model.object("kilby.sl2.i32.sound.spdif.mode").max=6;
+    model.object("kilby.sl2.i32.sound.spdif.mode").value=3;
+    Transport rpc(model);
+    // Hardware capability gate: LocalDimming fails closed when supported == 0.
+    Snapshot gated;assert(!rpc.read(Contract::LocalDimming,gated));
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=1;
+    assert(rpc.read(Contract::LocalDimming,gated)&&gated.choices.size()==4);
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=0;
+    // LowBlueLight flag=0 unavailable; flag=1 gives 3 choices; flag=2 gives 5 choices.
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=0;
+    assert(!rpc.read(Contract::LowBlueLight,gated));
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=1;
+    assert(rpc.read(Contract::LowBlueLight,gated)&&gated.choices.size()==3);
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=2;
+    assert(rpc.read(Contract::LowBlueLight,gated)&&gated.choices.size()==5);
+    // ColourSpace filtered to model min..max (0..1 -> Auto, Native).
+    assert(rpc.read(Contract::ColourSpace,gated)&&gated.choices.size()==2&&gated.choices[1].label=="Native");
+    // Unknown HDR flag fails closed.
+    model.object("kilby.sl2.i32.video.hdr.flag").value=4;
+    assert(!rpc.read(Contract::PictureMode,gated));
+    model.object("kilby.sl2.i32.video.hdr.flag").value=0;
+
+    RpcQualification q;
+    q.serializedWorkerReads=true;
+    q.legacyScalarObservedWrites=true;
+    q.pictureSoundScalarObservedWrites=true;
+    Service service(rpc,q);
+
+    // PictureMode SDR choices & Action invocation with delayed getter readback.
+    Snapshot pm=awaitRead(service,Contract::PictureMode);
+    assert(pm.qualified&&pm.choices.size()==8&&pm.choices[0].value==1&&pm.choices[0].label=="Standard");
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Picture));
+    assert(ui.rows()[0].label=="Picture mode"&&ui.rows()[0].value=="Standard");
+    assert(ui.step(0,1)&&ui.pending()); // Standard(1) -> Dynamic(0)
+    for(int i=0;i<100&&model.count()==0;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(model.count()==1&&model.writes.back()=="kilby.sl2.action.video.set.picture.adjustment");
+    assert(model.args.size()==3&&model.args[0].value=="0"&&model.args[1].value=="1"&&model.args[2].value=="1");
+    // Action result alone does NOT settle before getter reflects value 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    service.ownership(true,1);ui.tick(settingsMonotonicMs());assert(ui.pending());
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=0;}
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Picture mode Dynamic"&&ui.rows()[0].value=="Dynamic");
+
+    // PictureMode action error settles immediately as Failed and releases action observer.
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.actionError=-7;}
+    assert(ui.step(0,1)&&ui.pending()); // Dynamic(0) -> Cinema Day(3)
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    Result stepRes=Result::Pending;int stepStat=0;
+    assert(!ui.pending()&&ui.stepResult(stepRes,stepStat)&&stepRes==Result::Failed&&stepStat==-7);
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.actionError=0;model.applyPictureMode=true;}
+    // Subsequent write works cleanly after error release (and HDR Dolby Vision choices refresh revision).
+    const uint64_t sdrRev=awaitRead(service,Contract::PictureMode).revision;
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.hdr.flag").value=2;model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=3;}
+    Snapshot dv;
+    for(int i=0;i<100;++i){service.ownership(true,1);if(service.read(Contract::PictureMode,dv)&&dv.revision!=sdrRev)break;std::this_thread::sleep_for(std::chrono::milliseconds(15));}
+    assert(dv.revision!=sdrRev&&dv.choices.size()==5&&dv.choices[0].label=="Dolby Vision Bright");
+
+    // Overscan binary toggle wraps on both Left and Right.
+    model.apply=true;
+    awaitRead(service,Contract::Overscan);
+    auto picRows=ui.rows();size_t overscanRow=picRows.size();
+    for(size_t i=0;i<picRows.size();++i)if(picRows[i].label=="Overscan"){overscanRow=i;break;}
+    assert(overscanRow<picRows.size()&&picRows[overscanRow].value=="On");
+    assert(ui.step(overscanRow,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Overscan Off"&&ui.rows()[overscanRow].value=="Off");
+
+    // SoundMode direct step + reviewed Confirm label formatting.
+    awaitRead(service,Contract::SoundMode);
+    ui.back();ui.activate(unsigned(Category::Sound));
+    auto soundRows=ui.rows();size_t soundModeRow=soundRows.size();
+    for(size_t i=0;i<soundRows.size();++i)if(soundRows[i].label=="Sound mode"){soundModeRow=i;break;}
+    assert(soundModeRow<soundRows.size()&&soundRows[soundModeRow].value=="Standard");
+    assert(ui.step(soundModeRow,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Sound mode Speech"&&ui.rows()[soundModeRow].value=="Speech");
+    ui.activate(soundModeRow);assert(ui.screen()==Controller::Screen::Scalar&&ui.rows()[0].value=="Speech");
+    ui.adjust(1);assert(ui.rows()[0].value=="Late Night");
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm&&ui.rows()[0].value=="Speech -> Late Night");
+    ui.back();ui.back();
+
+    // Colour & Tint sliders are qualified under pictureSoundScalarObservedWrites.
+    assert(awaitRead(service,Contract::Colour).qualified);
+    assert(awaitRead(service,Contract::Tint).qualified);
+
+    // Non-Picture/Sound contracts and all workflows MUST remain unqualified and refused.
+    for(const auto& d:descriptors()){
+        if(d.legacy<0&&!pictureSoundScalar(d.id)){
+            Request denied=request(d.id,900+unsigned(d.id));
+            assert(!service.submit(denied,true));
+        }
+    }
+    assert(ui.suspend());
+}
+int main(){
+    (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
+    transportTests();adapterTests();
+    for(auto loss:{BoundaryLoss::Revoked,BoundaryLoss::StaleEpoch,BoundaryLoss::Cancelled,BoundaryLoss::ExpiredCapability,BoundaryLoss::ExpiredLease})finalAdmissionRejected(loss);
+    admittedRevocation();uncertainSetter();rollbackAdmissionRevoked();
+    reviewedScalarSurvivesSlowReview();
+    pictureSoundChoicesAndActions();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter and Picture/Sound choices passed\n";
+}

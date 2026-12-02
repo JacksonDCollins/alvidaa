@@ -97,6 +97,33 @@ without a device observation stays labelled as a claim.
       server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
       aggregates MQTT/pairing/hook state so the app still renders when the
       bridge is down. No key material, and remember the Pi port is LAN-reachable.
+- [ ] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
+      Remote hotkeys (`native_hotkeys.hpp`, `Shell::hotkey`, `source_overlay_key`,
+      `CECVolKey` toast) are implemented, host-tested (`test_native_hotkeys.py`),
+      and cross-compiled based on the live 55A7KAU capture
+      (`fmtv-20261202T100325Z`; see
+      [finding 148](docs/models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)).
+      Still needs one short interactive TV run to confirm end-to-end: Source
+      cycling, Settings toggle, installed app button launch/return, uninstalled
+      app toast, `CECVolKey` toast with soundbar (and TV-speaker Volume/Mute),
+      and hotkey wake from an unplugged HDMI input.
+- [ ] **DirectFB launcher: live 55A7KAU verification of Group 3 C++ supervisor and boot-time install.**
+      The standalone C++11 root supervisor (`backends/directfb-launcher/supervisor/`,
+      245,708 B ARMv7 binary, ABI-verified against pinned TV `libstdc++.so.6`)
+      and reversible installer (`tv-runner/install-standalone.py`,
+      `alvidaa-directfb-boot.sh`, `alvidaa-directfb-hook.sh`) are implemented
+      and offline-tested (`test_supervisor_broker.py`,
+      `test_supervisor_lifecycle.py`, `test_install_standalone.py`; see
+      [finding 149](docs/models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)).
+      When ready to test on 55A7KAU (in order):
+      1. Run `alvidaa-supervisor --self-check` and `--status` read-only on TV.
+      2. Run one ephemeral `/dev/shm` session with `alvidaa-supervisor --run`
+         (zero persistent changes) and verify UI startup, catalog, app
+         launch/return, clean stop-file restore, and a forced fallback drill
+         back to stock `hisenseUI`.
+      3. Check `/var/local` free space (`totalBytes + 32 MiB` reserve), test
+         `install-standalone.py install --no-enable` -> `status` -> `uninstall`
+         rollback before enabling boot-time startup or cold-boot testing.
 
 ## Next — from the Android TV launchers
 
