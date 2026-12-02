@@ -136,7 +136,7 @@ class NativeModelService {
     std::function<bool()> idle_apps_;
     std::function<bool()> trial_launch_owned_;
     unsigned reply_sequence_=0;
-    bool reply_snapshot_=false,exit_snapshot_=false,exit_submitted_=false,return_snapshot_=false,returned_=false;
+    bool reply_snapshot_=false,exit_snapshot_=false,exit_submitted_=false,return_snapshot_=false,self_return_snapshot_=false,returned_=false;
     uint64_t launch_timestamp_=0,exit_timestamp_=0;
     std::string exit_last_,exit_input_;
     std::function<void(unsigned,const std::string&,const std::string&)> exit_profile_;
@@ -374,9 +374,9 @@ public:
     void set_exit_profile(std::function<void(unsigned,const std::string&,const std::string&)> send){exit_profile_=std::move(send);}
     // app: the non-profile selection. Catalog apps receive their profile with
     // the launch command, so "provided" means the root broker supplies it.
-    bool snapshot(unsigned generation,bool check_policy=true,const std::string& app="42") {
+    bool snapshot(unsigned generation,bool check_policy=true,const std::string& app="42",bool check_idle=false) {
         std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
-        reply_snapshot_=false;exit_snapshot_=false;return_snapshot_=false;
+        reply_snapshot_=false;exit_snapshot_=false;return_snapshot_=false;self_return_snapshot_=false;
         if(!healthy())return false;
         unsigned before;{std::lock_guard<std::mutex> lock(mutex_);before=revision_;}
         std::string current,status;get_(current_,current);get_(status_,status);
@@ -384,7 +384,7 @@ public:
         bool allowed=(check_policy||browser_)&&policy();
         native_browser::Policy evidence;
         if(browser_)allowed=browser_policy(generation,before,&evidence)&&allowed;
-        bool idle=check_policy&&idle_apps_&&idle_apps_();unsigned barrier;
+        bool idle=(check_policy||check_idle)&&idle_apps_&&idle_apps_();unsigned barrier;
         {std::lock_guard<std::mutex> lock(mutex_);
          if(invalid_||revision_!=before)return false;
          barrier=revision_;snapshot_generation_=generation;snapshot_revision_=barrier;
@@ -449,7 +449,7 @@ public:
             if(changed)return refuse("launch",changed,generation);
         }
         submitted_generation_=generation;launch_timestamp_=timestamp;
-        reply_sequence_=0;reply_snapshot_=exit_snapshot_=exit_submitted_=return_snapshot_=returned_=false;
+        reply_sequence_=0;reply_snapshot_=exit_snapshot_=exit_submitted_=return_snapshot_=self_return_snapshot_=returned_=false;
         exit_last_.clear();exit_input_.clear();unsigned request=0;
         invoke_(action_,request,args);launch_request_=request;
         return dprintf(3,"{\"stage\":\"native-model-submitted\",\"generation\":%u,\"request\":%u%s}\n",generation,request,route_fields().c_str())>=0;
@@ -486,7 +486,7 @@ public:
         // This selects the current physical input (any P1015 input), never launcher/app 206.
         std::vector<lomodelapi::Argument> args={{0,std::to_string(timestamp)},{1,"9"},{2,input},{3,"1"},
             {4,"{\"ExitBy\":\"exitKey\",\"startAppFrom\":\"201\"}"}};
-        exit_submitted_=true;exit_snapshot_=false;exit_timestamp_=timestamp;exit_revision_=snapshot_revision_;unsigned request=0;invoke_(action_,request,args);exit_request_=request;
+        exit_submitted_=true;exit_snapshot_=false;self_return_snapshot_=false;exit_timestamp_=timestamp;exit_revision_=snapshot_revision_;unsigned request=0;invoke_(action_,request,args);exit_request_=request;
         return dprintf(3,"{\"stage\":\"native-exit-submitted\",\"generation\":%u,\"request\":%u%s}\n",generation,request,route_fields().c_str())>=0;
     }
     bool app_reply(unsigned generation,uint64_t sequence,const std::string& encoded) {
@@ -585,6 +585,27 @@ public:
                 if(revision_!=snapshot_revision_||!browser_state(true,current,status))return false;
             }
             returned_=true;return_snapshot_=false;session.returned(unsigned(generation),browser_?browser_->route():app,timestamp,true);return true;
+        }
+        if(op=="model-self-return-snapshot"&&session.state()==Session::Native&&!browser_&&!exit_submitted_&&!returned_&&generation==submitted_generation_&&!(input>>extra)){
+            if(!healthy())return false;
+            bool ok=snapshot(unsigned(generation),false,app,true);self_return_snapshot_=ok;
+            if(!ok)return healthy()&&dprintf(3,"{\"stage\":\"native-self-return-retry\",\"generation\":%u}\n",unsigned(generation))>=0;
+            return true;
+        }
+        if(op=="model-self-return"&&session.state()==Session::Native&&!browser_&&number(timestamp)&&!(input>>extra)){
+            if(!self_return_snapshot_||exit_submitted_||returned_||!timestamp||timestamp>UINT32_MAX||
+               generation!=submitted_generation_||generation!=snapshot_generation_||timestamp!=snapshot_revision_||!healthy())return false;
+            std::string current,status;get_(current_,current);get_(status_,status);
+            bool raced=false;
+            {std::lock_guard<std::mutex> lock(mutex_);
+             if(invalid_||current_revision_<=launch_revision_||status_revision_<=launch_revision_)return false;
+             if(revision_!=snapshot_revision_||current!=snapshot_current_||status!=snapshot_status_)raced=true;}
+            if(raced||(idle_apps_&&!idle_apps_())){
+                self_return_snapshot_=false;
+                return dprintf(3,"{\"stage\":\"native-self-return-retry\",\"generation\":%u}\n",unsigned(generation))>=0;
+            }
+            returned_=true;self_return_snapshot_=false;exit_timestamp_=launch_timestamp_;
+            session.returned(unsigned(generation),app,timestamp,true);return true;
         }
         return deny("state");
     }

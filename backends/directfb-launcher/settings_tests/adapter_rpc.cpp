@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "../native_settings_rpc.hpp"
 #include "../native_settings_adapter.hpp"
+#include "../native_settings_controller.hpp"
 #include <cassert>
 #include <map>
 #include <iostream>
@@ -237,10 +238,52 @@ static void rollbackAdmissionRevoked(){
     Completion c;assert(!service.poll(r.generation,r.sequence,c)&&!service.cancel(r.generation,r.sequence));
     assert(model.count()==1&&!service.ownership(false,2));
 }
+static void reviewedScalarSurvivesSlowReview(){
+    FakeModel model;model.apply=true;Transport rpc(model);RpcQualification q;q.serializedWorkerReads=q.legacyScalarObservedWrites=true;Service service(rpc,q);
+    awaitRead(service,Contract::Brightness);
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Picture));
+    auto rows=ui.rows();size_t row=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Brightness"){row=i;break;}
+    assert(row<rows.size());
+    ui.activate(row);assert(ui.screen()==Controller::Screen::Scalar);
+    ui.adjust(1);ui.adjust(1);ui.adjust(1);
+    // Spend >1000ms (past a single snapshot TTL) across Scalar and Confirm while ticking.
+    for(int i=0;i<24;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    for(int i=0;i<24;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(0);assert(ui.pending()&&ui.screen()==Controller::Screen::Pending);
+    for(int i=0;i<100&&ui.pending();++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(!ui.pending()&&model.count()==1&&ui.screen()==Controller::Screen::Message);
+    assert(ui.rows()[0].label=="Device confirmed the operation.");
+    Snapshot after=awaitRead(service,Contract::Brightness);assert(after.value==43);
+    // External change during review must still bump revision and refuse submission.
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Items);
+    ui.activate(row);assert(ui.screen()==Controller::Screen::Scalar);
+    ui.adjust(1);ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.brightness").value=44;}
+    for(int i=0;i<30;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    ui.activate(0);assert(!ui.pending()&&model.count()==1&&ui.screen()==Controller::Screen::Message);
+    assert(ui.suspend());
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
     for(auto loss:{BoundaryLoss::Revoked,BoundaryLoss::StaleEpoch,BoundaryLoss::Cancelled,BoundaryLoss::ExpiredCapability,BoundaryLoss::ExpiredLease})finalAdmissionRejected(loss);
     admittedRevocation();uncertainSetter();rollbackAdmissionRevoked();
+    reviewedScalarSurvivesSlowReview();
     std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope and uncertain setter passed\n";
 }

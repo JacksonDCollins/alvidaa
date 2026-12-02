@@ -24,6 +24,8 @@ static unsigned calls=0,connections=0,scalar_calls=0;
 static bool launch_owned=true,lose_during_policy=false,lose_during_last_read=false,change_during_last_read=false;
 static unsigned launch_reads=0;
 static int scalar_status=0;
+static lomodelapi::ObserverString* current_observer=nullptr;
+static lomodelapi::ObserverString* status_observer=nullptr;
 static lomodelapi::ObserverAction* action_observer;
 static void* create(void*){return reinterpret_cast<void*>(1);}
 static void destroy(void*){}
@@ -31,6 +33,8 @@ static int type(void*,const std::string& key){return key.find("action.source.swi
 static int connect(void*,const std::string& key,lomodelapi::Observer* observer,void*& access){
  auto p=new Access;p->key=key;access=p;++connections;
  if(type(nullptr,key)==5)action_observer=dynamic_cast<lomodelapi::ObserverAction*>(observer);
+ if(key.find("app.current")!=std::string::npos)current_observer=dynamic_cast<lomodelapi::ObserverString*>(observer);
+ if(key.find("app.status")!=std::string::npos)status_observer=dynamic_cast<lomodelapi::ObserverString*>(observer);
  return 0;
 }
 static void disconnect(void*,const std::string&,lomodelapi::Observer*,void* access){delete static_cast<Access*>(access);--connections;}
@@ -167,6 +171,65 @@ class NativeModelServiceTests(unittest.TestCase):
 
     def test_native_calls_policy_and_local_release_guard(self):
         self.run_native_calls(SOURCE)
+
+    def test_self_return_snapshot_retry_and_gen2_timestamp_guard(self):
+        self_return_main = r'''
+int main(){
+ int p[2];assert(pipe(p)==0);int rd=fcntl(p[0],F_DUPFD,4);assert(rd>=4);close(p[0]);
+ assert(dup2(p[1],3)==3);if(p[1]!=3)close(p[1]);
+ {
+  NativeModelService api(nullptr,"{\"sample\":\"x\"}\n");assert(api.healthy());
+  bool idle=true;api.set_idle_apps([&](){return idle;});
+  NativeSession session([](const char*,unsigned,const char*){});session.start(true);
+  session.select("42",0);session.admission(1,true,1);session.released(1,true,2);session.observation(1,"none",0,true,3);
+  assert(api.snapshot(1));
+  assert(api.command(session,"model-launch 1 100"));assert(calls==1);
+  session.launched(1,true,4);session.observation(1,"42",1,true,5);
+  assert(!api.command(session,"model-self-return 1 1")); // requires snapshot first
+  assert(api.command(session,"model-self-return-snapshot 1"));
+  assert(!api.command(session,"model-self-return 1 1")); // current/status revisions not newer than launch_revision_
+  current_observer->changed("{\"sessionId\":\"_NotUpdateLastSource\",\"sourceName\":\"dmp\"}");
+  status_observer->changed("{\"appId\":\"42\",\"appStatus\":\"stopped\"}");
+  // rev=3 after launch result(1), current(2), status(3)
+  assert(api.command(session,"model-self-return-snapshot 1"));
+  // Race: another model event arrives before commit -> emits retry instead of failing.
+  current_observer->changed("{\"sessionId\":\"_NotUpdateLastSource\",\"sourceName\":\"None\"}");
+  assert(api.command(session,"model-self-return 1 3"));
+  assert(session.state()==NativeSession::Native);
+  // Idle false during commit -> emits retry instead of returning.
+  idle=false;assert(api.command(session,"model-self-return-snapshot 1"));
+  assert(api.command(session,"model-self-return 1 4"));
+  assert(session.state()==NativeSession::Native);
+  // Clean commit -> transitions to Drawing and sets exit_timestamp_ = launch_timestamp_ (100).
+  idle=true;assert(api.command(session,"model-self-return-snapshot 1"));
+  assert(api.command(session,"model-self-return 1 4"));
+  assert(session.state()==NativeSession::Drawing);
+  assert(!api.command(session,"model-self-return 1 4"));
+  // Generation 2 enforces timestamp > 100.
+  session.select("42",10);session.admission(2,true,11);session.released(2,true,12);session.observation(2,"none",4,true,13);
+  assert(api.snapshot(2));
+  assert(!api.command(session,"model-launch 2 100"));assert(calls==1);
+  assert(api.command(session,"model-launch 2 200"));assert(calls==2);
+  // Once exit_submitted_ is true, self-return is rejected.
+  session.launched(2,true,14);session.observation(2,"42",5,true,15);
+  // Launch 1's resting state (no model change since launch 2) never returns launch 2.
+  assert(api.command(session,"model-self-return-snapshot 2"));
+  assert(!api.command(session,"model-self-return 2 5"));assert(session.state()==NativeSession::Native);
+  api.set_exit_profile([](unsigned,const std::string&,const std::string&){});
+  assert(api.command(session,"model-exit-snapshot 2"));
+  assert(api.command(session,"model-exit 2 201"));
+  assert(!api.command(session,"model-self-return-snapshot 2"));
+ }
+ close(3);
+ std::string out;char buf[512];ssize_t n;
+ while((n=read(rd,buf,sizeof buf))>0)out.append(buf,size_t(n));
+ close(rd);
+ assert(out.find("\"stage\":\"native-self-return-retry\",\"generation\":1")!=std::string::npos);
+}
+'''
+        fixture = SOURCE[:SOURCE.index('int main(){')] + self_return_main
+        fixture = fixture.replace('args[0].value==(calls==2?"101":"201")', 'args[0].value=="201"')
+        self.run_native_calls(fixture)
 
     def run_native_calls(self, fixture):
         compiler = shutil.which('c++')

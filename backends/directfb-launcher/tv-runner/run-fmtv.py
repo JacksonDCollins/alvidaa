@@ -174,6 +174,7 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
         capture_errors = []
         captures = NavigationCaptures() if args.navigation_only else None
         upload_complete = threading.Event()
+        session_done = threading.Event()
         def send_files():
             assert process.stdin is not None
             try:
@@ -185,17 +186,16 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
                             offset += len(chunk)
                 process.stdin.write('{"type":"end"}\n')
                 process.stdin.flush()
-                while args.interactive and process.poll() is None:
+                while args.interactive and not session_done.is_set() and process.poll() is None:
                     stop = stop_path.exists()
                     process.stdin.write(json.dumps({'type': 'stop' if stop else 'heartbeat'}) + '\n')
                     process.stdin.flush()
-                    if stop:
+                    if stop or session_done.wait(2):
                         break
-                    time.sleep(2)
                 if not args.navigation_only:
                     process.stdin.close()
             except (BrokenPipeError, OSError, ValueError) as error:
-                if not args.interactive or process.poll() is None:
+                if not args.interactive or (not session_done.is_set() and process.poll() is None):
                     upload_errors.append(type(error).__name__)
             finally:
                 upload_complete.set()
@@ -220,6 +220,10 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
                     assert writer is None, 'Duplicate upload request'
                     writer = threading.Thread(target=send_files, daemon=True)
                     writer.start()
+                if event.get('stage') in ('stage-removed', 'preparation-error', 'upload-error') or (
+                    event.get('stage') == 'stock-recovery' and not (event.get('recovered') or {}).get('ok')
+                ):
+                    session_done.set()
                 if event.get('stage') in ['preparation-error', 'upload-error'] and writer is None and not process.stdin.closed:
                     process.stdin.close()
                 if captures is not None:
@@ -256,6 +260,7 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
                         print('capture-timeout; no reset attempted', flush=True)
             process.wait(timeout=30)
         finally:
+            session_done.set()
             if process.poll() is None:
                 process.terminate()  # Owned local SSH only; remote guardian restores.
                 process.wait(timeout=15)
@@ -284,6 +289,8 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
                'appMessagesUnanswered': [x for x in events if x.get('stage') == 'app-message-unanswered'][:64],
                # Native family routes: the model source/status names seen at activation, exit and return.
                'appObserved': [x for x in events if x.get('stage') == 'native-app-observed'][:16],
+               # Per launch: which rule returned (launcher, launcher-after-left, state) and why it kept waiting.
+               'appReturns': [x for x in events if x.get('stage') in ('native-return', 'native-return-wait')][:64],
                'settingsTrial': args.settings_trial, 'settingsExpect': args.settings_expect, 'settingsTarget': args.settings_target,
                'settingsCompleted': settings_verified is not None, 'settingsBefore': settings_verified.get('before') if settings_verified else None,
                'settingsAfter': settings_verified.get('after') if settings_verified else None,

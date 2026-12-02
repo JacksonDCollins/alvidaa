@@ -3,12 +3,19 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { adsRequest, adsReply, exitProfile } = require('./native_app_message.cjs');
+const { adsRequest, adsReply, exitProfile, stoppedRoute } = require('./native_app_message.cjs');
 const hex = x => Buffer.from(x).toString('hex');
 const request = () => ({ AppId: '42', MsgType: 'ads', action: 'getAdsParameters',
   msgCtx: { args: { appId: 'publisher-id', vidaaAppKey: 'plex-key' }, funcAds: 'getAdsParameters' },
   pingType: 3, sessionId: 'request-1', type: 'APPMessage' });
 const route = value => ({ callback: 'event', a: hex('browser'), b: hex('launcher'), c: hex(JSON.stringify(value)) });
+test('an app-initiated exitByUser AppStatus is not the launcher-exit stop callback or an ads request', () => {
+  // Self-exit return rests on the model state (native_service.cjs); this message is only logged as unanswered.
+  const web = { type: 'AppStatus', source: 'browser', status: 'stopped', subAppId: '42', parentId: '206', exitway: 'exitByUser' };
+  assert.equal(stoppedRoute(route(web), '42'), false);
+  assert.equal(stoppedRoute(route({ ...web, exitway: 'exitByApm' }), '42'), true);
+  assert.equal(adsRequest(route(web)), null);
+});
 test('exit qualification permits the launcher or the matching physical profile for any P1015 input', () => {
   const value = { callback: 'exit-profile', a: hex(JSON.stringify({ type: 'lastsource', sourceType: 'launcher', id: '206', name: 'launcher' })), b: hex('HDMI3'), c: hex('1') };
   assert.deepEqual(exitProfile(value), { generation: 1, input: 'HDMI3' });

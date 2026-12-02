@@ -49,6 +49,17 @@ int main(int argc,char **argv){
  assert(ui.status().find("qualified adapter")!=std::string::npos);
  key(alvidaa::Down);key(alvidaa::Select);assert(evidence.adjusts==0);draw();
  key(alvidaa::Back);key(alvidaa::Back);assert(ui.status().find("\"page\":1")!=std::string::npos);
+ // Held-key repeat: navigation repeats; action keys stay single-shot.
+ assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"},{"id":"3","name":"YouTube"},{"id":"1","name":"Netflix"}],"inputs":[{"id":"7","name":"HDMI 1","connected":true},{"id":"8","name":"HDMI 2","connected":true},{"id":"9","name":"HDMI 3","connected":true}]})"));
+ key(alvidaa::Home);assert(ui.status().find("\"page\":0")!=std::string::npos&&ui.status().find("\"dock\":0")!=std::string::npos);
+ // The dock here holds the adapter's single input, so repeat is checked on the Apps grid.
+ key(alvidaa::Down);for(int i=0;i<8;++i)key(alvidaa::Left);key(alvidaa::Select);assert(ui.status().find("\"page\":2")!=std::string::npos&&ui.status().find("\"index\":0")!=std::string::npos);
+ now+=10;assert(ui.key(alvidaa::Right,true,now));assert(ui.status().find("\"index\":1")!=std::string::npos);
+ assert(ui.key(alvidaa::Right,true,now+455));assert(ui.status().find("\"index\":2")!=std::string::npos);
+ ui.key(alvidaa::Right,false,now+500);
+ now+=10;assert(ui.key(alvidaa::Back,true,now));assert(!ui.key(alvidaa::Back,true,now+200));ui.key(alvidaa::Back,false,now+210);
+ now+=10;assert(ui.key(alvidaa::Home,true,now));assert(!ui.key(alvidaa::Home,true,now+200));ui.key(alvidaa::Home,false,now+210);
+ now+=10;assert(ui.key(alvidaa::Select,true,now));assert(!ui.key(alvidaa::Select,true,now+200));ui.key(alvidaa::Select,false,now+210);
  assert(ui.suspend());
  std::cout<<"Native home, shortcuts, apps, settings, TV settings, keyboard, idle/wake, persistence and suspend/resume rendered; owned intents and unavailable controls checked; malformed UTF8 rejected.\n";
 }

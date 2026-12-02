@@ -21,16 +21,21 @@ function decode(hex, keys) {
 const uint = n => Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff;
 // In-process capabilities only. Never serialize a return continuation onto IPC.
 const continuations = new WeakMap();
+// State-based return: quiet time the model must hold the resting state. On the
+// TV the self-exit flicker (dmp, None, dmp) lasted ~0.1 s (fmtv-20261202T031536Z).
+const SETTLE_MS = 1000;
+const defaultTimer = (fn, ms) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); };
 class NativeService {
   // browserApps (native_app_profile createBrowserApps): admits catalog browser app
   // routes besides Plex 42 and native family routes. unanswered: log sink for
-  // privateSummary() rows. receipt: log sink for native-app-observed rows.
-  constructor(send, { qualify = () => false, now = Date.now, messages = null, allowExit = false, profile = null, transport = null, browserApps = null, unanswered = null, receipt = null } = {}) {
+  // privateSummary() rows. receipt: log sink for native-app-observed and
+  // native-return(-wait) rows. timer(fn, ms) returns a cancel function.
+  constructor(send, { qualify = () => false, now = Date.now, messages = null, allowExit = false, profile = null, transport = null, browserApps = null, unanswered = null, receipt = null, timer = defaultTimer } = {}) {
     if (profile !== null && !appProfiles().isAppProfile(profile)) throw Error('untrusted app profile');
     if (transport !== null && (typeof transport !== 'object' || !Object.isFrozen(transport))) throw Error('invalid transport identity');
     if (browserApps !== null && (profile !== null || ['resolve', 'launchFields'].some(k => typeof browserApps[k] !== 'function'))) throw Error('invalid catalog app resolver');
     this.browserApps = browserApps; this.unanswered = typeof unanswered === 'function' ? unanswered : null; this.catalogApp = null;
-    this.receipt = typeof receipt === 'function' ? receipt : null;
+    this.receipt = typeof receipt === 'function' ? receipt : null; this.timer = timer;
     this.transport = transport; this.transfer = null; this.transferred = false;
     this.expectedGeneration = 0; this.returnRevision = null; this.ownedSequence = 0;
     this.continuationIssuer = null;
@@ -51,6 +56,13 @@ class NativeService {
     this.previousAppSeen = new Set();
     this.exitHeld = this.exitKeyPending = false;
     this.sourceGeneration = 0;
+    this.activeRevision = 0;
+    this.selfReturning = false;
+    this.selfReturnRetries = 0;
+    // Per launch: reset with the whole object on the next prepare.
+    this.nativeStatusId = null;
+    this.settleTimer = this.settleKey = this.returnReceipt = null;
+    this.leftAt = 0; this.waitLogged = new Set();
   }
   qualified() { return this.qualify(this.route) === true && (!this.profile || this.profile.verify(this.profile) === true); }
   model(command, ...args) {
@@ -91,6 +103,7 @@ class NativeService {
     return true;
   }
   fail() {
+    this.cancelSettle();
     if (this.transfer) continuations.delete(this.transfer);
     if (!this.failed) {
       this.failed = true;
@@ -119,6 +132,7 @@ class NativeService {
         return true;
       }
       if (route?.callback === 'exit-profile') {
+        if (this.selfReturning && this.exitRequested) return true;
         if (!this.native || !this.exitRequested || this.pending !== 'exit') return this.fail();
         const profile = this.messages.exitProfile(route);
         if (!profile || profile.generation !== this.generation || this.exitProfile) return this.fail();
@@ -153,6 +167,7 @@ class NativeService {
     // Complete the release before resuming graphics; duplicated presses cannot
     // close the newly returned launcher. Defer behind an in-flight reply.
     if (this.exitKeyPending) { this.exitKeyPending = false; this.requestExit(); return; }
+    this.watchState();
     if (!this.appQueue.length) return;
     this.appRequest = this.appQueue.shift(); this.pending = 'app-message';
     this.model('app-snapshot');
@@ -161,7 +176,7 @@ class NativeService {
     if (!this.allowExit || !this.native || this.pending || this.exitRequested || this.failed || !this.messages) return false;
     try {
       if (!this.qualified()) return this.fail();
-      this.exitRequested = true; this.pending = 'exit';
+      this.exitRequested = true; this.pending = 'exit'; this.cancelSettle();
       this.model('exit-snapshot'); return true;
     } catch { return this.fail(); }
   }
@@ -193,6 +208,10 @@ class NativeService {
         statusAppId: status?.appId ?? null, appStatus: status?.appStatus ?? null });
     } catch { /* Diagnostic only. */ }
   }
+  modelLeft(current, status) {
+    return !!current && !!status && current.sourceName !== this.sourceName &&
+      this.isApp(status.appId) && this.left(status);
+  }
   exitObserved() {
     // The APM stop callback (stoppedRoute) is the browser channel; native apps
     // report on their own channel, so their return rests on the model state alone.
@@ -200,6 +219,80 @@ class NativeService {
       this.current.revision > this.exitSnapshot.revision && this.status.revision > this.exitSnapshot.revision &&
       this.current.value.sessionId === String(this.exitTimestamp) && this.current.value.sourceName === 'None' &&
       this.isApp(this.status.value.appId) && this.left(this.status.value);
+  }
+  // State-based return (no app message needed, native and browser apps alike):
+  // after our launch was seen active, the model shows the resting source (dmp,
+  // or None if it stays there) under a session that is not our launch, and our
+  // app paused/stopped (left()). Another source (HDMI1, another app) keeps us waiting.
+  ownSource(c) { return c.sourceName === this.sourceName && c.sessionId === String(this.timestamp); }
+  resting(c) { return (c.sourceName === 'dmp' || c.sourceName === 'None') && c.sessionId !== String(this.timestamp); }
+  stateRule() {
+    return !this.profile && this.allowExit && this.native && this.activated && !this.exitRequested && !this.returnSent && !this.failed;
+  }
+  stateLeft(current = this.current?.value, status = this.status?.value) {
+    return this.stateRule() && !!this.current && !!this.status &&
+      this.current.revision > this.activeRevision && this.status.revision > this.activeRevision &&
+      !!current && !!status && this.resting(current) && this.isApp(status.appId) && this.left(status);
+  }
+  cancelSettle() {
+    const cancel = this.settleTimer; this.settleTimer = this.settleKey = null;
+    if (cancel) cancel();
+  }
+  // Re-evaluated on every model event; any change restarts the settle period.
+  watchState() {
+    if (!this.stateRule()) return this.cancelSettle();
+    const c = this.current, s = this.status;
+    if (!c?.value || !s?.value || (c.revision <= this.activeRevision && s.revision <= this.activeRevision)) return;
+    const key = `${c.revision}:${s.revision}`;
+    if (key === this.settleKey) return;
+    this.cancelSettle();
+    const holding = this.ownSource(c.value);
+    if (!this.leftAt && !(holding && this.isApp(s.value.appId) && s.value.appStatus === 'started')) this.leftAt = this.now();
+    if (this.stateLeft()) {
+      const generation = this.generation;
+      this.settleKey = key; this.settleTimer = this.timer(() => this.settled(generation, key), SETTLE_MS);
+    } else if (!holding) {
+      this.waiting(this.resting(c.value) ? 'app-not-left' : 'screen-taken', c.value, s.value);
+    }
+  }
+  settled(generation, key) {
+    if (this.failed || this.generation !== generation || this.settleKey !== key) return;
+    this.settleTimer = this.settleKey = null; // A deferred check re-arms from pumpApp.
+    if (this.transfer || this.transferred || this.continuationIssuer?.failed) return this.fail();
+    try {
+      if (this.pending || !this.stateLeft()) return;
+      this.selfReturning = true; this.pending = 'self-return'; this.model('self-return-snapshot');
+    } catch { this.fail(); }
+  }
+  retrySelfReturn() {
+    if (this.selfReturnRetries >= 4) return this.fail();
+    ++this.selfReturnRetries; this.pending = null; this.selfReturning = false;
+    if (this.exitRequested) {
+      this.selfReturning = true; this.pending = 'self-return'; this.model('self-return-snapshot');
+    } else {
+      this.pumpApp(); // Settle again before the next snapshot.
+    }
+    return true;
+  }
+  // Receipts (no session IDs): why a launch keeps waiting, and which rule returned.
+  waiting(reason, c, s) {
+    const key = [reason, c.sourceName, s.appId, s.appStatus].join(' ');
+    if (!this.receipt || this.waitLogged.has(key) || this.waitLogged.size >= 16) return;
+    this.waitLogged.add(key);
+    try {
+      this.receipt({ stage: 'native-return-wait', reason, appId: this.appId, generation: this.generation,
+        sourceName: c.sourceName, statusAppId: s.appId, appStatus: s.appStatus });
+    } catch { /* Diagnostic only. */ }
+  }
+  returned() {
+    const r = this.returnReceipt; this.returnReceipt = null;
+    if (!r || !this.receipt) return;
+    const since = r.rule === 'launcher' ? this.exitTimestamp : this.leftAt;
+    try {
+      this.receipt({ stage: 'native-return', rule: r.rule, appId: this.appId, generation: this.generation,
+        sourceName: r.current.sourceName, statusAppId: r.status.appId, appStatus: r.status.appStatus,
+        settleMs: since ? this.now() - since : null, retries: this.selfReturnRetries });
+    } catch { /* Diagnostic only. */ }
   }
   maybeReturn() {
     if (!this.native || this.pending || this.returnSent || this.failed || !this.exitObserved()) return;
@@ -233,9 +326,10 @@ class NativeService {
           // generations) once the previous selection was refused or its app returned.
           const refused = !this.admitted && !this.submitted && !this.pending && !this.native;
           if (!(refused || (this.returnSent && !this.native)) || this.drawingGeneration !== row.generation || row.generation <= this.generation) return this.fail();
-          const continuation = this.returnSent ? { current: this.returnCurrent, status: this.returnStatus } : this.continuation;
+          const continuation = this.returnSent ? { current: this.returnCurrent, status: this.returnStatus, timestamp: this.exitTimestamp || this.timestamp } : this.continuation;
           const revision = this.revision, appSeen = this.returnSent ? this.appSeen : this.previousAppSeen, ownedSequence = this.ownedSequence;
-          Object.assign(this, new NativeService(this.send, { qualify: this.qualify, now: this.now, messages: this.messages, allowExit: this.allowExit, profile: this.profile, transport: this.transport, browserApps: this.browserApps, unanswered: this.unanswered, receipt: this.receipt }));
+          this.cancelSettle();
+          Object.assign(this, new NativeService(this.send, { qualify: this.qualify, now: this.now, messages: this.messages, allowExit: this.allowExit, profile: this.profile, transport: this.transport, browserApps: this.browserApps, unanswered: this.unanswered, receipt: this.receipt, timer: this.timer }));
           this.continuation = continuation; this.revision = revision; this.previousAppSeen = appSeen; this.ownedSequence = ownedSequence;
         }
         if (!this.profile) {
@@ -253,8 +347,9 @@ class NativeService {
       } else if (row.action === 'launch') {
         if (!this.admitted || !this.baselined || row.generation !== this.generation || this.timestamp || this.pending || row.detail !== this.route || this.revision > this.baseline || !this.qualified()) return this.fail();
         this.timestamp = this.now();
+        const prevTs = this.continuation ? Math.max(Number(this.continuation.current.sessionId) || 0, this.continuation.timestamp || 0) : 0;
         if (!Number.isSafeInteger(this.timestamp) || this.timestamp <= 0 ||
-            (this.continuation && this.timestamp <= Number(this.continuation.current.sessionId))) return this.fail();
+            (this.continuation && this.timestamp <= prevTs)) return this.fail();
         this.pending = 'submission';
         if (!this.catalogApp) { this.model('launch', this.timestamp); return true; }
         // Read the config at launch time; any change since admission fails closed.
@@ -266,7 +361,11 @@ class NativeService {
         if (!this.activated || row.generation !== this.generation || row.detail !== this.route) return this.fail();
         this.native = true; this.pumpApp();
       } else if (row.action === 'phase' && row.detail !== 'native') {
-        this.native = false;
+        if (this.pending === 'self-return-commit' && row.detail === 'launcher') {
+          this.pending = null; this.returnSent = true;
+        }
+        if (row.detail === 'launcher' && this.returnSent) this.returned();
+        this.native = false; this.cancelSettle();
         if (row.detail === 'launcher') this.drawingGeneration = row.generation;
       }
       else if (row.action === 'stop' || row.action === 'failure') this.failed = true;
@@ -286,7 +385,7 @@ class NativeService {
       if (row.kind === 1) this.status = { revision: row.revision, value: metadata(['appId', 'appStatus']) };
       if (row.kind >= 2 && (!uint(row.request) || !Number.isInteger(row.code))) return this.fail();
       if (row.kind === 3 && ((this.request !== null && row.request === this.request) || (this.exitRequest !== null && row.request === this.exitRequest))) return this.fail();
-      if (this.native && this.exitRequested && row.kind === 0) {
+      if (this.native && this.exitRequested && !this.selfReturning && row.kind === 0) {
         const value = this.current.value;
         if (!((value.sourceName === this.sourceName && value.sessionId === String(this.timestamp)) ||
               (value.sourceName === 'None' && value.sessionId === String(this.exitTimestamp)))) return this.fail();
@@ -299,7 +398,7 @@ class NativeService {
         if (row.code !== 0) return this.fail(); // Only the qualified empty result vector.
         this.exitAck = true;
       }
-      this.maybeReturn();
+      this.maybeReturn(); this.watchState();
       return true;
     }
     if (row.stage === 'native-model-submitted') {
@@ -312,12 +411,16 @@ class NativeService {
       if (!this.native || this.pending !== 'exit-submission' || row.generation !== this.generation || !uint(row.request) || row.request === this.request) return this.fail();
       this.exitRequest = row.request; this.pending = null; this.maybeReturn(); return true;
     }
+    if (row.stage === 'native-self-return-retry') {
+      if (!this.native || (this.pending !== 'self-return' && this.pending !== 'self-return-commit') || row.generation !== this.generation) return this.fail();
+      return this.retrySelfReturn();
+    }
     if (row.stage === 'native-app-replied') {
       if (!this.native || this.pending !== 'app-reply' || row.generation !== this.generation || row.sequence !== this.appSequence || row.result !== 0) return this.fail();
       this.pending = null; this.appRequest = null; this.pumpApp(); return true;
     }
     if (row.stage !== 'native-model-snapshot') return true;
-    if (row.generation !== this.generation || !['prepare', 'baseline', 'activation', 'app-message', 'exit', 'return'].includes(this.pending) || !uint(row.revision) || row.revision < this.revision || typeof row.policy !== 'boolean' || typeof row.profileProvided !== 'boolean') return this.fail();
+    if (row.generation !== this.generation || !['prepare', 'baseline', 'activation', 'app-message', 'exit', 'return', 'self-return'].includes(this.pending) || !uint(row.revision) || row.revision < this.revision || typeof row.policy !== 'boolean' || typeof row.profileProvided !== 'boolean') return this.fail();
     if (this.profile && (!appProfiles().appPolicyAllows(this.profile, row) || !row.policy || !row.profileProvided || !this.qualified())) return this.fail();
     let current = null, status = null;
     try {
@@ -359,7 +462,22 @@ class NativeService {
           current.sessionId !== String(this.exitTimestamp) || current.sourceName !== 'None' ||
           !this.isApp(status.appId) || !this.left(status)) return this.fail();
       this.returnCurrent = current; this.returnStatus = status; this.returnSent = true; this.returnRevision = row.revision;
+      this.returnReceipt = { rule: 'launcher', current, status };
       this.model('return', row.revision);
+    } else if (pending === 'self-return') {
+      this.observed('return', current, status);
+      // Home pressed after the app left (exitRequested) keeps its strict checks;
+      // the state rule treats a changed snapshot or busy idle apps as a race.
+      const home = this.exitRequested;
+      if (!this.native || !this.selfReturning || this.profile || !this.allowExit ||
+          !row.profileProvided || !this.qualified() ||
+          (home && (row.idleAppsStopped !== true || !this.current || !this.status || this.current.revision <= this.activeRevision ||
+          this.status.revision <= this.activeRevision || !this.modelLeft(current, status)))) return this.fail();
+      if (!home && (row.idleAppsStopped !== true || !this.stateLeft(current, status))) return this.retrySelfReturn();
+      this.returnCurrent = current; this.returnStatus = status; this.returnRevision = row.revision;
+      this.returnReceipt = { rule: home ? 'launcher-after-left' : 'state', current, status };
+      this.pending = 'self-return-commit';
+      this.model('self-return', row.revision);
     } else {
       this.observed(pending, current, status);
       if (this.catalogApp?.native && !this.nativeStatusId && current.sessionId === String(this.timestamp) &&
@@ -371,6 +489,14 @@ class NativeService {
         this.current.value.sessionId === current.sessionId && this.current.value.sourceName === current.sourceName &&
         this.status.value.appId === status.appId && this.status.value.appStatus === status.appStatus;
       if (pending === 'exit') {
+        if (!active && !this.profile && this.allowExit && this.native && row.profileProvided &&
+            row.idleAppsStopped === true && this.qualified() &&
+            this.current && this.status && this.current.revision > this.activeRevision &&
+            this.status.revision > this.activeRevision && this.modelLeft(current, status)) {
+          this.selfReturning = true; this.pending = 'self-return';
+          this.model('self-return-snapshot');
+          return true;
+        }
         if (!active || !this.native || !row.policy || !row.profileProvided) return this.fail();
         this.pending = 'exit'; this.exitSnapshot = row; this.submitExit();
       } else if (pending === 'app-message') {
@@ -381,6 +507,7 @@ class NativeService {
         this.model('app-reply', this.appSequence, Buffer.from(reply).toString('hex'));
       } else {
         this.activated = !!active;
+        if (this.activated) this.activeRevision = row.revision;
         this.send(`state ${this.generation} ${active ? this.route : 'none'} ${row.revision} 1\n`);
       }
     }

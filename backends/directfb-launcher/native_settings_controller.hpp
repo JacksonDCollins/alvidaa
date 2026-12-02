@@ -205,7 +205,12 @@ public:
  }
  bool suspend(){clearSecrets();changePinFlow_=false;if(pending_&&!cancel())return false;++generation_;screen_=Screen::Categories;return true;}
  bool tick(uint64_t now){
-  now_=now;if(!pending_)return false;const std::string previous=message_;Completion result;
+  now_=now;
+  if(!pending_){
+   if(screen_==Screen::Scalar||screen_==Screen::Confirm){Snapshot probe;read(selected_,probe);}
+   return false;
+  }
+  const std::string previous=message_;Completion result;
   if(adapter_.poll&&adapter_.poll(adapter_.context,generation_,sequence_,result)&&result.generation==generation_&&result.sequence==sequence_){
    if(result.result==Result::Pending){if(result.progress>=0&&result.progress<=100&&!quarantined_)message_="Operation in progress: "+std::to_string(result.progress)+"%";}
    else {

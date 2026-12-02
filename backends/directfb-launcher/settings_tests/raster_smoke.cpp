@@ -27,7 +27,7 @@ int main(int argc,char** argv){
  Evidence e;alvidaa::Hooks hooks;hooks.context=&e;hooks.action=[](void* p,alvidaa::Action,const std::string&,bool){++static_cast<Evidence*>(p)->actions;return true;};hooks.announce=[](void* p,const std::string& text){static_cast<Evidence*>(p)->announcements+=text+"\n";};
  alvidaa::Shell shell(assets,state,hooks);assert(shell.settingsAdapter(e.adapter()));shell.resume(e.now,1800000000000);assert(shell.catalog("{\"apps\":[],\"inputs\":[]}"));
  auto draw=[&](){assert(shell.render());assert(shell.hostPixels());};
- auto key=[&](alvidaa::Key key){e.now+=10;shell.key(key,true,e.now);assert(!shell.key(key,true,e.now+1));shell.key(key,false,e.now+2);shell.tick(e.now,1800000000000+e.now);};
+ auto key=[&](alvidaa::Key key){e.now+=10;shell.key(key,true,e.now);/* Held D-pad keys repeat; only the single-shot keys must drop a second key-down. */if(key==alvidaa::Select||key==alvidaa::Back||key==alvidaa::Home)assert(!shell.key(key,true,e.now+1));shell.key(key,false,e.now+2);shell.tick(e.now,1800000000000+e.now);};
  auto category=[&](unsigned c){key(alvidaa::Home);key(alvidaa::Down);for(int i=0;i<8;++i)key(alvidaa::Left);key(alvidaa::Right);key(alvidaa::Select);for(unsigned i=0;i<c;++i)key(alvidaa::Down);key(alvidaa::Select);};
  draw();for(unsigned c=0;c<9;++c){category(c);draw();}
  // Scalar editor, physical confirmation, pending and correlated completion.

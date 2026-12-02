@@ -6,6 +6,7 @@ import json
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from collections import deque
 from pathlib import Path
@@ -302,6 +303,7 @@ class RunnerEventLoopTests(unittest.TestCase):
                          'log': io.StringIO(), 'events': deque(), 'first_frame_seen': False, 'writer': None,
                          'captures': captures, 'capture_errors': [], 'upload_errors': [],
                          'upload_complete': SimpleNamespace(wait=lambda timeout: True),
+                         'session_done': threading.Event(),
                          'private': Path(directory), 'prefix': Path('trial'), 'json': json,
                          'subprocess': SimpleNamespace(run=run, TimeoutExpired=subprocess.TimeoutExpired)}
             exec(compile(ast.Module(body=[loops[0]], type_ignores=[]), '<actual runner event loop>', 'exec'), namespace)  # noqa: S102 - trusted source loop with host-only I/O
@@ -333,6 +335,32 @@ class RunnerEventLoopTests(unittest.TestCase):
                 self.assertTrue(closed)
                 with self.assertRaises(AssertionError):
                     final_assertions(captures, completed=True)
+
+    def test_actual_runner_loop_sets_session_done_only_on_terminal_stages(self):
+        tree = ast.parse((HERE / 'run-fmtv.py').read_text())
+        loops = [n for n in ast.walk(tree) if isinstance(n, ast.For) and ast.unparse(n.iter) == 'process.stdout']
+        self.assertEqual(len(loops), 1)
+        cases = [
+            ([{'stage': 'trial-ended'}], False),
+            ([{'stage': 'stock-recovery', 'recovered': {'ok': True}}], False),
+            ([{'stage': 'stock-recovery', 'recovered': {'ok': True}}, {'stage': 'stage-removed'}], True),
+            ([{'stage': 'stock-recovery', 'recovered': {'ok': False}}], True),
+            ([{'stage': 'preparation-error', 'message': 'failed'}], True),
+            ([{'stage': 'upload-error', 'message': 'failed'}], True),
+        ]
+        for events_in, expected in cases:
+            with self.subTest(events=events_in):
+                process = SimpleNamespace(stdin=io.StringIO(), stdout=(json.dumps(e) + '\n' for e in events_in))
+                done = threading.Event()
+                namespace = {'process': process, 'args': SimpleNamespace(navigation_only=False, interactive=True),
+                             'log': io.StringIO(), 'events': deque(), 'first_frame_seen': False, 'writer': None,
+                             'captures': None, 'capture_errors': [], 'upload_errors': [],
+                             'upload_complete': SimpleNamespace(wait=lambda timeout: True),
+                             'session_done': done,
+                             'private': Path('.'), 'prefix': Path('trial'), 'json': json,
+                             'subprocess': subprocess}
+                exec(compile(ast.Module(body=[loops[0]], type_ignores=[]), '<actual runner event loop>', 'exec'), namespace)  # noqa: S102 - trusted source loop with host-only I/O
+                self.assertEqual(done.is_set(), expected)
 
 
 if __name__ == '__main__':
