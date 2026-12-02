@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Temporary P1015 replacement trial, not an installed startup program.
 #include "native_app_interface.hpp"
+#include "native_hotkeys.hpp"
 #include "native_session_protocol.hpp"
 extern "C" {
 #include "launcher.h"
@@ -94,14 +95,26 @@ static bool source_trial=false;
 // normal production UI and session (source supervisor and app broker both live).
 static bool journey_trial=false;
 static std::atomic<bool> source_home_armed{false},source_home_held{false},source_home_requested{false};
+static std::atomic<int> source_wake_symbol{0},source_pending_hotkey{0};
 // Same physical press/release pairing as the broker's Plex Home profile.
-static bool source_home_key(const DFBInputEvent* event) {
-    if(!source_home_armed.load()||event->key_symbol!=DIKS_HOME)return false;
-    if(event->type==DIET_KEYPRESS){source_home_held=true;return true;}
-    if(event->type==DIET_KEYRELEASE&&source_home_held.exchange(false)){
-        report("source-home-key");
+// Also lets dedicated Source/Settings/App remote buttons wake from an input.
+static bool source_overlay_key(const DFBInputEvent* event) {
+    if(!source_home_armed.load())return false;
+    const bool is_home=event->key_symbol==DIKS_HOME;
+    const bool is_wake=!is_home&&!source_trial&&!journey_trial&&native_hotkeys::wakes_from_source(native_hotkeys::lookup(event->key_symbol).kind);
+    if(!is_home&&!is_wake)return false;
+    if(event->type==DIET_KEYPRESS){
+        if(event->flags&native_hotkeys::kRepeatFlag)return true;
+        source_home_held=true;source_wake_symbol=event->key_symbol;return true;
+    }
+    if(event->type==DIET_KEYRELEASE&&source_home_held.load()&&source_wake_symbol.load()==event->key_symbol){
+        source_home_held=false;source_wake_symbol=0;
+        report(is_home?"source-home-key":"source-hotkey-wake");
         // The bounded trials use their own labelled injected Home, not the remote.
-        if(!source_trial&&!journey_trial)source_home_requested=true;
+        if(!source_trial&&!journey_trial){
+            source_pending_hotkey=is_wake?event->key_symbol:0;
+            source_home_requested=true;
+        }
         return true;
     }
     return false;
@@ -120,13 +133,33 @@ class TrialApplication final : public AppInterface {
     pthread_t renderer_={};
     struct Key { enum launcher_key key; int down; } queue_[64];
     unsigned head_=0, count_=0;
+    int hotkeys_[16]={};
+    unsigned hotkey_head_=0, hotkey_count_=0;
+    std::atomic<int> cec_vol_delta_{0};
     // Every physical key reaches input() twice: the APM callback (immediate)
     // and the polled DirectFB buffer (batched), e.g. D(apm) U(apm) D(dfb) U(dfb).
     // Admit one press per physical key: the first path to report a press owns
     // it; the other path's copy of that press and its release are dropped.
     static constexpr uint64_t kOtherPathPressMs=500;
     struct PressPath { int holder=-1,last=-1;uint64_t at=0;unsigned suppressed=0; } press_[LAUNCH_DIGIT9+1];
-    void reset_press_paths() { for(auto& p:press_)p=PressPath(); }
+    struct HotkeyPath { int symbol=0;int holder=-1,last=-1;uint64_t at=0;unsigned suppressed=0; } hotkey_paths_[8];
+    void reset_press_paths() {
+        for(auto& p:press_)p=PressPath();
+        for(auto& p:hotkey_paths_)p=HotkeyPath();
+        hotkey_head_=0;hotkey_count_=0;
+        cec_vol_delta_.store(0);
+    }
+    HotkeyPath& find_hotkey_path(int symbol) {
+        size_t empty=8,oldest=0;
+        for(size_t i=0;i<8;++i){
+            if(hotkey_paths_[i].symbol==symbol)return hotkey_paths_[i];
+            if(!hotkey_paths_[i].symbol&&empty==8)empty=i;
+            if(hotkey_paths_[i].at<hotkey_paths_[oldest].at)oldest=i;
+        }
+        const size_t slot=empty<8?empty:oldest;
+        hotkey_paths_[slot]=HotkeyPath();hotkey_paths_[slot].symbol=symbol;
+        return hotkey_paths_[slot];
+    }
     bool duplicate_press(enum launcher_key key,bool down,KeyPath path,uint64_t now) {
         PressPath& p=press_[key];const int from=int(path);const unsigned bit=1u<<unsigned(from);
         if(!down){
@@ -136,6 +169,20 @@ class TrialApplication final : public AppInterface {
         const bool other_holds=p.holder>=0&&p.holder!=from;
         const bool other_recent=p.holder<0&&p.last>=0&&p.last!=from&&now>=p.at&&now-p.at<kOtherPathPressMs;
         if(other_holds||other_recent){p.suppressed|=bit;return true;}
+        p.suppressed&=~bit;p.holder=from;p.last=from;p.at=now;return false;
+    }
+    bool duplicate_hotkey_path(int symbol,bool down,KeyPath path,uint64_t now,bool& same_path_repeat) {
+        HotkeyPath& p=find_hotkey_path(symbol);const int from=int(path);const unsigned bit=1u<<unsigned(from);
+        same_path_repeat=false;
+        if(!down){
+            if(p.suppressed&bit){p.suppressed&=~bit;return true;}
+            if(p.holder==from)p.holder=-1;
+            return false;
+        }
+        const bool other_holds=p.holder>=0&&p.holder!=from;
+        const bool other_recent=p.holder<0&&p.last>=0&&p.last!=from&&now>=p.at&&now-p.at<kOtherPathPressMs;
+        if(other_holds||other_recent){p.suppressed|=bit;return true;}
+        same_path_repeat=p.holder==from;
         p.suppressed&=~bit;p.holder=from;p.last=from;p.at=now;return false;
     }
 public:
@@ -181,7 +228,7 @@ public:
     }
     bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
     int stop_graphics(bool terminal=false) {
-        pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;
+        pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
         if(active_&&pthread_equal(renderer_,pthread_self())){pthread_mutex_unlock(&mutex_);return -1;}
         timespec until={};int error=clock_gettime(CLOCK_MONOTONIC,&until);until.tv_sec+=3;
         while(active_&&!error)error=pthread_cond_timedwait(&released_,&mutex_,&until);
@@ -194,6 +241,20 @@ public:
         *key=queue_[head_].key;*down=queue_[head_].down;head_=(head_+1)%64;--count_;
         pthread_mutex_unlock(&mutex_);return 1;
     }
+    int next_hotkey(int* symbol) {
+        pthread_mutex_lock(&mutex_);
+        if(!hotkey_count_){pthread_mutex_unlock(&mutex_);return 0;}
+        *symbol=hotkeys_[hotkey_head_];hotkey_head_=(hotkey_head_+1)%16;--hotkey_count_;
+        pthread_mutex_unlock(&mutex_);return 1;
+    }
+    void clear_hotkeys() {
+        pthread_mutex_lock(&mutex_);
+        for(auto& p:hotkey_paths_)p=HotkeyPath();
+        hotkey_head_=0;hotkey_count_=0;
+        pthread_mutex_unlock(&mutex_);
+        cec_vol_delta_.store(0);
+    }
+    int take_cec_vol_delta() { return cec_vol_delta_.exchange(0); }
     int onRunning(std::string a,std::string b) override { capture_route("running",a,b);report("running-notification");return alive()?0:-1; }
     int onGetFocus() override {
         pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;if(ok)focused_=true;
@@ -215,19 +276,46 @@ public:
     int onUIAppStatusNotify(std::string a,std::string b) override { capture_route("status",a,b);report("status-notification");return 0; }
     int notifyAppEventMessage(std::string a,std::string event,std::string c) override {
         capture_route("event",a,event,c);
+        if(!navigation_only&&a=="apm"&&c.find("\"type\":\"CECVolKey\"")!=std::string::npos){
+            if(c.find("\"VOL_UP\"")!=std::string::npos)cec_vol_delta_.store(1);
+            else if(c.find("\"VOL_DOWN\"")!=std::string::npos)cec_vol_delta_.store(-1);
+            else if(c.find("\"MUTE\"")!=std::string::npos)cec_vol_delta_.store(2);
+        }
         report(event=="register_ok"?"registration-notification":"app-notification");return 0;
     }
     int onGetAppStatus(std::string,std::string,std::string) override { return -1; }
     int notifyClientSuspend(std::string) override { return stop_graphics(); }
     int notifyClientReady(std::string) override { return alive()?0:-1; }
-    // Directional input stays on DirectFB; selection/back may arrive via APM.
+    bool enqueue_hotkey(const DFBInputEvent* event,KeyPath path) {
+        if(navigation_only||!event||source_home_armed.load())return false;
+        if(event->type!=DIET_KEYPRESS&&event->type!=DIET_KEYRELEASE)return false;
+        const auto hk=native_hotkeys::lookup(event->key_symbol);
+        if(hk.kind==native_hotkeys::Kind::None)return false;
+        const bool down=event->type==DIET_KEYPRESS;
+        const bool repeat_flag=down&&(event->flags&native_hotkeys::kRepeatFlag)!=0;
+        pthread_mutex_lock(&mutex_);
+        bool accepted=active_&&focused_&&!paused_&&!quit_&&!stopping;
+        bool same_path_repeat=false;
+        bool duplicate=accepted&&duplicate_hotkey_path(event->key_symbol,down,path,now_ms(),same_path_repeat);
+        if(duplicate){pthread_mutex_unlock(&mutex_);report("duplicate-hotkey-path");return true;}
+        if(!accepted){pthread_mutex_unlock(&mutex_);return false;}
+        if(!down){pthread_mutex_unlock(&mutex_);return true;}
+        if((repeat_flag||same_path_repeat)&&!native_hotkeys::repeats(hk.kind)){pthread_mutex_unlock(&mutex_);return true;}
+        if(hotkey_count_<16){hotkeys_[(hotkey_head_+hotkey_count_)%16]=event->key_symbol;++hotkey_count_;}
+        pthread_mutex_unlock(&mutex_);
+        report("owned-hotkey");
+        return true;
+    }
+    // Directional input stays on DirectFB; selection/back/hotkeys may arrive via APM.
     // Input is rejected unless this renderer is active.
     int onKeyEvent(DFBInputEvent* event) override {
         report("apm-key-observed");
         if(navigation_only||!event)return -1;
         capture_route("key",std::to_string(event->type),std::to_string(event->key_symbol),
                       std::to_string(event->key_code)+","+std::to_string(event->key_id)+","+std::to_string(event->flags));
-        if(source_home_key(event))return 0;
+        if(source_overlay_key(event))return 0;
+        if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
+            return enqueue_hotkey(event,KeyPath::Apm)?0:-1;
         // Qualified P1015 Enter callback: code 28, KEYCODE valid, symbol zero.
         // Normalize only this observed raw key; never modify the shared event.
         if(event->key_symbol==0&&(event->flags&DIEF_KEYCODE)&&event->key_code==28){
@@ -248,6 +336,8 @@ public:
     }
     int input(DFBInputEvent* event,KeyPath path=KeyPath::DirectFB) {
         if(navigation_only||!event||(event->type!=DIET_KEYPRESS&&event->type!=DIET_KEYRELEASE))return 0;
+        if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
+            return enqueue_hotkey(event,path)?1:0;
         enum launcher_key key;
         switch(event->key_symbol) {
         case DIKS_CURSOR_UP:key=LAUNCH_UP;break;
@@ -351,6 +441,7 @@ static bool native_settings_ownership(bool force_loss=false) {
     return !native_settings_adapter||native_settings_adapter->ownership(owned,native_settings_epoch);
 }
 static bool settings_trial_gesture=false;
+static bool native_hotkey_volume=false;
 static bool native_settings_physical(void*,native_settings::Contract id) {
     const auto* descriptor=native_settings::descriptor(id);
     if(!descriptor||(descriptor->legacy<0&&!native_settings::pictureSoundScalar(id)))return false;
@@ -358,6 +449,8 @@ static bool native_settings_physical(void*,native_settings::Contract id) {
     // The trial's single step is a supervised test input, not physical remote evidence.
     if(settings_trial)return settings_trial_gesture&&native_settings_owned&&id==native_settings::Contract::Volume;
     if(navigation_only||plex_trial)return false;
+    if(native_hotkey_volume&&(id==native_settings::Contract::Volume||id==native_settings::Contract::Mute))
+        return native_settings_owned;
     // Select confirms a reviewed value. Left/Right is the stock-style immediate
     // step, reachable only from an admitted scalar/choice row (Controller::step).
     return native_settings_owned&&(native_current_key==LAUNCH_SELECT||native_current_key==LAUNCH_LEFT||native_current_key==LAUNCH_RIGHT);
@@ -522,8 +615,12 @@ static void source_tick() {
     {SourceDeadline bound;source_supervisor->tick();}
     const bool shown=source_supervisor->active()&&session->state()==NativeSession::Native&&source_supervisor->model().activated();
     source_home_armed=shown;
-    if(!shown)source_home_held=false;
-    if(source_home_requested.exchange(false)&&shown&&!source_trial&&!journey_trial)source_home("physical-home");
+    if(!shown){source_home_held=false;source_wake_symbol=0;}
+    if(source_home_requested.exchange(false)&&shown&&!source_trial&&!journey_trial){
+        const bool from_hotkey=source_pending_hotkey.load()!=0;
+        if(source_home(from_hotkey?"physical-hotkey":"physical-home"))application->clear_hotkeys();
+        else source_pending_hotkey=0;
+    }
 }
 // Bounded supervised source round trip after the first frame:
 // initial read -> Dock tile activation (injected Select gesture) -> submitted ->
@@ -1003,6 +1100,43 @@ static void native_app_refusal() {
 }
 static uint64_t heartbeat;
 static IDirectFBEventBuffer* input_events;
+#ifdef ALVIDAA_NATIVE_UI
+static void native_dispatch_one_hotkey(int symbol) {
+    const auto hk=native_hotkeys::lookup(symbol);
+    if(hk.kind==native_hotkeys::Kind::None)return;
+    if(dprintf(3,"{\"stage\":\"hotkey\",\"generation\":%u,\"kind\":\"%s\",\"symbol\":%d}\n",
+               session->generation(),native_hotkeys::kind_name(hk.kind),symbol)<0)stopping=1;
+    if(hk.kind==native_hotkeys::Kind::App){
+        native_gesture=ui_gate.observe_hotkey(session->generation(),now_ms());
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+        native_gesture=0;
+    }else if(hk.kind==native_hotkeys::Kind::VolumeUp||hk.kind==native_hotkeys::Kind::VolumeDown||hk.kind==native_hotkeys::Kind::Mute){
+        native_hotkey_volume=true;
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+        native_hotkey_volume=false;
+    }else{
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+    }
+}
+static void native_dispatch_hotkeys() {
+    if(!native_ui||!session||navigation_only||plex_trial||settings_trial||source_trial||journey_trial)return;
+    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->focused()||application->cancelled())return;
+    const int wake=source_pending_hotkey.exchange(0);
+    if(wake){
+        native_dispatch_one_hotkey(wake);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    int symbol=0;
+    while(application->next_hotkey(&symbol)){
+        native_dispatch_one_hotkey(symbol);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    const int cec_vol=application->take_cec_vol_delta();
+    if(cec_vol){
+        alvidaa_ui_notify(native_ui,cec_vol>1?"Mute":cec_vol>0?"Volume +":"Volume -");
+    }
+}
+#endif
 static int wait_ms(unsigned ms) {
     char beats[64];ssize_t count=read(4,beats,sizeof(beats));
     if(count>0){for(ssize_t i=0;i<count;++i)if(beats[i]!='H')stopping=1;heartbeat=now_ms();}
@@ -1035,6 +1169,9 @@ static int wait_ms(unsigned ms) {
         if(r!=DFB_OK){stopping=1;return -1;}
         if(event.clazz==DFEC_INPUT&&(event.input.type==DIET_KEYPRESS||event.input.type==DIET_KEYRELEASE))application->input(&event.input);
     }
+#ifdef ALVIDAA_NATIVE_UI
+    if(!stopping)native_dispatch_hotkeys();
+#endif
     timespec t={time_t(ms/1000),long(ms%1000)*1000000};
     while(nanosleep(&t,&t)&&errno==EINTR){if(stopping)return 0;}return 0;
 }
@@ -1375,6 +1512,7 @@ int main(int argc,char** argv) {
                     fmtv_present_close(fmtv_ui);fmtv_ui=nullptr;
 #endif
                     ui_gate.invalidate();
+                    source_pending_hotkey=0;source_wake_symbol=0;source_home_held=false;
                 }else
 #endif
                 result=launcher_run_owned_model(dfb,1,0,&clock,next_key,&persistent_model);

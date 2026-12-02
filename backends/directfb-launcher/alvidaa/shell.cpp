@@ -1,5 +1,6 @@
 /* MIT. Native port of the MIT alvidaa design; see reference/LICENSE. */
 #include "shell.hpp"
+#include "../native_hotkeys.hpp"
 #include "../native_settings_controller.hpp"
 #define PICOJSON_USE_LOCALE 0
 #include "vendor/picojson.h"
@@ -314,6 +315,62 @@ int Shell::appTrial(const std::string& id,uint64_t now){
  return -1;
 }
 bool Shell::key(Key key,bool down,uint64_t now){if(p->hooks.navigationOnly||p->hooks.plexTrial)return false;const std::string before=p->toast;bool changed=p->key(key,down,now);if(changed&&down&&p->hooks.announce&&p->toast==before)p->hooks.announce(p->hooks.context,p->focusText());return changed;}
+bool Shell::hotkey(int kindValue,const char *appId,const char *name,uint64_t now){
+ if(p->hooks.navigationOnly||p->hooks.plexTrial||p->hooks.settingsTrial||p->hooks.journeyTrial||!p->active)return false;
+ const auto kind=static_cast<native_hotkeys::Kind>(kindValue);
+ if(kind==native_hotkeys::Kind::None)return false;
+ p->now=now;p->lastActivity=now;
+ if(p->idle){p->idle=false;p->dirty=true;}
+ if(p->autoAt){p->autoAt=0;p->dirty=true;}
+ const std::string before=p->toast;
+ switch(kind){
+ case native_hotkeys::Kind::Source:
+  if(p->tv.pending()){p->notify("Settings operation is unsettled; ownership transfer blocked");return false;}
+  if(p->page!=Impl::Dock)p->go(Impl::Dock);
+  else if(!p->inputs.empty()){p->dock=int((size_t(p->dock)+1)%p->inputs.size());p->syncArt();p->dirty=true;}
+  break;
+ case native_hotkeys::Kind::Settings:
+  if(p->tv.pending()){p->notify("Settings operation is unsettled; ownership transfer blocked");return false;}
+  if(p->page==Impl::TVSettings&&p->tv.screen()==native_settings::Controller::Screen::Categories)p->go(Impl::Dock);
+  else if(p->page==Impl::TVSettings){p->tv.enter(now);p->index=0;p->dirty=true;}
+  else p->go(Impl::TVSettings);
+  break;
+ case native_hotkeys::Kind::Picture:
+ case native_hotkeys::Kind::Sound:
+  if(p->tv.pending()){p->notify("Settings operation is unsettled; ownership transfer blocked");return false;}
+  p->go(Impl::TVSettings);
+  if(p->page==Impl::TVSettings&&p->tv.screen()==native_settings::Controller::Screen::Categories){
+   p->tv.activate(size_t(kind==native_hotkeys::Kind::Picture?native_settings::Category::Picture:native_settings::Category::Sound));
+   p->index=0;p->dirty=true;
+  }
+  break;
+ case native_hotkeys::Kind::VolumeUp:
+ case native_hotkeys::Kind::VolumeDown:
+ case native_hotkeys::Kind::Mute:
+  if(!p->tv.hasAdapter()){p->notify("Native setting changes require a qualified adapter");return false;}
+  p->tv.stepContract(kind==native_hotkeys::Kind::Mute?native_settings::Contract::Mute:native_settings::Contract::Volume,kind==native_hotkeys::Kind::VolumeDown?-1:1);
+  p->tvNotice();p->dirty=true;
+  return true;
+ case native_hotkeys::Kind::App:{
+  if(p->tv.pending()){p->notify("Settings operation is unsettled; ownership transfer blocked");return false;}
+  if(!appId||!*appId)return false;
+  const std::string id(appId);
+  const bool installed=std::any_of(p->all.begin(),p->all.end(),[&](const Item& item){return item.id==id;});
+  if(!installed){p->notify(std::string(name&&*name?name:"This app")+" is not installed");return true;}
+  p->action(Launch,id,true);
+  return true;
+ }
+ case native_hotkeys::Kind::None:
+ default:
+  return false;
+ }
+ if(p->hooks.announce&&p->toast==before)p->hooks.announce(p->hooks.context,p->focusText());
+ return true;
+}
+void Shell::notifyText(const std::string& text,uint64_t now){
+ if(p->hooks.navigationOnly||p->hooks.plexTrial||p->hooks.settingsTrial||p->hooks.journeyTrial||!p->active||text.empty())return;
+ p->now=now;p->notify(text);
+}
 bool Shell::pointer(int x,int y,bool activate,unsigned displayed,uint64_t now){if(p->hooks.navigationOnly||p->hooks.plexTrial)return false;if(!p->active||p->dirty||displayed!=p->rev||x<0||x>=1920||y<0||y>=1080)return false;p->now=now;p->lastActivity=now;if(p->idle){p->idle=false;p->dirty=true;return true;}if(p->autoAt){p->autoAt=0;p->notify("Auto-switch cancelled");return true;}for(auto i=p->hits.rbegin();i!=p->hits.rend();++i)if(x>=i->x&&x<i->x+i->w&&y>=i->y&&y<i->y+i->h){if(p->page==Impl::Dock){p->dock=i->index;p->syncArt();}else if(p->page==Impl::Shortcuts)p->shortcut=i->index;else if(p->page==Impl::Keyboard)p->kb=i->index;else p->index=i->index;p->dirty=true;if(activate)p->activate(true);return true;}return false;}
 bool Shell::tick(uint64_t now,int64_t wall){if(!p->active)return false;if(now<p->now)p->lastActivity=now;p->now=now;p->wall=wall;if(p->noSignal)return p->dirty;if(wall/60000!=p->minute){p->minute=wall/60000;p->dirty=true;}if(p->toastUntil&&now>=p->toastUntil){p->toast.clear();p->toastUntil=0;p->dirty=true;}if(p->autoAt&&now>=p->autoAt){std::string id=p->autoId;p->autoAt=0;p->action(Input,id,false);}else if(p->autoAt)p->dirty=true;
  auto beforeSettings=p->tv.screen();if(p->tv.tick(now)){p->dirty=true;if(beforeSettings!=p->tv.screen()){p->index=p->tv.screen()==native_settings::Controller::Screen::Items&&p->tvStepIndex>=0?p->tvStepIndex:0;p->tvStepIndex=-1;}}

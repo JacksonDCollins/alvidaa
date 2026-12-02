@@ -39,6 +39,8 @@ int alvidaa_ui_device_inputs(struct alvidaa_ui *ui,const char* json){return ui&&
 int alvidaa_ui_save_view(struct alvidaa_ui *ui,int dir){return ui&&ui->presentation.shell.saveView(dir);}
 int alvidaa_ui_restore_view(struct alvidaa_ui *ui,int dir){return ui&&ui->presentation.shell.restoreView(dir);}
 int alvidaa_ui_key(struct alvidaa_ui *ui,int key,int down){return ui&&key>=0&&key<int(alvidaa::KeyCount)&&ui->presentation.shell.key(alvidaa::Key(key),down!=0,alvidaa::Presentation::monotonicMs());}
+int alvidaa_ui_hotkey(struct alvidaa_ui *ui,int kind,const char *app_id,const char *name){return ui&&ui->presentation.shell.hotkey(kind,app_id,name,alvidaa::Presentation::monotonicMs());}
+void alvidaa_ui_notify(struct alvidaa_ui *ui,const char *text){if(ui&&text&&*text)ui->presentation.shell.notifyText(text,alvidaa::Presentation::monotonicMs());}
 int alvidaa_ui_pointer(struct alvidaa_ui *ui,int x,int y,int activate,unsigned revision){return ui&&ui->presentation.shell.pointer(x,y,activate!=0,revision,alvidaa::Presentation::monotonicMs());}
 const struct launcher_presentation *alvidaa_ui_presentation(struct alvidaa_ui *ui){return ui?&ui->presentation.interface:nullptr;}
 unsigned alvidaa_ui_revision(struct alvidaa_ui *ui){return ui?ui->presentation.shell.revision():0;}

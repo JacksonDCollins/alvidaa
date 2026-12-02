@@ -97,6 +97,16 @@ without a device observation stays labelled as a claim.
       server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
       aggregates MQTT/pairing/hook state so the app still renders when the
       bridge is down. No key material, and remember the Pi port is LAN-reachable.
+- [ ] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
+      Remote hotkeys (`native_hotkeys.hpp`, `Shell::hotkey`, `source_overlay_key`,
+      `CECVolKey` toast) are implemented, host-tested (`test_native_hotkeys.py`),
+      and cross-compiled based on the live 55A7KAU capture
+      (`fmtv-20261202T100325Z`; see
+      [finding 148](docs/models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)).
+      Still needs one short interactive TV run to confirm end-to-end: Source
+      cycling, Settings toggle, installed app button launch/return, uninstalled
+      app toast, `CECVolKey` toast with soundbar (and TV-speaker Volume/Mute),
+      and hotkey wake from an unplugged HDMI input.
 
 ## Next — from the Android TV launchers
 

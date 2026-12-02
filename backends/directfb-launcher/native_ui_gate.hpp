@@ -17,6 +17,12 @@ public:
         if(down){select_=key==LAUNCH_SELECT?sequence_:0;issued_=now;}
         return sequence_;
     }
+    uint64_t observe_hotkey(unsigned generation,uint64_t now) {
+        if(generation!=generation_){generation_=generation;held_=0;select_=0;}
+        if(sequence_==UINT64_MAX)return 0;
+        ++sequence_;select_=sequence_;issued_=now;
+        return sequence_;
+    }
     bool select(unsigned generation,uint64_t sequence,uint64_t now,bool owned) {
         bool ok=owned&&generation==generation_&&sequence&&sequence==select_&&now>=issued_&&now-issued_<=1500;
         select_=0;return ok;

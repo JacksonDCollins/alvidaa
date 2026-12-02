@@ -36,6 +36,8 @@ public:
     // Rendering remains native; callbacks may only submit/poll cached model work.
     bool settingsAdapter(native_settings::Adapter);
     bool key(Key,bool down,uint64_t monotonicMs);
+    bool hotkey(int kind,const char *appId,const char *name,uint64_t monotonicMs);
+    void notifyText(const std::string &text,uint64_t monotonicMs);
     // One private trial sequence only: Down pair, then Select pair. No replay.
     bool navigation(unsigned step,Key,bool down,uint64_t monotonicMs);
     // Finite injected test input: open Apps, then bounded Right pairs to app42.

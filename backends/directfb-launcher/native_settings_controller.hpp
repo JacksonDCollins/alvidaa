@@ -18,7 +18,7 @@ private:
  uint64_t generation_=1,sequence_=0,now_=0,deadline_=0;bool pending_=false,quarantined_=false,cancelTried_=false;
  int candidate_=0,editField_=0;std::string message_;unsigned pinLength_=0;uint64_t challenge_=0;
  // Immediate legacy-scalar step state: the latest settled step result and a short UI notice.
- bool direct_=false,stepDone_=false;Result stepResult_=Result::Pending;int stepStatus_=0;std::string notice_;
+ bool direct_=false,directKeepScreen_=false,stepDone_=false;Screen directReturn_=Screen::Categories;Result stepResult_=Result::Pending;int stepStatus_=0;std::string notice_;
  static std::string valueText(Contract id,const Snapshot& s,int value){for(const auto& c:s.choices)if(c.value==value)return c.label;const auto* d=descriptor(id);return d&&d->legacy>=0&&controls[d->legacy].toggle?(value?"On":"Off"):std::to_string(value);}
  static bool safeText(const std::string& s,size_t max){if(s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127)return false;return true;}
  bool read(Contract id,Snapshot& s)const {s=Snapshot();return adapter_.read&&adapter_.read(adapter_.context,id,s)&&s.available&&s.display.size()<=160&&safeText(s.display,160);}
@@ -152,9 +152,23 @@ public:
   }
   if(!scalarDomain(d->id,s,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
   if(value==s.value)return false;
-  clearSecrets();changePinFlow_=false;selected_=d->id;snapshot_=s;candidate_=value;direct_=true;stepDone_=false;
+  clearSecrets();changePinFlow_=false;selected_=d->id;snapshot_=s;candidate_=value;direct_=true;directKeepScreen_=false;stepDone_=false;
   submit();if(pending_)return true;
   direct_=false;notice_=std::string(d->label)+" change was not accepted; value unchanged";screen_=Screen::Items;return false;
+ }
+ // Direct remote Volume/Mute hotkey step without navigating into TV settings.
+ bool stepContract(Contract id,int direction){
+  if(pending_||(id!=Contract::Volume&&id!=Contract::Mute)||(direction!=-1&&direction!=1))return false;
+  const auto* d=descriptor(id);if(!d||d->kind!=Kind::Scalar||d->legacy<0)return false;
+  Snapshot s;int value=0;
+  if(!read(id,s)||!writable(*d,s)){notice_=std::string(d->label)+" cannot be changed now";return false;}
+  if(!native_settings::next(unsigned(d->legacy),s.value,s.minimum,s.maximum,direction,value)||!scalarDomain(id,s,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
+  if(value==s.value){notice_=std::string(d->label)+" "+valueText(id,s,s.value);return false;}
+  const Screen previous=screen_;
+  clearSecrets();changePinFlow_=false;selected_=id;snapshot_=s;candidate_=value;direct_=true;directKeepScreen_=true;directReturn_=previous;stepDone_=false;
+  submit();
+  if(pending_){screen_=previous;return true;}
+  direct_=false;directKeepScreen_=false;screen_=previous;notice_=std::string(d->label)+" change was not accepted; value unchanged";return false;
  }
  std::string takeNotice(){std::string text;text.swap(notice_);return text;}
  bool stepResult(Result& result,int& setterStatus)const{if(!stepDone_)return false;result=stepResult_;setterStatus=stepStatus_;return true;}
@@ -188,6 +202,7 @@ public:
   clearSecrets();listItems();return false;
  }
  void activate(size_t index){
+  if(pending_&&directKeepScreen_)return;
   if(screen_==Screen::Editor){const auto keys=keyboard();if(index<keys.size()){if(!pinEditing()||entry_.size()<pinLength_)entry_.append(keys[index]);}else if(index==keys.size())entry_.erase();else if(index==keys.size()+1)entry_.clear();else if(index==keys.size()+2)finishEdit();return;}
   if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions){activateManaged(index);return;}
   if(screen_==Screen::PairDialog){if(index==1||index==2){if(adapter_.pairChoice&&adapter_.pairChoice(adapter_.context,generation_,sequence_,bluetoothChallenge_,index==1)){pairingCode_.clear();screen_=Screen::Pending;message_="Waiting for pairing outcome";}}return;}
@@ -204,7 +219,7 @@ public:
   if(screen_==Screen::TuneForm){if(index==4)back();else message("Tuning remains disabled until regional setup and cleanup are qualified.",Screen::TuneForm);}
  }
  void adjust(int direction){
-  if(direction!=-1&&direction!=1)return;
+  if((pending_&&directKeepScreen_)||(direction!=-1&&direction!=1))return;
   if(screen_==Screen::TuneForm&&selected_==Contract::ManualTune&&tuningReady()){for(size_t i=0;i<snapshot_.tuningChannels.size();++i)if(snapshot_.tuningChannels[i].id==target_){int at=int(i)+direction;if(at>=0&&size_t(at)<snapshot_.tuningChannels.size())target_=snapshot_.tuningChannels[size_t(at)].id;return;}return;}
   if(screen_!=Screen::Scalar)return;
   if(!snapshot_.choices.empty()){for(size_t i=0;i<snapshot_.choices.size();++i)if(snapshot_.choices[i].value==candidate_){int next=int(i)+direction;if(next>=0&&size_t(next)<snapshot_.choices.size())candidate_=snapshot_.choices[size_t(next)].value;return;}}
@@ -212,7 +227,7 @@ public:
  }
  bool cancel(){
   clearSecrets();changePinFlow_=false;if(!pending_)return true;
-  if(adapter_.cancel&&adapter_.cancel(adapter_.context,generation_,sequence_)){if(direct_){direct_=false;stepDone_=true;stepResult_=Result::Cancelled;stepStatus_=0;}pending_=false;quarantined_=false;++generation_;message("Operation cancelled; cleanup acknowledged.");return true;}
+  if(adapter_.cancel&&adapter_.cancel(adapter_.context,generation_,sequence_)){if(direct_){direct_=false;directKeepScreen_=false;stepDone_=true;stepResult_=Result::Cancelled;stepStatus_=0;}pending_=false;quarantined_=false;++generation_;message("Operation cancelled; cleanup acknowledged.");return true;}
   quarantined_=true;message_="Cancellation not acknowledged. Further changes are blocked.";screen_=Screen::Pending;return false;
  }
  bool suspend(){clearSecrets();changePinFlow_=false;if(pending_&&!cancel())return false;++generation_;screen_=Screen::Categories;return true;}
@@ -231,11 +246,12 @@ public:
     pending_=false;quarantined_=false;pairingCode_.clear();bluetoothChallenge_=0;
     if(direct_){
      // Show the re-read device value; any failure keeps (and shows) the previous value.
-     direct_=false;stepDone_=true;stepResult_=result.result;stepStatus_=result.setterStatus;changePinFlow_=false;++generation_;
+     const bool keep=directKeepScreen_;const Screen back=directReturn_;
+     direct_=false;directKeepScreen_=false;stepDone_=true;stepResult_=result.result;stepStatus_=result.setterStatus;changePinFlow_=false;++generation_;
      const auto* d=descriptor(selected_);const std::string label=d?d->label:"Setting";Snapshot after;
      if(result.result==Result::Succeeded)notice_=read(selected_,after)?(after.value==candidate_?label+" "+valueText(selected_,after,after.value):label+" change not confirmed"):label+" changed";
      else notice_=result.result==Result::Cancelled?label+" change cancelled":label+" change failed; previous value kept";
-     listItems();return true;
+     if(keep)screen_=back;else listItems();return true;
     }
     if(result.result==Result::Succeeded&&selected_==Contract::PinConfirm&&changePinFlow_){Snapshot grant;if(read(Contract::ChangePin,grant)&&writable(*descriptor(Contract::ChangePin),grant)&&grant.authorization&&grant.authorizedGeneration==generation_&&grant.authorizedSequence==sequence_&&grant.pinLength>=4&&grant.pinLength<=12){selected_=Contract::ChangePin;snapshot_=grant;authorization_=grant.authorization;authorizedGeneration_=generation_;authorizedSequence_=sequence_;++generation_;pinLength_=grant.pinLength;pinStage_=1;screen_=Screen::PinInfo;edit(0);return true;}changePinFlow_=false;++generation_;message("PIN confirmation did not provide a scoped PIN-change grant.");return true;}
     changePinFlow_=false;++generation_;

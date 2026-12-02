@@ -33,6 +33,13 @@ int main() {
  assert(!g.select(3,a,4999,true));
  assert(!g.observe(3,99,1,5001));assert(!g.observe(3,LAUNCH_UP,2,5001));
  g.invalidate();assert(!g.select(3,a,5002,true));
+ // Physical app hotkey tokens share the same single-use, generation and expiry bounds.
+ auto h=g.observe_hotkey(4,6000);assert(h);
+ assert(g.select(4,h,6100,true));assert(!g.select(4,h,6101,true));
+ h=g.observe_hotkey(4,7000);assert(!g.select(4,h,8501,true));
+ h=g.observe_hotkey(4,9000);assert(!g.select(3,h,9001,true));assert(!g.select(4,h,9002,true));
+ h=g.observe_hotkey(4,9500);g.observe(4,LAUNCH_RIGHT,1,9501);assert(!g.select(4,h,9502,true));
+ h=g.observe_hotkey(4,9600);g.invalidate();assert(!g.select(4,h,9601,true));
 }
 '''
         with tempfile.TemporaryDirectory() as directory:
