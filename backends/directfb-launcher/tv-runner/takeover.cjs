@@ -79,7 +79,7 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
  await sleep(150);const guardId=identity(guard.pid);if(!guardId||guardId.uids.some(x=>x!==0)||(data.fmtv&&(guardId.exe!==busybox||fs.readFileSync(stage+'/guard.ready','utf8')!=='READY\n')))throw Error('cleanup guard absent');
  const guardOwned=()=>{const current=identity(guardId.pid);return same(current,guardId)||(data.fmtv&&current?.pid===guardId.pid&&current.start===guardId.start&&current.exe===phoenix&&current.uids.every(x=>x===0));};
  emit({stage:'watchdog-armed',guard:guardId,bootId,originalHash,before,temporaryStage:stage});
- let child=null,childId=null,ui=null,artwork=null,catalogArtwork=null,nativeDrawing=false,artworkStopped=false,closed=false,out=[],err=[],receipts=[],limit=0,heart=null,leaseTimer=null,catalogTimer=null,rateAt=Date.now();
+ let child=null,childId=null,ui=null,artwork=null,catalogArtwork=null,nativeDrawing=false,artworkStopped=false,closed=false,out=[],err=[],receipts=[],limit=0,heart=null,leaseTimer=null,catalogTimer=null,rateAt=Date.now(),rasterPending='',rasterSummary='',rasterSplit='',rasterLines=[];
  function consume(x){if(data.interactive&&Date.now()-rateAt>=1000){limit=0;rateAt=Date.now();}limit+=x.length;if(limit>256*1024){ownedKill(childId,'SIGKILL');return false;}return true;}
  try{
   if(lease)leaseTimer=setInterval(()=>{if(!global.__fmtvHostGone()||global.__fmtvStopRequested())renewLease();},1000);
@@ -145,7 +145,7 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
     if(hash('/proc/self/fd/'+profileFd)!=='b8eaf4c0b434efd188f35fec8ab9c743b6a3c2f9ea9bc7a45901e0e41452b085')throw Error('opened profile changed');
    }
    if(data.fmtv){assetsFd=fs.openSync(recovery.uiRoot+'/assets',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);sceneFd=fs.openSync(recovery.uiRoot+'/state',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY|fs.constants.O_NOFOLLOW);}
-   child=cp.spawn(file,[data.plexTrial?(data.trialApp&&data.trialApp!=='42'?'--replacement-fmtv-app-trial='+data.trialApp:'--replacement-fmtv-plex-trial'):data.journeyTrial?'--replacement-fmtv-journey-trial':data.sourceTrial?'--replacement-fmtv-source-trial':data.settingsTrial?'--replacement-fmtv-settings-trial':data.navigationOnly?'--replacement-fmtv-navigation':data.fmtv?'--replacement-fmtv-session':data.nativePlex?'--replacement-firmware-session':'--replacement-trial'],{env:{...env,ALVIDAA_GPU:data.gpu==='off'?'0':'1',...(Number.isInteger(data.gpuSwapInterval)&&data.gpuSwapInterval>=0&&data.gpuSwapInterval<=9?{ALVIDAA_GPU_SWAP_INTERVAL:String(data.gpuSwapInterval)}:{}),...(data.gpuFinish?{ALVIDAA_GPU_FINISH:'1'}:{})},stdio:data.nativePlex?['ignore','pipe','pipe','pipe','pipe','ignore','pipe',profileFd,'pipe',...(data.fmtv?[assetsFd,sceneFd]:[])]:['ignore','pipe','pipe','pipe','pipe']});
+   child=cp.spawn(file,[data.plexTrial?(data.trialApp&&data.trialApp!=='42'?'--replacement-fmtv-app-trial='+data.trialApp:'--replacement-fmtv-plex-trial'):data.journeyTrial?'--replacement-fmtv-journey-trial':data.sourceTrial?'--replacement-fmtv-source-trial':data.settingsTrial?'--replacement-fmtv-settings-trial':data.navigationOnly?'--replacement-fmtv-navigation':data.fmtv?'--replacement-fmtv-session':data.nativePlex?'--replacement-firmware-session':'--replacement-trial'],{env:{...env,...(Number.isInteger(data.gpuSwapInterval)&&data.gpuSwapInterval>=0&&data.gpuSwapInterval<=9?{ALVIDAA_GPU_SWAP_INTERVAL:String(data.gpuSwapInterval)}:{}),...(data.gpuFinish?{ALVIDAA_GPU_FINISH:'1'}:{})},stdio:data.nativePlex?['ignore','pipe','pipe','pipe','pipe','ignore','pipe',profileFd,'pipe',...(data.fmtv?[assetsFd,sceneFd]:[])]:['ignore','pipe','pipe','pipe','pipe']});
   }finally{for(const fd of [profileFd,assetsFd,sceneFd])if(fd!==null)fs.closeSync(fd);} 
   // Bounded early capture so an immediate child exit is diagnosable; later listeners are unchanged.
   const early={code:null,signal:null,error:null,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)},earlyClosed=new Promise(resolve=>child.once('close',(code,signal)=>{early.code=code;early.signal=signal;resolve();}));
@@ -235,8 +235,7 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
   function collect(list,x){if(!consume(x))return;list.push(x);if(data.interactive){while(list.length>1&&list.reduce((n,b)=>n+b.length,0)>65536)list.shift();if(list[0]?.length>65536)list[0]=list[0].subarray(-65536);}}
   child.stdout.on('data',x=>collect(out,x));child.stderr.on('data',x=>collect(err,x));
   // Vendor stderr chatter shares the capture budget; keep only our few renderer lines, with the latest timing summary last.
-  let rasterPending='',rasterSummary='',rasterSplit='';const rasterLines=[];
-  child.stderr.on('data',x=>{const lines=(rasterPending+x.toString('latin1')).split('\n');rasterPending=lines.pop().slice(-512);for(const line of lines){if(!line.startsWith('fmtv-raster:'))continue;if(line.includes(' frames='))rasterSummary=line.slice(0,320);else if(line.startsWith('fmtv-raster: gpu_ms '))rasterSplit=line.slice(0,200);else if(rasterLines.length<6||/gpu=failed/.test(line))rasterLines.push(line.slice(0,200));}});
+  child.stderr.on('data',x=>{const lines=(rasterPending+x.toString('latin1')).split('\n');rasterPending=lines.pop().slice(-512);for(const line of lines){if(!line.startsWith('fmtv-raster:'))continue;if(line.includes(' frames='))rasterSummary=line.slice(0,320);else if(line.startsWith('fmtv-raster: gpu_ms '))rasterSplit=line.slice(0,240);else if(rasterLines.length<6||/gpu=failed/.test(line))rasterLines.push(line.slice(0,200));}});
   child.stdio[4].on('error',()=>{});
   child.stdio[3].on('data',x=>{
    try{
@@ -403,8 +402,8 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
   if(source&&(sourceFailure||!sourceReleased||!sourceUnregistered||!sourceExited||result.code!==0||result.signal))throw Error('source trial child cleanup failed');
   if(journey&&(journeyFailure||!journeyReleased||!journeyUnregistered||!journeyExited||result.code!==0||result.signal))throw Error('journey trial child cleanup failed');
   const after=baseline(),lowerUnchanged=before.filter(x=>x.exe!==originals[2]).every(x=>same(after.find(y=>y.pid===x.pid),x));
-  emit({stage:'trial-ended',result,lowerUnchanged,stockAbsent:!after.some(x=>x.exe===originals[2]),stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString(),raster:rasterLines.concat(rasterSummary||[],rasterSplit||[]),gpu:data.gpu||'auto',receipts:Buffer.concat(receipts).toString()});
- }catch(e){emit({stage:'trial-error',message:e.message});if(childId)ownedKill(childId,'SIGKILL');}
+  emit({stage:'trial-ended',result,lowerUnchanged,stockAbsent:!after.some(x=>x.exe===originals[2]),stdout:Buffer.concat(out).toString(),stderr:Buffer.concat(err).toString(),raster:rasterLines.concat(rasterSummary||[],rasterSplit||[]),receipts:Buffer.concat(receipts).toString()});
+ }catch(e){emit({stage:'trial-error',message:e.message,raster:rasterLines.concat(rasterSummary||[],rasterSplit||[])});if(childId)ownedKill(childId,'SIGKILL');}
  finally{
   artworkStopped=true;nativeDrawing=false;
   if(catalogTimer)clearInterval(catalogTimer);

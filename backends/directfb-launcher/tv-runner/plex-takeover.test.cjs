@@ -44,7 +44,7 @@ async function run(mode='clean'){
  tick(now,owned){if(!owned)throw Error('active tick before startup');this.admit();globalThis.__tick();return this.returned;}
  };`};
  const context={data,child,childId:id,spawnId:id,ready:false,registered:false,closed:false,nativeDrawing:false,artwork:null,catalogArtwork:{cancel:()=>{artworkCancels++;}},ui:null,
-  out:[],err:[],receipts:[],heart:null,fs:{readFileSync:()=> 'MemAvailable: 262144 kB\n'},NativeService:Broker,appMessages:{},
+  out:[],err:[],receipts:[],heart:null,rasterPending:'',rasterSummary:'',rasterSplit:'',rasterLines:[],fs:{readFileSync:()=> 'MemAvailable: 262144 kB\n'},NativeService:Broker,appMessages:{},
   emit:e=>output.push(e),Date:{now:()=>now},identity:()=>alive?id:null,same:(a,b)=>!!a&&a.pid===b.pid&&a.start===b.start&&a.exe===b.exe,
   baseline:()=>[],originals:['system','tv','stock','app'],before:[],checkPlexProfile:()=>true,checkBrowserFirmware:()=>true,browserApps:null,guardOwned:()=>true,admitMemory:()=>{},
   consume:()=>true,Buffer,process:{},setInterval:()=>1,clearInterval:()=>{},setTimeout:fn=>{if(mode==='hang')queueMicrotask(fn);return 1;},clearTimeout:()=>{},
@@ -80,12 +80,12 @@ for(const mode of ['callback-throw','malformed','forced','missing-release','hang
  assert.ok(f.kills.includes('SIGKILL'));assert.ok(!f.kills.includes('SIGTERM'));
 });
 
-test('the renderer choice reaches the UI child environment only (GPU unless gpu=off), and renderer lines are reported',()=>{
-  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:\{\.\.\.env,ALVIDAA_GPU:data\.gpu==='off'\?'0':'1',/);
+test('GPU tuning env reaches the UI child environment only, and renderer lines are reported',()=>{
+  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:\{\.\.\.env,\.\.\.\(Number\.isInteger\(data\.gpuSwapInterval\)/);
   assert.match(source,/\/gpu=failed\/\.test\(line\)/);
   assert.match(source,/ALVIDAA_GPU_SWAP_INTERVAL:String\(data\.gpuSwapInterval\)/);
   assert.match(source,/ALVIDAA_GPU_FINISH:'1'/);
-  assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,3);
+  assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,2);
   assert.match(source,/startsWith\('fmtv-raster:'\)/);
   assert.match(source,/startsWith\('fmtv-raster: gpu_ms '\)/);
   assert.match(source,/raster:rasterLines\.concat\(rasterSummary\|\|\[\],rasterSplit\|\|\[\]\)/);

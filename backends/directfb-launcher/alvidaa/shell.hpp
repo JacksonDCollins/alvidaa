@@ -64,15 +64,13 @@ public:
     void resume(uint64_t monotonicMs,int64_t wallMs);
     // After resume(): the integration refused an app admission before any release or request.
     void appLaunchRefused();
-    // Draws to the native raster; caller owns DirectFB Lock/copy/Flip/release.
-    // window: the caller's IDirectFBSurface, which the GPU renderer draws onto (it is the
-    // default; ALVIDAA_GPU=0 selects the CPU); suspend() detaches it, so suspend before releasing it.
+    // Renders onto the caller's native window (IDirectFBSurface *) via GLES3 and swaps.
+    // suspend() detaches the window, so suspend before releasing it.
+    // Under FMTV_HOST_PBUFFER / FMTV_RASTER_TEST, window==nullptr renders to a host pbuffer.
     bool render(void *window=nullptr);
-    // After render(): the window already shows the frame; skip Lock/copy/Flip.
-    bool presentedOnWindow() const;
-    // Nanoseconds the caller spent on Lock/copy/Flip for the last CPU frame, for the raster timing summary.
-    void notePresent(uint64_t ns);
-    const uint32_t *pixels() const;
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+    const uint32_t *hostPixels() const;
+#endif
     unsigned revision() const;
     unsigned missingGlyphs() const;
     uint64_t lastRenderMicros() const;

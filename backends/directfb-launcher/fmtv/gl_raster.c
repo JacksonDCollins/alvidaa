@@ -1,100 +1,97 @@
 /* SPDX-License-Identifier: MIT
- * GLES 3 backend for fmtv/raster.c. Each frame is drawn straight into the back buffer of an EGL
- * window surface on the launcher's DirectFB window and swapped: no offscreen framebuffer, no
- * read-back. The back buffer is undefined after a swap, so every frame clears and redraws the
- * whole scene. Quads are recorded on the CPU during the frame and drawn at the end with one
- * vertex upload and one draw call per change of image texture; small images share an atlas.
+ * GLES 3.0/3.1 direct-to-window GPU backend for fmtv/raster.c.
+ * Loads libEGL and libGLESv2 at runtime via dlopen (no compile-time GL headers or DT_NEEDED).
+ * Draws every changed frame in full straight into the EGL window back buffer with tiny
+ * branchless zero-discard shaders, 9-slice rounded-rect corners, a 1px-padded RGBA image atlas,
+ * a batched R8 glyph atlas, and in-process glProgramBinary caching across suspends.
  */
+#define _POSIX_C_SOURCE 200809L
 #include "gl_raster.h"
-
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/types.h>
 #include <time.h>
 
 #define WIDTH 1920
 #define HEIGHT 1080
 
-/* R8 glyph atlas with a CPU shadow; new glyphs reach the GPU as one sub-upload per frame. */
-#define ATLAS_W 2048u
-#define ATLAS_H 1024u
-
-/* RGBA image atlas for images up to IMAGE_ATLAS_MAX on each side (icons, artwork); larger
- * images (photos, wallpaper) get their own texture. 8 MiB, allocated on first use. */
-#define IMAGE_ATLAS_W 2048u
-#define IMAGE_ATLAS_H 1024u
-#define IMAGE_ATLAS_MAX 256u
-
-/* Quads per submit: indices are uint16, 4 vertices per quad. More quads in a frame split it into
- * further submits, each a new vertex upload. */
-#define MAX_FRAME_QUADS 4096u
-#define MAX_SEGMENTS 256u
-
 #define MAX_GL_TEX_BYTES (24u * 1024u * 1024u)
-#define MAX_GL_TEX_ENTRIES 64u
-#define TEX_BUCKETS 128u
+#define MAX_GL_TEX_ENTRIES 128u
+#define TEX_BUCKETS 256u
 
 #define MAX_GL_GLYPH_ENTRIES 2048u
 #define GLYPH_BUCKETS 4096u
+#define ATLAS_W 1024u
+#define ATLAS_H 1024u
 
-/* Fragment modes, one per quad. */
-#define MODE_RECT 0.0f
-#define MODE_TEXT 1.0f
-#define MODE_IMAGE 2.0f
-#define MODE_IMAGE_TINT 3.0f
-#define MODE_IMAGE_FADE 4.0f
+#define IMAGE_ATLAS_W 2048u
+#define IMAGE_ATLAS_H 2048u
+#define IMAGE_ATLAS_MAX 256u
 
-/* Minimal inline EGL/GLES3 types and numeric constants (no system GL headers). */
+#define MAX_FRAME_QUADS 4096u
+#define MAX_SEGMENTS 512u
 
+enum gl_prog_id {
+ PROG_SOLID = 0,
+ PROG_CORNER = 1,
+ PROG_GLYPH = 2,
+ PROG_IMAGE = 3,
+ PROG_IMAGE_TINT = 4,
+ PROG_IMAGE_ROUNDED = 5,
+ PROG_COUNT = 6
+};
+
+/* Minimal EGL / GLES3 types and constants (Khronos ABI, no compile-time GL headers). */
+typedef int32_t EGLint;
 typedef unsigned int EGLBoolean;
 typedef unsigned int EGLenum;
-typedef int32_t EGLint;
 typedef void *EGLDisplay;
-typedef void *EGLConfig;
-typedef void *EGLSurface;
 typedef void *EGLContext;
+typedef void *EGLSurface;
+typedef void *EGLConfig;
 typedef void (*EGLFunc)(void);
 
+typedef unsigned int GLenum;
+typedef unsigned char GLboolean;
+typedef unsigned int GLbitfield;
+typedef int GLint;
+typedef int GLsizei;
+typedef unsigned int GLuint;
+typedef float GLfloat;
+typedef char GLchar;
+typedef intptr_t GLsizeiptr;
+
+#define EGL_FALSE 0u
+#define EGL_TRUE 1u
 #define EGL_NO_DISPLAY ((EGLDisplay)0)
 #define EGL_NO_CONTEXT ((EGLContext)0)
 #define EGL_NO_SURFACE ((EGLSurface)0)
-#define EGL_TRUE 1u
+#define EGL_NONE 0x3038
+#define EGL_EXTENSIONS 0x3055
+#define EGL_OPENGL_ES_API 0x30A0
+#define EGL_CONTEXT_MAJOR_VERSION 0x3098
+#define EGL_CONTEXT_MINOR_VERSION 0x30FB
+#define EGL_PLATFORM_SURFACELESS_MESA 0x31DDu
+#define EGL_PLATFORM_DFB_MALI 0x3FF1u
 #define EGL_ALPHA_SIZE 0x3021
 #define EGL_BLUE_SIZE 0x3022
 #define EGL_GREEN_SIZE 0x3023
 #define EGL_RED_SIZE 0x3024
 #define EGL_CONFIG_ID 0x3028
 #define EGL_SURFACE_TYPE 0x3033
-#define EGL_RENDERABLE_TYPE 0x3040
-#define EGL_HEIGHT 0x3056
-#define EGL_WIDTH 0x3057
-#define EGL_SWAP_BEHAVIOR 0x3093
 #define EGL_MIN_SWAP_INTERVAL 0x303B
 #define EGL_MAX_SWAP_INTERVAL 0x303C
+#define EGL_RENDERABLE_TYPE 0x3040
 #define EGL_PBUFFER_BIT 0x0001
 #define EGL_WINDOW_BIT 0x0004
 #define EGL_OPENGL_ES3_BIT 0x0040
-#define EGL_NONE 0x3038
-#define EGL_EXTENSIONS 0x3055
-#define EGL_OPENGL_ES_API 0x30A0u
-#define EGL_CONTEXT_MAJOR_VERSION 0x3098
-#define EGL_CONTEXT_MINOR_VERSION 0x30FB
-#define EGL_MST_PLATFORM_DIRECTFB 0x3FF1u
-#define EGL_MESA_PLATFORM_SURFACELESS 0x31DDu
-
-typedef unsigned int GLenum;
-typedef unsigned char GLboolean;
-typedef unsigned int GLbitfield;
-typedef int GLint;
-typedef unsigned int GLuint;
-typedef int GLsizei;
-typedef float GLfloat;
-typedef char GLchar;
-typedef intptr_t GLintptr;
-typedef ssize_t GLsizeiptr;
+#define EGL_HEIGHT 0x3056
+#define EGL_WIDTH 0x3057
+#define EGL_SWAP_BEHAVIOR 0x3093
 
 #define GL_NO_ERROR 0u
 #define GL_FALSE 0u
@@ -126,7 +123,7 @@ typedef ssize_t GLsizeiptr;
 #define GL_TEXTURE_WRAP_T 0x2803u
 #define GL_COLOR_BUFFER_BIT 0x00004000u
 #define GL_RGBA8 0x8058u
-#define GL_CLAMP_TO_EDGE 0x812F
+#define GL_CLAMP_TO_EDGE 0x812Fu
 #define GL_MAJOR_VERSION 0x821Bu
 #define GL_MINOR_VERSION 0x821Cu
 #define GL_R8 0x8229u
@@ -200,6 +197,8 @@ struct gl_api {
  void (*UseProgram)(GLuint program);
  GLint (*GetUniformLocation)(GLuint program, const GLchar *name);
  void (*Uniform1i)(GLint location, GLint v0);
+ void (*Uniform1f)(GLint location, GLfloat v0);
+ void (*Uniform4f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
  void (*GenVertexArrays)(GLsizei n, GLuint *arrays);
  void (*DeleteVertexArrays)(GLsizei n, const GLuint *arrays);
  void (*BindVertexArray)(GLuint array);
@@ -215,7 +214,7 @@ struct gl_api {
  void (*ProgramParameteri)(GLuint program, GLenum pname, GLint value);
  void (*GetProgramBinary)(GLuint program, GLsizei bufSize, GLsizei *length, GLenum *binaryFormat, void *binary);
  void (*ProgramBinary)(GLuint program, GLenum binaryFormat, const void *binary, GLsizei length);
-#ifdef FMTV_RASTER_TEST
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
  void (*ReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *pixels);
 #endif
 };
@@ -231,11 +230,14 @@ static EGLDisplay g_egl_display = EGL_NO_DISPLAY;
 static unsigned g_egl_refs = 0;
 static EGLenum g_egl_platform = 0;
 
-/* The linked program as a driver binary, kept in process memory (never an EGL or GL object) so
- * reopening the renderer after a suspend can skip compiling. Drawing thread only. */
-static void *g_program_binary;
-static GLsizei g_program_binary_len;
-static GLenum g_program_binary_format;
+/* Linked program binaries kept in process memory (no EGL/GL objects) so reopening the renderer
+ * after a suspend skips shader compilation. Drawing thread only. */
+struct gl_prog_binary {
+ void *data;
+ GLsizei len;
+ GLenum format;
+};
+static struct gl_prog_binary g_prog_bins[PROG_COUNT];
 
 struct gl_tex_entry {
  struct gl_tex_entry *prev, *next, *hnext;
@@ -244,9 +246,10 @@ struct gl_tex_entry {
  int is_photo;
  struct fmtv_gl_photo_sig psig;
  uint32_t sw, sh;
+ int opaque;
  size_t bytes;
  GLuint tex;      /* own texture, or 0 when the image sits in the image atlas */
- uint16_t ax, ay; /* atlas origin when tex == 0 */
+ uint16_t ax, ay; /* inner pixel origin when tex == 0 (1px clamp border around it) */
 };
 
 struct gl_glyph_entry {
@@ -259,22 +262,23 @@ struct gl_glyph_entry {
  uint16_t ax, ay;
 };
 
-/* One vertex of a quad; 64 bytes. Positions are top-down pixels. clampbox bounds image texture
- * coordinates to texel centres (clamp-to-edge inside the atlas); rect, radius and mode drive the
- * fragment shader; c0/c1 are straight RGBA (rect top/bottom, text colour, image tint). */
+/* Compact 24-byte vertex shared by all specialized shaders.
+ * - PROG_SOLID: pos + color (premultiplied)
+ * - PROG_CORNER: pos + uv (local dx,dy from arc center) + param (radius) + color (premultiplied)
+ * - PROG_GLYPH: pos + uv (atlas) + color (premultiplied)
+ * - PROG_IMAGE / PROG_IMAGE_TINT / PROG_IMAGE_ROUNDED: pos + uv + color */
 struct gl_vertex {
  float pos[2];
  float uv[2];
- float clampbox[4];
- float rect[4];
- float radius, mode;
- uint8_t c0[4], c1[4];
+ float param;
+ uint8_t color[4];
 };
 
-/* A run of recorded quads drawn with one image texture bound on unit 1 (0: none needed yet). */
 struct gl_segment {
  unsigned first, count;
  GLuint image_tex;
+ uint8_t prog;
+ uint8_t blend;
 };
 
 struct fmtv_gl {
@@ -290,27 +294,28 @@ struct fmtv_gl {
  EGLDisplay dpy;
  EGLContext ctx;
  EGLSurface win;
+ struct fmtv_gl_window_info win_info;
+ struct fmtv_gl_timing tm;
 
- GLuint prog;
+ GLuint progs[PROG_COUNT];
+ GLint u_round_rect, u_round_radius, u_round_mode;
  GLuint vao, vbo, ibo;
  GLuint glyph_tex;
- GLuint image_atlas_tex;
- GLuint bound_image_tex; /* on unit 1, the active unit */
-
- /* Glyph atlas: shelf packer, CPU shadow and the rectangle not yet uploaded. */
- uint8_t *glyph_shadow;
- unsigned shelf_x, shelf_y, shelf_h;
+ uint8_t *glyph_shadow; /* CPU copy of the R8 atlas: glyphs copy here and upload once per submit */
  unsigned dirty_x0, dirty_y0, dirty_x1, dirty_y1;
- unsigned atlas_gen;
-
+ GLuint image_atlas_tex;
  unsigned ishelf_x, ishelf_y, ishelf_h;
- unsigned image_atlas_gen;
- unsigned image_atlas_reset_frame; /* frame number of the last reset, +1 (0: never) */
+ unsigned image_atlas_reset_frame;
+ unsigned char *pad_buf;
+ size_t pad_cap;
 
  struct gl_vertex *verts;
  unsigned quads;
  struct gl_segment segments[MAX_SEGMENTS];
  unsigned segment_count;
+ GLuint bound_image_tex;
+ int bound_prog;
+ int blend_enabled;
 
  struct gl_tex_entry *tex_head, *tex_tail, *tex_buckets[TEX_BUCKETS];
  size_t tex_bytes;
@@ -318,25 +323,21 @@ struct fmtv_gl {
 
  struct gl_glyph_entry *glyph_head, *glyph_tail, *glyph_buckets[GLYPH_BUCKETS];
  unsigned glyph_entries;
+ unsigned shelf_x, shelf_y, shelf_h;
 
- unsigned frames_gpu;
- unsigned frame_draw_calls, last_draw_calls;
- unsigned swaps;
- struct fmtv_gl_window_info win_info;
- struct fmtv_gl_timing tm;
- int first_present_seen;
+ unsigned frames_gpu, swaps, atlas_gen, image_atlas_gen, last_draw_calls, frame_draw_calls;
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+ uint32_t *capture;
+#endif
 #ifdef FMTV_RASTER_TEST
  int test_fail;
- uint32_t *test_capture;
 #endif
 };
 
-/* ---- Helpers ---- */
-
-/* Last stage entered; on failure it names the stage that failed. */
-static const char *g_step = "none";
-static unsigned g_err; /* EGL or GL error recorded with the failing step */
-static int g_gl_major, g_gl_minor;
+static int g_gl_major = 0;
+static int g_gl_minor = 0;
+static const char *g_step = "uninitialized";
+static unsigned g_err = 0;
 
 static uint64_t tm_now(void) {
  struct timespec t;
@@ -344,35 +345,83 @@ static uint64_t tm_now(void) {
  return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
-/* ALVIDAA_GPU_SWAP_INTERVAL=0..9; unset or anything else leaves the driver default untouched. */
-static int env_swap_interval(void) {
- const char *v = getenv("ALVIDAA_GPU_SWAP_INTERVAL");
- return v && v[0] >= '0' && v[0] <= '9' && !v[1] ? v[0] - '0' : -1;
+#ifdef FMTV_RASTER_TEST
+static struct fmtv_gl_counts g_cnt;
+static struct gl_api g_gl_real;
+
+static void cnt_Enable(GLenum cap) { g_cnt.state_calls++; g_gl_real.Enable(cap); }
+static void cnt_Disable(GLenum cap) { g_cnt.state_calls++; g_gl_real.Disable(cap); }
+static void cnt_Viewport(GLint x, GLint y, GLsizei w, GLsizei h) { g_cnt.state_calls++; g_gl_real.Viewport(x, y, w, h); }
+static void cnt_Clear(GLbitfield m) { g_cnt.clears++; g_gl_real.Clear(m); }
+static void cnt_BlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) { g_cnt.state_calls++; g_gl_real.BlendFuncSeparate(a, b, c, d); }
+static void cnt_PixelStorei(GLenum p, GLint v) { g_cnt.state_calls++; g_gl_real.PixelStorei(p, v); }
+static void cnt_BindTexture(GLenum t, GLuint x) { g_cnt.state_calls++; g_gl_real.BindTexture(t, x); }
+static void cnt_ActiveTexture(GLenum t) { g_cnt.state_calls++; g_gl_real.ActiveTexture(t); }
+static void cnt_TexParameteri(GLenum t, GLenum p, GLint v) { g_cnt.state_calls++; g_gl_real.TexParameteri(t, p, v); }
+static void cnt_TexStorage2D(GLenum t, GLsizei l, GLenum i, GLsizei w, GLsizei h) { g_cnt.tex_allocs++; g_gl_real.TexStorage2D(t, l, i, w, h); }
+static void cnt_TexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *p) {
+ g_cnt.tex_uploads++;
+ g_cnt.tex_upload_bytes += (uint64_t)w * (uint64_t)h * (f == GL_RED ? 1u : 4u);
+ g_gl_real.TexSubImage2D(t, l, x, y, w, h, f, ty, p);
+}
+static void cnt_BindFramebuffer(GLenum t, GLuint f) { g_cnt.state_calls++; g_gl_real.BindFramebuffer(t, f); }
+static void cnt_CompileShader(GLuint s) { g_cnt.shader_compiles++; g_gl_real.CompileShader(s); }
+static void cnt_UseProgram(GLuint p) { g_cnt.state_calls++; g_gl_real.UseProgram(p); }
+static void cnt_Uniform1i(GLint l, GLint v) { g_cnt.state_calls++; g_gl_real.Uniform1i(l, v); }
+static void cnt_Uniform1f(GLint l, GLfloat v) { g_cnt.state_calls++; g_gl_real.Uniform1f(l, v); }
+static void cnt_Uniform4f(GLint l, GLfloat a, GLfloat b, GLfloat c, GLfloat d) { g_cnt.state_calls++; g_gl_real.Uniform4f(l, a, b, c, d); }
+static void cnt_BindVertexArray(GLuint a) { g_cnt.state_calls++; g_gl_real.BindVertexArray(a); }
+static void cnt_BindBuffer(GLenum t, GLuint b) { g_cnt.state_calls++; g_gl_real.BindBuffer(t, b); }
+static void cnt_BufferData(GLenum t, GLsizeiptr s, const void *d, GLenum u) {
+ g_cnt.buffer_uploads++;
+ if (s > 0) g_cnt.buffer_upload_bytes += (uint64_t)s;
+ g_gl_real.BufferData(t, s, d, u);
+}
+static void cnt_DrawElements(GLenum m, GLsizei c, GLenum t, const void *i) { g_cnt.draw_calls++; g_gl_real.DrawElements(m, c, t, i); }
+static void cnt_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *p) {
+ g_cnt.readbacks++;
+ g_cnt.readback_bytes += (uint64_t)w * (uint64_t)h * 4u;
+ g_gl_real.ReadPixels(x, y, w, h, f, t, p);
 }
 
-int fmtv_gl_env_disabled(void) {
- const char *v = getenv("ALVIDAA_GPU");
- return v && !strcmp(v, "0");
+static void install_counting(void) {
+ g_gl_real = g_gl;
+ g_gl.Enable = cnt_Enable;
+ g_gl.Disable = cnt_Disable;
+ g_gl.Viewport = cnt_Viewport;
+ g_gl.Clear = cnt_Clear;
+ g_gl.BlendFuncSeparate = cnt_BlendFuncSeparate;
+ g_gl.PixelStorei = cnt_PixelStorei;
+ g_gl.BindTexture = cnt_BindTexture;
+ g_gl.ActiveTexture = cnt_ActiveTexture;
+ g_gl.TexParameteri = cnt_TexParameteri;
+ g_gl.TexStorage2D = cnt_TexStorage2D;
+ g_gl.TexSubImage2D = cnt_TexSubImage2D;
+ g_gl.BindFramebuffer = cnt_BindFramebuffer;
+ g_gl.CompileShader = cnt_CompileShader;
+ g_gl.UseProgram = cnt_UseProgram;
+ g_gl.Uniform1i = cnt_Uniform1i;
+ g_gl.Uniform1f = cnt_Uniform1f;
+ g_gl.Uniform4f = cnt_Uniform4f;
+ g_gl.BindVertexArray = cnt_BindVertexArray;
+ g_gl.BindBuffer = cnt_BindBuffer;
+ g_gl.BufferData = cnt_BufferData;
+ g_gl.DrawElements = cnt_DrawElements;
+ g_gl.ReadPixels = cnt_ReadPixels;
 }
 
-static int has_ext(const char *exts, const char *name) {
- if (!exts || !name) return 0;
- size_t nlen = strlen(name);
- const char *p = exts;
- while (*p) {
-  while (*p == ' ') p++;
-  if (!*p) break;
-  const char *end = p;
-  while (*end && *end != ' ') end++;
-  if ((size_t)(end - p) == nlen && memcmp(p, name, nlen) == 0) return 1;
-  p = end;
- }
- return 0;
+void fmtv_gl_test_counts(struct fmtv_gl_counts *out) {
+ if (out) *out = g_cnt;
 }
+#define COUNT(field, delta) (g_cnt.field += (delta))
+#else
+#define COUNT(field, delta) ((void)0)
+#endif
 
-static uint64_t fnv1a_init(void) { return 14695981039346656037ULL; }
+/* ---- Hashing & LRU Helpers ---- */
 
-static uint64_t fnv1a_add(uint64_t h, const void *data, size_t len) {
+static uint64_t fnv_init(void) { return 14695981039346656037ULL; }
+static uint64_t fnv_add(uint64_t h, const void *data, size_t len) {
  const unsigned char *p = (const unsigned char *)data;
  for (size_t i = 0; i < len; i++) {
   h ^= (uint64_t)p[i];
@@ -382,22 +431,23 @@ static uint64_t fnv1a_add(uint64_t h, const void *data, size_t len) {
 }
 
 static uint64_t hash_tex_key(const char *name, int is_photo) {
- uint64_t h = fnv1a_init();
- h = fnv1a_add(h, name, strlen(name) + 1);
- h = fnv1a_add(h, &is_photo, sizeof is_photo);
+ uint64_t h = fnv_init();
+ h = fnv_add(h, &is_photo, sizeof is_photo);
+ h = fnv_add(h, name, strlen(name));
  return h;
 }
 
 static uint64_t hash_glyph_key(uint8_t font, uint32_t size, uint32_t eff_weight, uint32_t glyph_id) {
- uint64_t h = fnv1a_init();
- h = fnv1a_add(h, &font, sizeof font);
- h = fnv1a_add(h, &size, sizeof size);
- h = fnv1a_add(h, &eff_weight, sizeof eff_weight);
- h = fnv1a_add(h, &glyph_id, sizeof glyph_id);
+ uint64_t h = fnv_init();
+ h = fnv_add(h, &font, sizeof font);
+ h = fnv_add(h, &size, sizeof size);
+ h = fnv_add(h, &eff_weight, sizeof eff_weight);
+ h = fnv_add(h, &glyph_id, sizeof glyph_id);
  return h;
 }
 
 static int gl_psig_equal(const struct fmtv_gl_photo_sig *a, const struct fmtv_gl_photo_sig *b) {
+ if (!a || !b) return 0;
  if (a->images_gen != b->images_gen || a->valid != b->valid) return 0;
  if (!a->valid) return 1;
  return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
@@ -405,114 +455,75 @@ static int gl_psig_equal(const struct fmtv_gl_photo_sig *a, const struct fmtv_gl
         a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec;
 }
 
-#define GL_LRU_TOUCH(head, tail, e) do { \
- if ((e) != (head)) { \
-  if ((e)->prev) (e)->prev->next = (e)->next; \
-  if ((e)->next) (e)->next->prev = (e)->prev; \
-  if ((e) == (tail)) (tail) = (e)->prev; \
-  (e)->prev = NULL; \
-  (e)->next = (head); \
-  if (head) (head)->prev = (e); \
-  (head) = (e); \
-  if (!(tail)) (tail) = (e); \
- } \
-} while (0)
+#define GL_LRU_UNLINK(head, tail, node) \
+ do { \
+  if ((node)->prev) (node)->prev->next = (node)->next; \
+  else (head) = (node)->next; \
+  if ((node)->next) (node)->next->prev = (node)->prev; \
+  else (tail) = (node)->prev; \
+  (node)->prev = (node)->next = NULL; \
+ } while (0)
 
-#define GL_LRU_PUSH_HEAD(head, tail, e) do { \
- (e)->prev = NULL; \
- (e)->next = (head); \
- if (head) (head)->prev = (e); \
- (head) = (e); \
- if (!(tail)) (tail) = (e); \
-} while (0)
+#define GL_LRU_PUSH_HEAD(head, tail, node) \
+ do { \
+  (node)->prev = NULL; \
+  (node)->next = (head); \
+  if (head) (head)->prev = (node); \
+  else (tail) = (node); \
+  (head) = (node); \
+ } while (0)
 
-#define GL_LRU_UNLINK(head, tail, e) do { \
- if ((e)->prev) (e)->prev->next = (e)->next; else (head) = (e)->next; \
- if ((e)->next) (e)->next->prev = (e)->prev; else (tail) = (e)->prev; \
-} while (0)
+#define GL_LRU_TOUCH(head, tail, node) \
+ do { \
+  if ((head) != (node)) { \
+   GL_LRU_UNLINK(head, tail, node); \
+   GL_LRU_PUSH_HEAD(head, tail, node); \
+  } \
+ } while (0)
 
-#ifdef FMTV_RASTER_TEST
-/* Counting thunks over g_gl, installed once after loading (test builds only). */
-static struct gl_api g_real;
-static struct fmtv_gl_counts g_cnt;
-#define COUNT(field, n) (g_cnt.field += (n))
-void fmtv_gl_test_counts(struct fmtv_gl_counts *out) { *out = g_cnt; }
-static uint64_t px_bytes(GLsizei w, GLsizei h, GLenum f) { return (uint64_t)w * (uint64_t)h * (f == GL_RED ? 1u : 4u); }
-static void c_DrawElements(GLenum m, GLsizei c, GLenum t, const void *i) { g_cnt.draw_calls++; g_real.DrawElements(m, c, t, i); }
-static void c_Clear(GLbitfield b) { g_cnt.clears++; g_real.Clear(b); }
-static void c_TexStorage2D(GLenum t, GLsizei l, GLenum f, GLsizei w, GLsizei h) { g_cnt.tex_allocs++; g_real.TexStorage2D(t, l, f, w, h); }
-static void c_TexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *p) {
- g_cnt.tex_uploads++; g_cnt.tex_upload_bytes += px_bytes(w, h, f); g_real.TexSubImage2D(t, l, x, y, w, h, f, ty, p);
-}
-static void c_BufferData(GLenum t, GLsizeiptr s, const void *d, GLenum u) { if (d) { g_cnt.buffer_uploads++; g_cnt.buffer_upload_bytes += (uint64_t)s; } g_real.BufferData(t, s, d, u); }
-static void c_CompileShader(GLuint s) { g_cnt.shader_compiles++; g_real.CompileShader(s); }
-static void c_ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum t, void *p) { g_cnt.readbacks++; g_cnt.readback_bytes += px_bytes(w, h, f); g_real.ReadPixels(x, y, w, h, f, t, p); }
-static void c_UseProgram(GLuint p) { g_cnt.state_calls++; g_real.UseProgram(p); }
-static void c_BindVertexArray(GLuint a) { g_cnt.state_calls++; g_real.BindVertexArray(a); }
-static void c_BindTexture(GLenum t, GLuint x) { g_cnt.state_calls++; g_real.BindTexture(t, x); }
-static void c_ActiveTexture(GLenum t) { g_cnt.state_calls++; g_real.ActiveTexture(t); }
-static void c_BindBuffer(GLenum t, GLuint b) { g_cnt.state_calls++; g_real.BindBuffer(t, b); }
-static void c_BindFramebuffer(GLenum t, GLuint f) { g_cnt.state_calls++; g_real.BindFramebuffer(t, f); }
-static void c_Uniform1i(GLint l, GLint v) { g_cnt.state_calls++; g_real.Uniform1i(l, v); }
-static void c_Enable(GLenum c) { g_cnt.state_calls++; g_real.Enable(c); }
-static void c_Disable(GLenum c) { g_cnt.state_calls++; g_real.Disable(c); }
-static void c_Viewport(GLint x, GLint y, GLsizei w, GLsizei h) { g_cnt.state_calls++; g_real.Viewport(x, y, w, h); }
-static void c_ClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) { g_cnt.state_calls++; g_real.ClearColor(r, g, b, a); }
-static void c_BlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) { g_cnt.state_calls++; g_real.BlendFuncSeparate(a, b, c, d); }
-static void c_PixelStorei(GLenum p, GLint v) { g_cnt.state_calls++; g_real.PixelStorei(p, v); }
-static void c_TexParameteri(GLenum t, GLenum p, GLint v) { g_cnt.state_calls++; g_real.TexParameteri(t, p, v); }
-static void install_counting(void) {
- g_real = g_gl;
- g_gl.DrawElements = c_DrawElements; g_gl.Clear = c_Clear; g_gl.TexStorage2D = c_TexStorage2D;
- g_gl.TexSubImage2D = c_TexSubImage2D; g_gl.BufferData = c_BufferData; g_gl.CompileShader = c_CompileShader;
- g_gl.ReadPixels = c_ReadPixels; g_gl.UseProgram = c_UseProgram; g_gl.BindVertexArray = c_BindVertexArray;
- g_gl.BindTexture = c_BindTexture; g_gl.ActiveTexture = c_ActiveTexture; g_gl.BindBuffer = c_BindBuffer;
- g_gl.BindFramebuffer = c_BindFramebuffer; g_gl.Uniform1i = c_Uniform1i; g_gl.Enable = c_Enable;
- g_gl.Disable = c_Disable; g_gl.Viewport = c_Viewport; g_gl.ClearColor = c_ClearColor;
- g_gl.BlendFuncSeparate = c_BlendFuncSeparate; g_gl.PixelStorei = c_PixelStorei; g_gl.TexParameteri = c_TexParameteri;
-}
-#else
-#define COUNT(field, n) ((void)0)
-#endif
-
-/* ---- Dynamic EGL/GLES3 Loading ---- */
-
-static int load_egl_sym(void *lib, const char *name, void *out_fn, size_t fn_size) {
- void *sym = dlsym(lib, name);
- if (!sym && g_egl.GetProcAddress) {
-  EGLFunc efn = g_egl.GetProcAddress(name);
-  if (efn) {
-   memcpy(out_fn, &efn, fn_size);
-   return 1;
-  }
- }
- if (!sym) return 0;
- memcpy(out_fn, &sym, fn_size);
- return 1;
+static int env_swap_interval(void) {
+ const char *v = getenv("ALVIDAA_GPU_SWAP_INTERVAL");
+ return v && v[0] >= '0' && v[0] <= '9' && !v[1] ? v[0] - '0' : -1;
 }
 
-static int load_gl_sym(void *lib, const char *name, void *out_fn, size_t fn_size) {
- void *sym = dlsym(lib, name);
- if (sym) {
-  memcpy(out_fn, &sym, fn_size);
-  return 1;
- }
- if (g_egl.GetProcAddress) {
-  EGLFunc efn = g_egl.GetProcAddress(name);
-  if (efn) {
-   memcpy(out_fn, &efn, fn_size);
-   return 1;
-  }
+static int has_ext(const char *exts, const char *name) {
+ if (!exts || !name) return 0;
+ size_t n = strlen(name);
+ const char *p = exts;
+ while ((p = strstr(p, name)) != NULL) {
+  int left_ok = (p == exts || p[-1] == ' ');
+  int right_ok = (p[n] == '\0' || p[n] == ' ');
+  if (left_ok && right_ok) return 1;
+  p += n;
  }
  return 0;
+}
+
+/* ---- Dynamic Loader & Shared EGL Display ---- */
+
+static int load_gl_sym(void *lib, const char *name, void *dst, size_t sz) {
+ void *sym = dlsym(lib, name);
+ if (!sym && g_egl.GetProcAddress) {
+  EGLFunc fn = g_egl.GetProcAddress(name);
+  if (fn) {
+   memcpy(dst, &fn, sz);
+   return 1;
+  }
+  return 0;
+ }
+ if (!sym) return 0;
+ memcpy(dst, &sym, sz);
+ return 1;
 }
 
 static int load_libs_locked(void) {
  if (g_loader_tried) return g_loader_ok;
  g_loader_tried = 1;
+ g_loader_ok = 0;
 
  g_step = "dlopen";
- /* Never dlclose: vendor Mali callbacks may outlive transient tears. */
+ /* Never dlclose: vendor Mali callbacks may outlive transient tears; RTLD_GLOBAL lets Mali
+  * split EGL/GLES DSOs resolve internal symbols. */
  g_lib_egl = dlopen("/vendor/lib/libEGL.so", RTLD_NOW | RTLD_GLOBAL);
  if (!g_lib_egl) g_lib_egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
  g_lib_gles = dlopen("/vendor/lib/libGLESv2.so", RTLD_NOW | RTLD_GLOBAL);
@@ -520,12 +531,16 @@ static int load_libs_locked(void) {
  if (!g_lib_egl || !g_lib_gles) return 0;
 
 #define LOAD_EGL(field, symname) \
- if (!load_egl_sym(g_lib_egl, symname, &g_egl.field, sizeof g_egl.field)) return 0
+ do { \
+  void *sym = dlsym(g_lib_egl, symname); \
+  if (!sym) return 0; \
+  memcpy(&g_egl.field, &sym, sizeof g_egl.field); \
+ } while (0)
 
  g_step = "egl-symbols";
- LOAD_EGL(GetProcAddress, "eglGetProcAddress");
  LOAD_EGL(GetError, "eglGetError");
  LOAD_EGL(QueryString, "eglQueryString");
+ LOAD_EGL(GetProcAddress, "eglGetProcAddress");
  LOAD_EGL(Initialize, "eglInitialize");
  LOAD_EGL(Terminate, "eglTerminate");
  LOAD_EGL(BindAPI, "eglBindAPI");
@@ -540,22 +555,26 @@ static int load_libs_locked(void) {
  LOAD_EGL(DestroySurface, "eglDestroySurface");
  LOAD_EGL(QuerySurface, "eglQuerySurface");
  LOAD_EGL(SwapBuffers, "eglSwapBuffers");
- (void)load_egl_sym(g_lib_egl, "eglSwapInterval", &g_egl.SwapInterval, sizeof g_egl.SwapInterval);
+ {
+  void *sym = dlsym(g_lib_egl, "eglSwapInterval");
+  if (sym) memcpy(&g_egl.SwapInterval, &sym, sizeof g_egl.SwapInterval);
+ }
 
  g_step = "egl-platform";
  const char *client_exts = g_egl.QueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
  if (!has_ext(client_exts, "EGL_EXT_platform_base")) return 0;
  if (has_ext(client_exts, "EGL_MST_platform_directfb")) {
-  g_egl_platform = EGL_MST_PLATFORM_DIRECTFB;
+  g_egl_platform = EGL_PLATFORM_DFB_MALI;
  } else if (has_ext(client_exts, "EGL_MESA_platform_surfaceless")) {
-  g_egl_platform = EGL_MESA_PLATFORM_SURFACELESS;
+  g_egl_platform = EGL_PLATFORM_SURFACELESS_MESA;
  } else {
   return 0;
  }
 
- if (g_egl.GetProcAddress) {
-  EGLFunc efn = g_egl.GetProcAddress("eglGetPlatformDisplayEXT");
-  if (efn) memcpy(&g_egl.GetPlatformDisplayEXT, &efn, sizeof g_egl.GetPlatformDisplayEXT);
+ g_step = "egl-get-platform";
+ {
+  EGLFunc fn = g_egl.GetProcAddress("eglGetPlatformDisplayEXT");
+  if (fn) memcpy(&g_egl.GetPlatformDisplayEXT, &fn, sizeof g_egl.GetPlatformDisplayEXT);
  }
  if (!g_egl.GetPlatformDisplayEXT) {
   void *sym = dlsym(g_lib_egl, "eglGetPlatformDisplayEXT");
@@ -599,6 +618,8 @@ static int load_libs_locked(void) {
  LOAD_GL(UseProgram, "glUseProgram");
  LOAD_GL(GetUniformLocation, "glGetUniformLocation");
  LOAD_GL(Uniform1i, "glUniform1i");
+ LOAD_GL(Uniform1f, "glUniform1f");
+ LOAD_GL(Uniform4f, "glUniform4f");
  LOAD_GL(GenVertexArrays, "glGenVertexArrays");
  LOAD_GL(DeleteVertexArrays, "glDeleteVertexArrays");
  LOAD_GL(BindVertexArray, "glBindVertexArray");
@@ -614,7 +635,7 @@ static int load_libs_locked(void) {
  (void)load_gl_sym(g_lib_gles, "glGetProgramBinary", &g_gl.GetProgramBinary, sizeof g_gl.GetProgramBinary);
  (void)load_gl_sym(g_lib_gles, "glProgramBinary", &g_gl.ProgramBinary, sizeof g_gl.ProgramBinary);
 
-#ifdef FMTV_RASTER_TEST
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
  LOAD_GL(ReadPixels, "glReadPixels");
 #endif
 #undef LOAD_EGL
@@ -717,84 +738,140 @@ static int release_window(struct fmtv_gl *g) {
  return ok;
 }
 
-/* ---- Shader ---- */
+/* ---- Specialized Branchless, Zero-Discard Shaders ---- */
 
-/* One program for every quad. The window's rows run bottom-up, so positions are flipped here and
- * the fragment shader's top-down row is 1079 - floor(gl_FragCoord.y). Texels hold the FRA1
- * byte order (BGRA) in the RGBA channels; .bgra puts them right without any CPU conversion. */
-static const char *VS =
+static const char *VS_SOLID =
+ "#version 300 es\n"
+ "precision highp float;\n"
+ "layout(location = 0) in vec2 aPos;\n"
+ "layout(location = 3) in vec4 aColor;\n"
+ "out mediump vec4 vColor;\n"
+ "void main() {\n"
+ " gl_Position = vec4(aPos.x * (2.0 / 1920.0) - 1.0, 1.0 - aPos.y * (2.0 / 1080.0), 0.0, 1.0);\n"
+ " vColor = aColor;\n"
+ "}\n";
+
+static const char *FS_SOLID =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in vec4 vColor;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " fragColor = vColor;\n"
+ "}\n";
+
+static const char *VS_CORNER =
  "#version 300 es\n"
  "precision highp float;\n"
  "layout(location = 0) in vec2 aPos;\n"
  "layout(location = 1) in vec2 aUV;\n"
- "layout(location = 2) in vec4 aClamp;\n"
- "layout(location = 3) in vec4 aRect;\n"
- "layout(location = 4) in vec2 aParam;\n"
- "layout(location = 5) in vec4 aC0;\n"
- "layout(location = 6) in vec4 aC1;\n"
- "out vec2 vUV;\n"
- "flat out vec4 vClamp;\n"
- "flat out vec4 vRect;\n"
- "flat out vec2 vParam;\n"
- "flat out vec4 vC0;\n"
- "flat out vec4 vC1;\n"
+ "layout(location = 2) in float aParam;\n"
+ "layout(location = 3) in vec4 aColor;\n"
+ "out vec2 vLocal;\n"
+ "flat out mediump float vRadius;\n"
+ "out mediump vec4 vColor;\n"
  "void main() {\n"
- " gl_Position = vec4((aPos.x / 1920.0) * 2.0 - 1.0, 1.0 - (aPos.y / 1080.0) * 2.0, 0.0, 1.0);\n"
- " vUV = aUV;\n"
- " vClamp = aClamp;\n"
- " vRect = aRect;\n"
- " vParam = aParam;\n"
- " vC0 = aC0;\n"
- " vC1 = aC1;\n"
+ " gl_Position = vec4(aPos.x * (2.0 / 1920.0) - 1.0, 1.0 - aPos.y * (2.0 / 1080.0), 0.0, 1.0);\n"
+ " vLocal = aUV;\n"
+ " vRadius = aParam;\n"
+ " vColor = aColor;\n"
  "}\n";
 
-static const char *FS =
+static const char *FS_CORNER =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in highp vec2 vLocal;\n"
+ "flat in float vRadius;\n"
+ "in vec4 vColor;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " float cov = clamp(0.5 - (length(vLocal) - vRadius), 0.0, 1.0);\n"
+ " fragColor = vColor * cov;\n"
+ "}\n";
+
+static const char *VS_TEX =
  "#version 300 es\n"
  "precision highp float;\n"
- "in vec2 vUV;\n"
- "flat in vec4 vClamp;\n"
- "flat in vec4 vRect;\n"
- "flat in vec2 vParam;\n"
- "flat in vec4 vC0;\n"
- "flat in vec4 vC1;\n"
+ "layout(location = 0) in vec2 aPos;\n"
+ "layout(location = 1) in vec2 aUV;\n"
+ "layout(location = 3) in vec4 aColor;\n"
+ "out vec2 vUV;\n"
+ "out mediump vec4 vColor;\n"
+ "void main() {\n"
+ " gl_Position = vec4(aPos.x * (2.0 / 1920.0) - 1.0, 1.0 - aPos.y * (2.0 / 1080.0), 0.0, 1.0);\n"
+ " vUV = aUV;\n"
+ " vColor = aColor;\n"
+ "}\n";
+
+static const char *FS_GLYPH =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in highp vec2 vUV;\n"
+ "in vec4 vColor;\n"
  "uniform sampler2D uGlyphs;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " fragColor = vColor * texture(uGlyphs, vUV).r;\n"
+ "}\n";
+
+static const char *FS_IMAGE =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in highp vec2 vUV;\n"
+ "in vec4 vColor;\n"
  "uniform sampler2D uImage;\n"
  "out vec4 fragColor;\n"
  "void main() {\n"
- " float i = floor(gl_FragCoord.x) - vRect.x;\n"
- " float j = 1079.0 - floor(gl_FragCoord.y) - vRect.y;\n"
- " float w = vRect.z;\n"
- " float h = vRect.w;\n"
- " float r = vParam.x;\n"
- " int mode = int(vParam.y + 0.5);\n"
- " if (mode == 0) {\n"
- "  if (r > 0.0 && (j < r || j >= h - r)) {\n"
- "   float dy = (j < r) ? (r - j - 0.5) : (j - (h - r) + 0.5);\n"
- "   float inset = ceil(r - sqrt(max(0.0, r * r - dy * dy)));\n"
- "   if (i < inset || i >= w - inset) discard;\n"
- "  }\n"
- "  float t = (h > 1.0) ? (j / (h - 1.0)) : 0.0;\n"
- "  vec4 col = mix(vC0, vC1, t);\n"
- "  fragColor = vec4(col.rgb * col.a, col.a);\n"
- " } else if (mode == 1) {\n"
- "  float a = vC0.a * textureLod(uGlyphs, vUV, 0.0).r;\n"
- "  fragColor = vec4(vC0.rgb * a, a);\n"
- " } else {\n"
- "  if (r > 0.0) {\n"
- "   float dx = (i < r) ? (r - i - 1.0) : (i >= w - r ? i - w + r : 0.0);\n"
- "   float dy = (j < r) ? (r - j - 1.0) : (j >= h - r ? j - h + r : 0.0);\n"
- "   if (dx * dx + dy * dy > r * r) discard;\n"
- "  }\n"
- "  vec4 tex = textureLod(uImage, clamp(vUV, vClamp.xy, vClamp.zw), 0.0).bgra;\n"
- "  if (mode == 2) {\n"
- "   fragColor = tex;\n"
- "  } else if (mode == 3) {\n"
- "   float a = tex.a * vC0.a;\n"
- "   fragColor = vec4(vC0.rgb * a, a);\n"
- "  } else {\n"
- "   fragColor = tex * vC0.a;\n"
- "  }\n"
- " }\n"
+ " fragColor = texture(uImage, vUV).bgra * vColor.a;\n"
+ "}\n";
+
+static const char *FS_IMAGE_TINT =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in highp vec2 vUV;\n"
+ "in vec4 vColor;\n"
+ "uniform sampler2D uImage;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " fragColor = vColor * texture(uImage, vUV).a;\n"
+ "}\n";
+
+static const char *VS_IMAGE_ROUNDED =
+ "#version 300 es\n"
+ "precision highp float;\n"
+ "layout(location = 0) in vec2 aPos;\n"
+ "layout(location = 1) in vec2 aUV;\n"
+ "layout(location = 3) in vec4 aColor;\n"
+ "uniform vec4 uRect;\n"
+ "out vec2 vUV;\n"
+ "out vec2 vLocal;\n"
+ "out mediump vec4 vColor;\n"
+ "void main() {\n"
+ " gl_Position = vec4(aPos.x * (2.0 / 1920.0) - 1.0, 1.0 - aPos.y * (2.0 / 1080.0), 0.0, 1.0);\n"
+ " vUV = aUV;\n"
+ " vLocal = aPos - uRect.xy;\n"
+ " vColor = aColor;\n"
+ "}\n";
+
+static const char *FS_IMAGE_ROUNDED =
+ "#version 300 es\n"
+ "precision mediump float;\n"
+ "in highp vec2 vUV;\n"
+ "in highp vec2 vLocal;\n"
+ "in vec4 vColor;\n"
+ "uniform sampler2D uImage;\n"
+ "uniform highp vec4 uRect;\n"
+ "uniform float uRadius;\n"
+ "uniform int uImgMode;\n"
+ "out vec4 fragColor;\n"
+ "void main() {\n"
+ " highp vec2 halfSz = uRect.zw * 0.5;\n"
+ " highp vec2 q = abs(vLocal - halfSz) - (halfSz - vec2(uRadius));\n"
+ " float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;\n"
+ " float cov = clamp(0.5 - dist, 0.0, 1.0);\n"
+ " vec4 tex = texture(uImage, vUV).bgra;\n"
+ " vec4 col = (uImgMode == 1) ? (vColor * tex.a) : (tex * vColor.a);\n"
+ " fragColor = col * cov;\n"
  "}\n";
 
 static GLuint compile_shader(GLenum type, const char *src) {
@@ -817,9 +894,9 @@ static int linked(GLuint prog) {
  return ok != 0;
 }
 
-/* Keeps the driver binary of the linked program for the next context in this process. */
-static void keep_program_binary(GLuint prog) {
- if (g_program_binary || !g_gl.GetProgramBinary) return;
+static void keep_program_binary(enum gl_prog_id id, GLuint prog) {
+ struct gl_prog_binary *b = &g_prog_bins[id];
+ if (b->data || !g_gl.GetProgramBinary) return;
  GLint len = 0;
  g_gl.GetProgramiv(prog, GL_PROGRAM_BINARY_LENGTH, &len);
  if (len <= 0 || len > 4 * 1024 * 1024) {
@@ -835,31 +912,32 @@ static void keep_program_binary(GLuint prog) {
   free(buf);
   return;
  }
- g_program_binary = buf;
- g_program_binary_len = got;
- g_program_binary_format = format;
+ b->data = buf;
+ b->len = got;
+ b->format = format;
 }
 
-static GLuint make_program(void) {
+static GLuint make_program(enum gl_prog_id id, const char *vs_src, const char *fs_src) {
+ struct gl_prog_binary *b = &g_prog_bins[id];
  GLuint prog = g_gl.CreateProgram();
  if (!prog) return 0;
- if (g_program_binary && g_gl.ProgramBinary) {
-  g_gl.ProgramBinary(prog, g_program_binary_format, g_program_binary, g_program_binary_len);
+ if (b->data && g_gl.ProgramBinary) {
+  g_gl.ProgramBinary(prog, b->format, b->data, b->len);
   if (g_gl.GetError() == GL_NO_ERROR && linked(prog)) {
 #ifdef FMTV_RASTER_TEST
    g_cnt.program_binaries++;
 #endif
    return prog;
   }
-  /* Rejected (driver changed its mind): compile from source and keep that binary instead. */
-  free(g_program_binary);
-  g_program_binary = NULL;
+  free(b->data);
+  b->data = NULL;
+  b->len = 0;
   g_gl.DeleteProgram(prog);
   prog = g_gl.CreateProgram();
   if (!prog) return 0;
  }
- GLuint vs = compile_shader(GL_VERTEX_SHADER, VS);
- GLuint fs = vs ? compile_shader(GL_FRAGMENT_SHADER, FS) : 0;
+ GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+ GLuint fs = vs ? compile_shader(GL_FRAGMENT_SHADER, fs_src) : 0;
  if (!vs || !fs) {
   if (vs) g_gl.DeleteShader(vs);
   g_gl.DeleteProgram(prog);
@@ -876,8 +954,22 @@ static GLuint make_program(void) {
   return 0;
  }
  (void)g_gl.GetError();
- keep_program_binary(prog);
+ keep_program_binary(id, prog);
  return prog;
+}
+
+static int ensure_rounded_image_prog(struct fmtv_gl *g) {
+ if (g->progs[PROG_IMAGE_ROUNDED]) return 1;
+ GLuint prog = make_program(PROG_IMAGE_ROUNDED, VS_IMAGE_ROUNDED, FS_IMAGE_ROUNDED);
+ if (!prog) return 0;
+ g->progs[PROG_IMAGE_ROUNDED] = prog;
+ g_gl.UseProgram(prog);
+ g->bound_prog = PROG_IMAGE_ROUNDED;
+ g_gl.Uniform1i(g_gl.GetUniformLocation(prog, "uImage"), 1);
+ g->u_round_rect = g_gl.GetUniformLocation(prog, "uRect");
+ g->u_round_radius = g_gl.GetUniformLocation(prog, "uRadius");
+ g->u_round_mode = g_gl.GetUniformLocation(prog, "uImgMode");
+ return 1;
 }
 
 static void vertex_attrib(GLuint loc, GLint comps, GLenum type, size_t offset) {
@@ -893,8 +985,6 @@ static void texture_params(GLint filter) {
  g_gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
-/* Context, program, buffers, glyph atlas and every fixed piece of state. Nothing here changes
- * per frame except the image texture on unit 1. */
 static int init_gl_resources(struct fmtv_gl *g) {
  if (g->initialized) return 1;
  if (g->failed) return 0;
@@ -925,17 +1015,26 @@ static int init_gl_resources(struct fmtv_gl *g) {
  g_gl_minor = gl_minor;
 
  g_step = "shaders";
- g->prog = make_program();
- if (!g->prog) goto fail;
+ g->progs[PROG_SOLID] = make_program(PROG_SOLID, VS_SOLID, FS_SOLID);
+ g->progs[PROG_CORNER] = make_program(PROG_CORNER, VS_CORNER, FS_CORNER);
+ g->progs[PROG_GLYPH] = make_program(PROG_GLYPH, VS_TEX, FS_GLYPH);
+ g->progs[PROG_IMAGE] = make_program(PROG_IMAGE, VS_TEX, FS_IMAGE);
+ g->progs[PROG_IMAGE_TINT] = make_program(PROG_IMAGE_TINT, VS_TEX, FS_IMAGE_TINT);
+ if (!g->progs[PROG_SOLID] || !g->progs[PROG_CORNER] || !g->progs[PROG_GLYPH] ||
+     !g->progs[PROG_IMAGE] || !g->progs[PROG_IMAGE_TINT]) goto fail;
 
  g_step = "gl-resources";
  g->verts = malloc((size_t)MAX_FRAME_QUADS * 4u * sizeof *g->verts);
  g->glyph_shadow = calloc((size_t)ATLAS_W * ATLAS_H, 1);
  if (!g->verts || !g->glyph_shadow) goto fail;
 
- g_gl.UseProgram(g->prog);
- g_gl.Uniform1i(g_gl.GetUniformLocation(g->prog, "uGlyphs"), 0);
- g_gl.Uniform1i(g_gl.GetUniformLocation(g->prog, "uImage"), 1);
+ g_gl.UseProgram(g->progs[PROG_GLYPH]);
+ g_gl.Uniform1i(g_gl.GetUniformLocation(g->progs[PROG_GLYPH], "uGlyphs"), 0);
+ g_gl.UseProgram(g->progs[PROG_IMAGE]);
+ g_gl.Uniform1i(g_gl.GetUniformLocation(g->progs[PROG_IMAGE], "uImage"), 1);
+ g_gl.UseProgram(g->progs[PROG_IMAGE_TINT]);
+ g_gl.Uniform1i(g_gl.GetUniformLocation(g->progs[PROG_IMAGE_TINT], "uImage"), 1);
+ g->bound_prog = PROG_IMAGE_TINT;
 
  g_gl.GenTextures(1, &g->glyph_tex);
  g_gl.ActiveTexture(GL_TEXTURE0);
@@ -973,17 +1072,15 @@ static int init_gl_resources(struct fmtv_gl *g) {
  }
  vertex_attrib(0, 2, GL_FLOAT, offsetof(struct gl_vertex, pos));
  vertex_attrib(1, 2, GL_FLOAT, offsetof(struct gl_vertex, uv));
- vertex_attrib(2, 4, GL_FLOAT, offsetof(struct gl_vertex, clampbox));
- vertex_attrib(3, 4, GL_FLOAT, offsetof(struct gl_vertex, rect));
- vertex_attrib(4, 2, GL_FLOAT, offsetof(struct gl_vertex, radius));
- vertex_attrib(5, 4, GL_UNSIGNED_BYTE, offsetof(struct gl_vertex, c0));
- vertex_attrib(6, 4, GL_UNSIGNED_BYTE, offsetof(struct gl_vertex, c1));
+ vertex_attrib(2, 1, GL_FLOAT, offsetof(struct gl_vertex, param));
+ vertex_attrib(3, 4, GL_UNSIGNED_BYTE, offsetof(struct gl_vertex, color));
 
  g_gl.Disable(GL_DITHER);
  g_gl.Disable(GL_DEPTH_TEST);
  g_gl.Disable(GL_CULL_FACE);
  g_gl.Disable(GL_STENCIL_TEST);
  g_gl.Enable(GL_BLEND);
+ g->blend_enabled = 1;
  g_gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
  g_gl.ClearColor(0.0f, 0.0f, 0.0f, 1.0f);
  g_gl.PixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -1006,10 +1103,8 @@ fail:
  return 0;
 }
 
-/* ---- Frame recording and submission ---- */
+/* ---- Frame Recording and Submission ---- */
 
-/* Draws the recorded quads: pending glyphs go up first in one sub-upload, then all vertices in
- * one buffer upload (orphaning the previous one), then one draw call per segment. */
 static int submit(struct fmtv_gl *g) {
  if (g->failed) return -2;
  if (g->dirty_x1 > g->dirty_x0 && g->dirty_y1 > g->dirty_y0) {
@@ -1031,6 +1126,15 @@ static int submit(struct fmtv_gl *g) {
   for (unsigned s = 0; s < g->segment_count; s++) {
    const struct gl_segment *seg = &g->segments[s];
    if (!seg->count) continue;
+   if ((int)seg->prog != g->bound_prog) {
+    g_gl.UseProgram(g->progs[seg->prog]);
+    g->bound_prog = (int)seg->prog;
+   }
+   if ((int)seg->blend != g->blend_enabled) {
+    if (seg->blend) g_gl.Enable(GL_BLEND);
+    else g_gl.Disable(GL_BLEND);
+    g->blend_enabled = (int)seg->blend;
+   }
    if (seg->image_tex && seg->image_tex != g->bound_image_tex) {
     g_gl.BindTexture(GL_TEXTURE_2D, seg->image_tex);
     g->bound_image_tex = seg->image_tex;
@@ -1047,44 +1151,100 @@ static int submit(struct fmtv_gl *g) {
  return e == GL_NO_ERROR ? 0 : fail_gl(g, "frame-draw", e);
 }
 
-/* Room for one more quad that samples image_tex (0: no image). Starts a segment when the bound
- * image would change, and submits when the batch is full. Returns the vertex slot. */
-static struct gl_vertex *next_quad(struct fmtv_gl *g, GLuint image_tex) {
- if (g->quads >= MAX_FRAME_QUADS || (g->segment_count == MAX_SEGMENTS && image_tex &&
-                                     g->segments[MAX_SEGMENTS - 1u].image_tex &&
-                                     g->segments[MAX_SEGMENTS - 1u].image_tex != image_tex)) {
-  if (submit(g) < 0) return NULL;
- }
+static struct gl_vertex *next_quad(struct fmtv_gl *g, enum gl_prog_id prog, int blend, GLuint image_tex) {
+ uint8_t p = (uint8_t)prog;
+ uint8_t b = (uint8_t)(blend ? 1 : 0);
  struct gl_segment *seg = g->segment_count ? &g->segments[g->segment_count - 1u] : NULL;
- if (!seg || (image_tex && seg->image_tex && seg->image_tex != image_tex)) {
+ int need_new = !seg || seg->prog != p || seg->blend != b ||
+                (image_tex && seg->image_tex && seg->image_tex != image_tex);
+ if (g->quads >= MAX_FRAME_QUADS || (need_new && g->segment_count >= MAX_SEGMENTS)) {
+  if (submit(g) < 0) return NULL;
+  seg = NULL;
+  need_new = 1;
+ }
+ if (need_new) {
   seg = &g->segments[g->segment_count++];
   seg->first = g->quads;
   seg->count = 0;
-  seg->image_tex = 0;
+  seg->image_tex = image_tex;
+  seg->prog = p;
+  seg->blend = b;
+ } else if (image_tex) {
+  seg->image_tex = image_tex;
  }
- if (image_tex) seg->image_tex = image_tex;
  seg->count++;
  return g->verts + (size_t)g->quads++ * 4u;
 }
 
-static void put_rgba(uint8_t out[4], uint32_t argb) {
- out[0] = (uint8_t)(argb >> 16);
- out[1] = (uint8_t)(argb >> 8);
- out[2] = (uint8_t)argb;
- out[3] = (uint8_t)(argb >> 24);
+static void put_premul(uint8_t out[4], uint32_t argb) {
+ unsigned a = argb >> 24;
+ unsigned r = (argb >> 16) & 255u;
+ unsigned g = (argb >> 8) & 255u;
+ unsigned b = argb & 255u;
+ out[0] = (uint8_t)((r * a + 127u) / 255u);
+ out[1] = (uint8_t)((g * a + 127u) / 255u);
+ out[2] = (uint8_t)((b * a + 127u) / 255u);
+ out[3] = (uint8_t)a;
 }
 
-/* Fills the four corners (top-left, top-right, bottom-right, bottom-left) from one template. */
-static void emit_quad(struct gl_vertex *v, const struct gl_vertex *t, float x0, float y0, float x1, float y1,
-                      float u0, float v0, float u1, float v1) {
- const float px[4] = {x0, x1, x1, x0}, py[4] = {y0, y0, y1, y1};
- const float pu[4] = {u0, u1, u1, u0}, pv[4] = {v0, v0, v1, v1};
+static uint32_t lerp_argb(uint32_t top, uint32_t bot, float t) {
+ if (top == bot || t <= 0.0f) return top;
+ if (t >= 1.0f) return bot;
+ uint32_t out = 0;
+ for (int shift = 0; shift < 32; shift += 8) {
+  float a = (float)((top >> shift) & 255u);
+  float b = (float)((bot >> shift) & 255u);
+  unsigned v = (unsigned)(a + (b - a) * t + 0.5f);
+  if (v > 255u) v = 255u;
+  out |= v << shift;
+ }
+ return out;
+}
+
+static void emit_solid_quad(struct gl_vertex *v, float x0, float y0, float x1, float y1,
+                            const uint8_t ctop[4], const uint8_t cbot[4]) {
+ const float px[4] = {x0, x1, x1, x0};
+ const float py[4] = {y0, y0, y1, y1};
  for (int q = 0; q < 4; q++) {
-  v[q] = *t;
+  v[q].pos[0] = px[q];
+  v[q].pos[1] = py[q];
+  v[q].uv[0] = 0.0f;
+  v[q].uv[1] = 0.0f;
+  v[q].param = 0.0f;
+  memcpy(v[q].color, q < 2 ? ctop : cbot, 4);
+ }
+}
+
+static void emit_corner_quad(struct gl_vertex *v, float x0, float y0, float x1, float y1,
+                             float lx0, float ly0, float lx1, float ly1, float r,
+                             const uint8_t ctop[4], const uint8_t cbot[4]) {
+ const float px[4] = {x0, x1, x1, x0};
+ const float py[4] = {y0, y0, y1, y1};
+ const float ux[4] = {lx0, lx1, lx1, lx0};
+ const float uy[4] = {ly0, ly0, ly1, ly1};
+ for (int q = 0; q < 4; q++) {
+  v[q].pos[0] = px[q];
+  v[q].pos[1] = py[q];
+  v[q].uv[0] = ux[q];
+  v[q].uv[1] = uy[q];
+  v[q].param = r;
+  memcpy(v[q].color, q < 2 ? ctop : cbot, 4);
+ }
+}
+
+static void emit_tex_quad(struct gl_vertex *v, float x0, float y0, float x1, float y1,
+                          float u0, float v0, float u1, float v1, const uint8_t color[4]) {
+ const float px[4] = {x0, x1, x1, x0};
+ const float py[4] = {y0, y0, y1, y1};
+ const float pu[4] = {u0, u1, u1, u0};
+ const float pv[4] = {v0, v0, v1, v1};
+ for (int q = 0; q < 4; q++) {
   v[q].pos[0] = px[q];
   v[q].pos[1] = py[q];
   v[q].uv[0] = pu[q];
   v[q].uv[1] = pv[q];
+  v[q].param = 0.0f;
+  memcpy(v[q].color, color, 4);
  }
 }
 
@@ -1135,6 +1295,8 @@ struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
  g->dpy = EGL_NO_DISPLAY;
  g->ctx = EGL_NO_CONTEXT;
  g->win = EGL_NO_SURFACE;
+ g->bound_prog = -1;
+ g->blend_enabled = -1;
  g->tm.interval = g->tm.min_swap = g->tm.max_swap = -1;
  return g;
 }
@@ -1163,7 +1325,9 @@ void fmtv_gl_destroy(struct fmtv_gl *g) {
     if (g->vao) g_gl.DeleteVertexArrays(1, &g->vao);
     if (g->vbo) g_gl.DeleteBuffers(1, &g->vbo);
     if (g->ibo) g_gl.DeleteBuffers(1, &g->ibo);
-    if (g->prog) g_gl.DeleteProgram(g->prog);
+    for (int i = 0; i < PROG_COUNT; i++) {
+     if (g->progs[i]) g_gl.DeleteProgram(g->progs[i]);
+    }
     g_egl.MakeCurrent(g->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
    }
    g_egl.DestroyContext(g->dpy, g->ctx);
@@ -1176,6 +1340,7 @@ void fmtv_gl_destroy(struct fmtv_gl *g) {
  clear_all_glyphs(g);
  free(g->verts);
  free(g->glyph_shadow);
+ free(g->pad_buf);
  free(g);
 }
 
@@ -1220,31 +1385,81 @@ int fmtv_gl_begin_frame(struct fmtv_gl *g) {
  g->segment_count = 0;
  g->frame_draw_calls = 0;
  g->in_frame = 1;
- /* The back buffer is undefined after a swap: clearing it first also tells a tiler not to
-  * load it. */
+ /* Back buffer is undefined after a swap: clearing tells a tile-based GPU not to load it. */
  g_gl.Clear(GL_COLOR_BUFFER_BIT);
  return 0;
 }
 
 int fmtv_gl_draw_rect(struct fmtv_gl *g, int x, int y, int w, int h,
                       uint32_t top, int radius, uint32_t bottom) {
+ if (w <= 0 || h <= 0) return 0;
  if ((top >> 24) == 0 && (bottom >> 24) == 0) return 0;
  if (radius > w / 2) radius = w / 2;
  if (radius > h / 2) radius = h / 2;
  if (radius < 0) radius = 0;
- struct gl_vertex *v = next_quad(g, 0);
- if (!v) return -2;
- struct gl_vertex t;
- memset(&t, 0, sizeof t);
- t.rect[0] = (float)x;
- t.rect[1] = (float)y;
- t.rect[2] = (float)w;
- t.rect[3] = (float)h;
- t.radius = (float)radius;
- t.mode = MODE_RECT;
- put_rgba(t.c0, top);
- put_rgba(t.c1, bottom);
- emit_quad(v, &t, (float)x, (float)y, (float)(x + w), (float)(y + h), 0.0f, 0.0f, 0.0f, 0.0f);
+ int opaque = ((top >> 24) == 255u && (bottom >> 24) == 255u);
+ int blend = opaque ? 0 : 1;
+
+ if (radius == 0) {
+  struct gl_vertex *v = next_quad(g, PROG_SOLID, blend, 0);
+  if (!v) return -2;
+  uint8_t c0[4], c1[4];
+  put_premul(c0, top);
+  put_premul(c1, bottom);
+  emit_solid_quad(v, (float)x, (float)y, (float)(x + w), (float)(y + h), c0, c1);
+  return 0;
+ }
+
+ /* 9-slice decomposition: up to 3 flat interior strips on PROG_SOLID (blend=0 if opaque), plus
+  * only the 4 tiny r x r corners on PROG_CORNER (smooth anti-aliased SDF, zero discard). */
+ float fh = (float)h;
+ float fr = (float)radius;
+ uint32_t c_y1 = lerp_argb(top, bottom, fr / fh);
+ uint32_t c_y2 = lerp_argb(top, bottom, (fh - fr) / fh);
+ uint8_t p0[4], p1[4], p2[4], p3[4];
+ put_premul(p0, top);
+ put_premul(p1, c_y1);
+ put_premul(p2, c_y2);
+ put_premul(p3, bottom);
+
+ int x0 = x, x1 = x + radius, x2 = x + w - radius, x3 = x + w;
+ int y0 = y, y1 = y + radius, y2 = y + h - radius, y3 = y + h;
+
+ /* Middle band (full width, height h - 2r). */
+ if (y2 > y1) {
+  struct gl_vertex *v = next_quad(g, PROG_SOLID, blend, 0);
+  if (!v) return -2;
+  emit_solid_quad(v, (float)x0, (float)y1, (float)x3, (float)y2, p1, p2);
+ }
+ /* Top and bottom center strips (width w - 2r, height r). */
+ if (x2 > x1) {
+  struct gl_vertex *vt = next_quad(g, PROG_SOLID, blend, 0);
+  if (!vt) return -2;
+  emit_solid_quad(vt, (float)x1, (float)y0, (float)x2, (float)y1, p0, p1);
+  struct gl_vertex *vb = next_quad(g, PROG_SOLID, blend, 0);
+  if (!vb) return -2;
+  emit_solid_quad(vb, (float)x1, (float)y2, (float)x2, (float)y3, p2, p3);
+ }
+ /* 4 corner squares (r x r each), batched in one PROG_CORNER segment. */
+ {
+  struct gl_vertex *v;
+  /* Top-left: outer=(x0,y0) -> (r,r), inner=(x1,y1) -> (0,0) */
+  v = next_quad(g, PROG_CORNER, 1, 0);
+  if (!v) return -2;
+  emit_corner_quad(v, (float)x0, (float)y0, (float)x1, (float)y1, fr, fr, 0.0f, 0.0f, fr, p0, p1);
+  /* Top-right: outer=(x3,y0) -> (r,r), inner=(x2,y1) -> (0,0) */
+  v = next_quad(g, PROG_CORNER, 1, 0);
+  if (!v) return -2;
+  emit_corner_quad(v, (float)x2, (float)y0, (float)x3, (float)y1, 0.0f, fr, fr, 0.0f, fr, p0, p1);
+  /* Bottom-right: outer=(x3,y3) -> (r,r), inner=(x2,y2) -> (0,0) */
+  v = next_quad(g, PROG_CORNER, 1, 0);
+  if (!v) return -2;
+  emit_corner_quad(v, (float)x2, (float)y2, (float)x3, (float)y3, 0.0f, 0.0f, fr, fr, fr, p2, p3);
+  /* Bottom-left: outer=(x0,y3) -> (r,r), inner=(x1,y2) -> (0,0) */
+  v = next_quad(g, PROG_CORNER, 1, 0);
+  if (!v) return -2;
+  emit_corner_quad(v, (float)x0, (float)y2, (float)x1, (float)y3, fr, 0.0f, 0.0f, fr, fr, p2, p3);
+ }
  return 0;
 }
 
@@ -1349,10 +1564,8 @@ int fmtv_gl_draw_text(struct fmtv_gl *g,
  int cy1 = y + h < HEIGHT ? y + h : HEIGHT;
  if (cx0 >= cx1 || cy0 >= cy1) return 0;
 
- struct gl_vertex t;
- memset(&t, 0, sizeof t);
- t.mode = MODE_TEXT;
- put_rgba(t.c0, color);
+ uint8_t premul[4];
+ put_premul(premul, color);
 
  for (uint32_t idx = 0; idx < count; idx++) {
   const struct fmtv_gl_shaped_glyph *sg = &glyphs[idx];
@@ -1369,34 +1582,39 @@ int fmtv_gl_draw_text(struct fmtv_gl *g,
   int ry1 = gy + (int)ge->rows < cy1 ? gy + (int)ge->rows : cy1;
   if (rx0 >= rx1 || ry0 >= ry1) continue;
 
-  struct gl_vertex *v = next_quad(g, 0);
+  struct gl_vertex *v = next_quad(g, PROG_GLYPH, 1, 0);
   if (!v) return -2;
-  emit_quad(v, &t, (float)rx0, (float)ry0, (float)rx1, (float)ry1,
-            (float)((unsigned)ge->ax + (unsigned)(rx0 - gx)) / (float)ATLAS_W,
-            (float)((unsigned)ge->ay + (unsigned)(ry0 - gy)) / (float)ATLAS_H,
-            (float)((unsigned)ge->ax + (unsigned)(rx1 - gx)) / (float)ATLAS_W,
-            (float)((unsigned)ge->ay + (unsigned)(ry1 - gy)) / (float)ATLAS_H);
+  emit_tex_quad(v, (float)rx0, (float)ry0, (float)rx1, (float)ry1,
+                (float)((unsigned)ge->ax + (unsigned)(rx0 - gx)) / (float)ATLAS_W,
+                (float)((unsigned)ge->ay + (unsigned)(ry0 - gy)) / (float)ATLAS_H,
+                (float)((unsigned)ge->ax + (unsigned)(rx1 - gx)) / (float)ATLAS_W,
+                (float)((unsigned)ge->ay + (unsigned)(ry1 - gy)) / (float)ATLAS_H,
+                premul);
  }
  return 0;
 }
 
-/* Straight to premultiplied alpha in place, BGRA bytes: (c * a + 127) / 255 exactly, computed as
- * (t + 1 + (t >> 8)) >> 8 (exact for t < 65535). Opaque pixels are left untouched. */
-static void premultiply(unsigned char *p, size_t count) {
+/* Straight to premultiplied alpha in place (BGRA bytes); returns 1 if every pixel is opaque. */
+static int premultiply(unsigned char *p, size_t count) {
+ int opaque = 1;
  for (size_t i = 0; i < count; i++, p += 4) {
   unsigned a = p[3];
   if (a == 255u) continue;
+  opaque = 0;
   for (int c = 0; c < 3; c++) {
    unsigned t = p[c] * a + 127u;
    p[c] = (unsigned char)((t + 1u + (t >> 8)) >> 8);
   }
  }
+ return opaque;
 }
 
-/* Room in the image atlas for sw x sh, starting it again (after drawing what is recorded) when
- * full. 0 when the image should get its own texture instead. */
+/* Reserve (sw + 2) x (sh + 2) in the RGBA image atlas so each entry has a 1px duplicated clamp
+ * border, avoiding per-fragment clamp() in the shader. Returns 1 placed (inner origin in *ax,*ay),
+ * 0 for standalone texture, -2 on GPU failure. */
 static int image_atlas_place(struct fmtv_gl *g, uint32_t sw, uint32_t sh, uint16_t *ax, uint16_t *ay) {
  if (sw > IMAGE_ATLAS_MAX || sh > IMAGE_ATLAS_MAX) return 0;
+ uint32_t pw = sw + 2u, ph = sh + 2u;
  if (!g->image_atlas_tex) {
   g_gl.GenTextures(1, &g->image_atlas_tex);
   if (!g->image_atlas_tex) return 0;
@@ -1405,14 +1623,12 @@ static int image_atlas_place(struct fmtv_gl *g, uint32_t sw, uint32_t sh, uint16
   texture_params(GL_LINEAR);
   g_gl.TexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, (GLsizei)IMAGE_ATLAS_W, (GLsizei)IMAGE_ATLAS_H);
  }
- if (g->ishelf_x + sw > IMAGE_ATLAS_W) {
+ if (g->ishelf_x + pw > IMAGE_ATLAS_W) {
   g->ishelf_y += g->ishelf_h;
   g->ishelf_x = 0;
   g->ishelf_h = 0;
  }
- if (g->ishelf_y + sh > IMAGE_ATLAS_H) {
-  /* Reset at most once per two frames: when this frame or the last one already overflowed it,
-   * give the rest their own textures rather than re-uploading the atlas every frame. */
+ if (g->ishelf_y + ph > IMAGE_ATLAS_H) {
   if (g->image_atlas_reset_frame && g->frames_gpu + 1u - g->image_atlas_reset_frame <= 1u) return 0;
   if (submit(g) < 0) return -2;
   struct gl_tex_entry *e = g->tex_head;
@@ -1425,11 +1641,35 @@ static int image_atlas_place(struct fmtv_gl *g, uint32_t sw, uint32_t sh, uint16
   g->image_atlas_gen++;
   g->image_atlas_reset_frame = g->frames_gpu + 1u;
  }
- *ax = (uint16_t)g->ishelf_x;
- *ay = (uint16_t)g->ishelf_y;
- g->ishelf_x += sw;
- if (sh > g->ishelf_h) g->ishelf_h = sh;
+ *ax = (uint16_t)(g->ishelf_x + 1u);
+ *ay = (uint16_t)(g->ishelf_y + 1u);
+ g->ishelf_x += pw;
+ if (ph > g->ishelf_h) g->ishelf_h = ph;
  return 1;
+}
+
+static unsigned char *build_padded_rgba(struct fmtv_gl *g, const unsigned char *src, uint32_t sw, uint32_t sh) {
+ size_t pw = (size_t)sw + 2u, ph = (size_t)sh + 2u;
+ size_t need = pw * ph * 4u;
+ if (need > g->pad_cap) {
+  unsigned char *nb = realloc(g->pad_buf, need);
+  if (!nb) return NULL;
+  g->pad_buf = nb;
+  g->pad_cap = need;
+ }
+ unsigned char *dst = g->pad_buf;
+ size_t sstride = (size_t)sw * 4u;
+ size_t dstride = pw * 4u;
+ for (uint32_t y = 0; y < sh; y++) {
+  const unsigned char *sr = src + (size_t)y * sstride;
+  unsigned char *dr = dst + (size_t)(y + 1u) * dstride;
+  memcpy(dr, sr, 4u);
+  memcpy(dr + 4u, sr, sstride);
+  memcpy(dr + 4u + sstride, sr + sstride - 4u, 4u);
+ }
+ memcpy(dst, dst + dstride, dstride);
+ memcpy(dst + (size_t)(sh + 1u) * dstride, dst + (size_t)sh * dstride, dstride);
+ return dst;
 }
 
 static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
@@ -1458,9 +1698,10 @@ static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
  uint32_t sw = 0, sh = 0;
  void *buffer = NULL;
  unsigned char *pixels = NULL;
+ int opaque = 0;
  uint64_t decode_t0 = tm_now();
  int lrc = g->load_fra1(g->cb_ctx, name, is_photo, psig, &sw, &sh, &buffer, &pixels);
- if (lrc > 0) premultiply(pixels, (size_t)sw * (size_t)sh);
+ if (lrc > 0) opaque = premultiply(pixels, (size_t)sw * (size_t)sh);
  uint64_t decode_dt = tm_now() - decode_t0;
  g->tm.decode_ns += decode_dt;
  COUNT(prep_ns, decode_dt);
@@ -1495,13 +1736,27 @@ static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
   free(e);
   return -2;
  }
+ unsigned char *padded = NULL;
+ if (placed) {
+  uint64_t pad_t0 = tm_now();
+  padded = build_padded_rgba(g, pixels, sw, sh);
+  uint64_t pad_dt = tm_now() - pad_t0;
+  g->tm.decode_ns += pad_dt;
+  COUNT(prep_ns, pad_dt);
+  if (!padded) {
+   free(buffer);
+   free(e);
+   return -1;
+  }
+ }
  uint64_t upload_t0 = tm_now();
  if (placed) {
   if (g->bound_image_tex != g->image_atlas_tex) {
    g_gl.BindTexture(GL_TEXTURE_2D, g->image_atlas_tex);
    g->bound_image_tex = g->image_atlas_tex;
   }
-  g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, e->ax, e->ay, (GLsizei)sw, (GLsizei)sh, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+  g_gl.TexSubImage2D(GL_TEXTURE_2D, 0, (GLint)(e->ax - 1u), (GLint)(e->ay - 1u),
+                     (GLsizei)(sw + 2u), (GLsizei)(sh + 2u), GL_RGBA, GL_UNSIGNED_BYTE, padded);
  } else {
   g_gl.GenTextures(1, &e->tex);
   if (e->tex) {
@@ -1529,6 +1784,7 @@ static int get_or_upload_tex(struct fmtv_gl *g, const char *name, int is_photo,
  if (psig) e->psig = *psig;
  e->sw = sw;
  e->sh = sh;
+ e->opaque = opaque;
  e->bytes = pbytes;
  e->hnext = g->tex_buckets[b];
  g->tex_buckets[b] = e;
@@ -1581,44 +1837,58 @@ int fmtv_gl_draw_image(struct fmtv_gl *g, const char *name, int is_photo,
  if (radius > (unsigned)rw / 2u) radius = (unsigned)rw / 2u;
  if (radius > (unsigned)rh / 2u) radius = (unsigned)rh / 2u;
 
- /* Texel space of the whole image: its atlas origin, or 0 in its own texture. */
  float tw = te->tex ? (float)sw : (float)IMAGE_ATLAS_W;
  float th = te->tex ? (float)sh : (float)IMAGE_ATLAS_H;
  float ox = te->tex ? 0.0f : (float)te->ax;
  float oy = te->tex ? 0.0f : (float)te->ay;
-
- struct gl_vertex *v = next_quad(g, te->tex ? te->tex : g->image_atlas_tex);
- if (!v) return -2;
+ GLuint tex = te->tex ? te->tex : g->image_atlas_tex;
  int px0 = x + off_x;
  int py0 = y + off_y;
- struct gl_vertex t;
- memset(&t, 0, sizeof t);
- t.clampbox[0] = (ox + 0.5f) / tw;
- t.clampbox[1] = (oy + 0.5f) / th;
- t.clampbox[2] = (ox + (float)sw - 0.5f) / tw;
- t.clampbox[3] = (oy + (float)sh - 0.5f) / th;
- t.rect[0] = (float)px0;
- t.rect[1] = (float)py0;
- t.rect[2] = (float)rw;
- t.rect[3] = (float)rh;
- t.radius = (float)radius;
+ float u0 = (ox + (float)cx) / tw;
+ float v0 = (oy + (float)cy) / th;
+ float u1 = (ox + (float)(cx + cw)) / tw;
+ float v1 = (oy + (float)(cy + ch)) / th;
+
+ uint8_t color[4] = {255, 255, 255, 255};
+ int is_tint = 0;
+ int blend = 1;
  if (animated) {
-  t.mode = MODE_IMAGE_FADE;
-  t.c0[3] = (uint8_t)tint;
+  color[3] = (uint8_t)tint;
+  if (te->opaque && color[3] == 255u) blend = 0;
  } else if (tint) {
-  t.mode = MODE_IMAGE_TINT;
-  put_rgba(t.c0, tint);
+  is_tint = 1;
+  put_premul(color, tint);
  } else {
-  t.mode = MODE_IMAGE;
+  if (te->opaque) blend = 0;
  }
- emit_quad(v, &t, (float)px0, (float)py0, (float)(px0 + rw), (float)(py0 + rh),
-           (ox + (float)cx) / tw, (oy + (float)cy) / th, (ox + (float)(cx + cw)) / tw, (oy + (float)(cy + ch)) / th);
+
+ if (radius > 0u) {
+  /* Rare rounded image (photo card): flush pending batch, set uniforms, draw 1 quad. */
+  if (g->quads && submit(g) < 0) return -2;
+  if (!ensure_rounded_image_prog(g)) return fail_gl(g, "shaders-rounded-image", g_gl.GetError());
+  if (g->bound_prog != PROG_IMAGE_ROUNDED) {
+   g_gl.UseProgram(g->progs[PROG_IMAGE_ROUNDED]);
+   g->bound_prog = PROG_IMAGE_ROUNDED;
+  }
+  g_gl.Uniform4f(g->u_round_rect, (float)px0, (float)py0, (float)rw, (float)rh);
+  g_gl.Uniform1f(g->u_round_radius, (float)radius);
+  g_gl.Uniform1i(g->u_round_mode, is_tint ? 1 : 0);
+  struct gl_vertex *v = next_quad(g, PROG_IMAGE_ROUNDED, 1, tex);
+  if (!v) return -2;
+  emit_tex_quad(v, (float)px0, (float)py0, (float)(px0 + rw), (float)(py0 + rh), u0, v0, u1, v1, color);
+  return submit(g);
+ }
+
+ enum gl_prog_id prog = is_tint ? PROG_IMAGE_TINT : PROG_IMAGE;
+ struct gl_vertex *v = next_quad(g, prog, blend, tex);
+ if (!v) return -2;
+ emit_tex_quad(v, (float)px0, (float)py0, (float)(px0 + rw), (float)(py0 + rh), u0, v0, u1, v1, color);
  return 0;
 }
 
-#ifdef FMTV_RASTER_TEST
-/* Back buffer to top-down ARGB, before the swap leaves it undefined. */
-static int test_read_back(uint32_t *out) {
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+/* Host-only read-back: back buffer to top-down premultiplied ARGB before swap. */
+static int host_read_back(uint32_t *out) {
  unsigned char *rgba = malloc((size_t)WIDTH * HEIGHT * 4u);
  if (!rgba) return -1;
  g_gl.PixelStorei(GL_PACK_ALIGNMENT, 4);
@@ -1645,10 +1915,12 @@ int fmtv_gl_end_frame(struct fmtv_gl *g) {
   g->test_fail = 0;
   return fail_gl(g, "frame-test", 0);
  }
- if (g->test_capture && test_read_back(g->test_capture) < 0) return fail_gl(g, "test-read-back", 0);
+#endif
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+ if (g->capture && host_read_back(g->capture) < 0) return fail_gl(g, "host-read-back", 0);
 #endif
  uint64_t t0 = tm_now();
- if (g->tm.finish) g_gl.Finish(); /* debug: charges the queued GPU work here, not to the swap */
+ if (g->tm.finish) g_gl.Finish();
  uint64_t t1 = tm_now();
  g->tm.finish_ns += t1 - t0;
  if (g_egl.SwapBuffers(g->dpy, g->win) != EGL_TRUE) {
@@ -1658,25 +1930,18 @@ int fmtv_gl_end_frame(struct fmtv_gl *g) {
  uint64_t swap_dt = tm_now() - t1;
  g->tm.swap_ns += swap_dt;
  if (swap_dt > g->tm.swap_max_ns) g->tm.swap_max_ns = swap_dt;
- if (!g->first_present_seen) {
-  g->first_present_seen = 1;
-  g->tm.upload_first_ns = g->tm.upload_ns;
- }
- g->tm.draw_calls += g->frame_draw_calls;
- g->last_draw_calls = g->frame_draw_calls;
- g->swaps++;
  g->frames_gpu++;
+ if (g->frames_gpu == 1u) g->tm.upload_first_ns = g->tm.upload_ns;
+ g->swaps++;
+ g->last_draw_calls = g->frame_draw_calls;
+ g->tm.draw_calls += g->frame_draw_calls;
  return 0;
 }
 
-/* ---- Window surface ---- */
-
 static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
- g_step = "egl-window-config";
- g_err = 0;
  int pbuffer = 0;
-#ifdef FMTV_RASTER_TEST
- pbuffer = native_window == fmtv_gl_test_pbuffer_window();
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+ pbuffer = native_window == fmtv_gl_pbuffer_window();
 #endif
 
  const EGLint want[] = {EGL_SURFACE_TYPE, pbuffer ? EGL_PBUFFER_BIT : EGL_WINDOW_BIT,
@@ -1685,7 +1950,6 @@ static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
  EGLConfig configs[32];
  EGLint count = 0;
  if (g_egl.ChooseConfig(g->dpy, want, configs, 32, &count) != EGL_TRUE) return fail_egl("egl-window-config");
- /* First exact 8888, else first 888 without alpha: the window is ARGB8888. */
  EGLConfig pick = NULL;
  struct fmtv_gl_window_info *wi = &g->win_info;
  memset(wi, 0, sizeof *wi);
@@ -1722,7 +1986,6 @@ static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
   g->win = g_egl.CreateWindowSurface(g->dpy, pick, native_window, NULL);
  }
  if (g->win == EGL_NO_SURFACE) return fail_egl("egl-window-surface");
- /* From here every failure leaves g->win for release_window. */
 #ifdef FMTV_RASTER_TEST
  if (g->test_fail == 1) {
   g->test_fail = 0;
@@ -1743,8 +2006,6 @@ static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
  wi->swap_behavior = swap;
  wi->buffer_age_ext = has_ext(g_egl.QueryString(g->dpy, EGL_EXTENSIONS), "EGL_EXT_buffer_age");
  if (g_egl.MakeCurrent(g->dpy, g->win, g->win, g->ctx) != EGL_TRUE) return fail_egl("egl-window-current");
- /* A context first made current without a surface may start with draw/read buffer NONE on
-  * the default framebuffer (host Mesa does): select the back buffer explicitly. */
  const GLenum back = GL_BACK;
  g_gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
  g_gl.DrawBuffers(1, &back);
@@ -1753,7 +2014,7 @@ static int attach_window_untimed(struct fmtv_gl *g, void *native_window) {
  struct fmtv_gl_timing *tm = &g->tm;
  (void)g_egl.GetConfigAttrib(g->dpy, pick, EGL_MIN_SWAP_INTERVAL, &tm->min_swap);
  (void)g_egl.GetConfigAttrib(g->dpy, pick, EGL_MAX_SWAP_INTERVAL, &tm->max_swap);
- if (env_swap_interval() >= 0) { /* EGL cannot read the interval back: this is the one requested, if accepted */
+ if (env_swap_interval() >= 0) {
   tm->interval = g_egl.SwapInterval && g_egl.SwapInterval(g->dpy, env_swap_interval()) == EGL_TRUE ? env_swap_interval() : -2;
   (void)g_egl.GetError();
  }
@@ -1811,6 +2072,17 @@ int fmtv_gl_window_info(const struct fmtv_gl *g, struct fmtv_gl_window_info *out
  return 1;
 }
 
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+void *fmtv_gl_pbuffer_window(void) {
+ static char tag;
+ return &tag;
+}
+
+void fmtv_gl_set_capture(struct fmtv_gl *g, uint32_t *out) {
+ if (g) g->capture = out;
+}
+#endif
+
 #ifdef FMTV_RASTER_TEST
 void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out) {
  if (!out) return;
@@ -1828,16 +2100,7 @@ void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out) {
  out->last_draw_calls = g->last_draw_calls;
 }
 
-void *fmtv_gl_test_pbuffer_window(void) {
- static char tag;
- return &tag;
-}
-
 void fmtv_gl_test_fail(struct fmtv_gl *g, int where) {
  if (g) g->test_fail = where;
-}
-
-void fmtv_gl_test_capture(struct fmtv_gl *g, uint32_t *out) {
- if (g) g->test_capture = out;
 }
 #endif

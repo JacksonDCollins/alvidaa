@@ -12,17 +12,17 @@ int Presentation::prepareRelease(void *context,int forced){auto *p=static_cast<P
 int Presentation::poll(void *context){auto *p=static_cast<Presentation*>(context);return p->shell.tick(monotonicMs(),wallMs())?1:0;}
 DFBResult Presentation::draw(IDirectFBSurface *surface,int width,int height,void *context){
  auto *p=static_cast<Presentation*>(context);
- if(!surface||width!=1920||height!=1080||!p->shell.render(surface))return DFB_FAILURE;
- if(p->shell.presentedOnWindow())return DFB_OK; // GPU swapped it, or nothing changed since
- if(!p->shell.pixels())return DFB_FAILURE;
- timespec t0;clock_gettime(CLOCK_MONOTONIC,&t0);
+ if(!surface||width!=1920||height!=1080)return DFB_FAILURE;
+#ifdef FMTV_HOST_PBUFFER
+ if(!p->shell.render(nullptr)||!p->shell.hostPixels())return DFB_FAILURE;
  void *pixels=nullptr;int pitch=0;DFBResult result=surface->Lock(surface,DSLF_WRITE,&pixels,&pitch);
  if(result!=DFB_OK)return result;
  if(!pixels||pitch<1920*4||pitch>65536){surface->Unlock(surface);return DFB_FAILURE;}
- for(int y=0;y<1080;y++)std::memcpy(static_cast<unsigned char*>(pixels)+size_t(y)*size_t(pitch),p->shell.pixels()+size_t(y)*1920,1920*4);
+ for(int y=0;y<1080;y++)std::memcpy(static_cast<unsigned char*>(pixels)+size_t(y)*size_t(pitch),p->shell.hostPixels()+size_t(y)*1920,1920*4);
  result=surface->Unlock(surface);if(result!=DFB_OK)return result;
- result=surface->Flip(surface,nullptr,DSFLIP_WAITFORSYNC);
- if(result==DFB_OK){timespec t1;clock_gettime(CLOCK_MONOTONIC,&t1);p->shell.notePresent(uint64_t((t1.tv_sec-t0.tv_sec)*1000000000LL+(t1.tv_nsec-t0.tv_nsec)));}
- return result;
+ return surface->Flip(surface,nullptr,DSFLIP_WAITFORSYNC);
+#else
+ return p->shell.render(surface)?DFB_OK:DFB_FAILURE;
+#endif
 }
 }

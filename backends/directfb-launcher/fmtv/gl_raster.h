@@ -67,8 +67,6 @@ struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
                                fmtv_gl_load_fra1_fn load_fra1,
                                fmtv_gl_render_glyph_fn render_glyph);
 void fmtv_gl_destroy(struct fmtv_gl *g);
-/* ALVIDAA_GPU=0 asks for the CPU renderer; anything else (or unset) means the GPU. */
-int fmtv_gl_env_disabled(void);
 /* Returns 1 when the context is live; always fills the last step entered (the failing one on
  * failure) and the EGL or GL error code recorded with it (0 when none). */
 int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform,
@@ -103,6 +101,14 @@ int fmtv_gl_draw_image(struct fmtv_gl *g, const char *name, int is_photo,
                        uint32_t tint, unsigned style, int animated);
 int fmtv_gl_end_frame(struct fmtv_gl *g);
 
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+/* Host-only pbuffer surface sentinel (never compiled into the TV binary). */
+void *fmtv_gl_pbuffer_window(void);
+/* Host-only read-back: when set, each frame is read from the pbuffer back buffer into out
+ * (top-down premultiplied ARGB) just before the swap. */
+void fmtv_gl_set_capture(struct fmtv_gl *g, uint32_t *out);
+#endif
+
 #ifdef FMTV_RASTER_TEST
 struct fmtv_gl_stats {
  int active;
@@ -116,25 +122,16 @@ struct fmtv_gl_stats {
  unsigned image_atlas_gen;
  unsigned last_draw_calls;
 };
-/* Process-wide cumulative CPU-side counts (exact on any driver): draw calls; state calls
- * (program/VAO/buffer/texture binds, uniforms, enables, pixel store, parameters); clears;
- * texture uploads (TexSubImage2D/TexImage2D with data) and their bytes; texture allocations
- * (TexStorage2D, TexImage2D); vertex buffer uploads and bytes; shader compiles; program binaries
- * loaded; read-backs; prep_ns is CPU time in the image/glyph callbacks plus pixel preparation. */
+/* Process-wide cumulative CPU-side counts (exact on any driver). */
 struct fmtv_gl_counts {
  unsigned draw_calls, state_calls, clears, tex_uploads, tex_allocs, buffer_uploads, shader_compiles, program_binaries, readbacks;
  uint64_t tex_upload_bytes, buffer_upload_bytes, readback_bytes, prep_ns;
 };
 void fmtv_gl_test_counts(struct fmtv_gl_counts *out);
 void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out);
-/* A native_window value that attaches a 1920x1080 pbuffer instead of a window surface. */
-void *fmtv_gl_test_pbuffer_window(void);
 /* where: 1 = fail attach right after the surface exists (start-up), 2 = fail the next frame right
  * before the swap (mid-frame). */
 void fmtv_gl_test_fail(struct fmtv_gl *g, int where);
-/* Test-only read-back: when set, each frame is read from the back buffer into out (top-down
- * premultiplied ARGB, the raster pixel layout) just before the swap. */
-void fmtv_gl_test_capture(struct fmtv_gl *g, uint32_t *out);
 void fmtv_raster_gl_test_stats(const struct fmtv_raster *r, struct fmtv_gl_stats *out);
 void fmtv_raster_gl_test_fail(struct fmtv_raster *r, int where);
 #endif

@@ -41,32 +41,20 @@ persistent startup change, which is ruled out for now. It needs a teardown path
 and a tested fallback to stock before it is attempted. The root helper above is
 the natural place for both.
 
-## Hardware-accelerated rendering (2026-11-18)
+## Hardware-accelerated rendering (2026-11-18; implemented 2026-12-02)
 
-Owner's position: use the TV's hardware as much as possible; full CPU
-rendering is a stopgap. Today `fmtv/raster.c` draws every frame on the CPU
-into a 1920x1080 ARGB buffer and `fmtv/present.c` copies it to one DirectFB
-surface. A full apps-grid frame takes about 0.7 s (`renderMicros` in the
-2026-11-18 trial receipts), so there is no headroom for animation.
-
-Candidates, cheapest first:
-
-- **Redraw only what changed** (dirty rectangles) and keep static layers
-  (wallpaper, tile backgrounds) in their own surfaces. Not hardware, but it
-  removes most of the work and is needed by the options below anyway.
-- **DirectFB accelerated blits**: keep glyphs and icons in DirectFB surfaces
-  and let the vendor driver do fills, blits and alpha blending. Unknown: which
-  operations this vendor build (DirectFB 1.4) actually accelerates, and
-  whether its blending is correct; early trials found it unreliable
-  (findings 29, 32, 33).
-- **OpenGL ES on the Mali GPU through EGL**: draw the scene as textured
-  quads. The paused KWin work got EGL up on this TV (findings 31, 34, 35, 53),
-  so it is possible, but that path was never joined to this launcher.
-
-First step is measurement, not a rewrite: profile one frame to see where the
-0.7 s goes (text shaping, glyph rasterizing, image scaling, the fill, or the
-final copy), and check what the DirectFB driver reports as accelerated. Keep
-the CPU rasterizer as the reference the emulator and host tests use.
+Implemented in `fmtv/gl_raster.c` + `fmtv/raster.c`, and the old CPU software
+rasterizer has been removed completely. The launcher loads `libEGL`/`libGLESv2`
+via `dlopen` and renders straight onto the DirectFB window's EGL surface using
+six tiny branchless zero-`discard` GLES3 shaders, 9-slice anti-aliased rounded
+rectangles, `GL_BLEND` disabled on opaque quads, a 1 px clamp-padded RGBA image
+atlas, a batched R8 glyph atlas, and in-process `glProgramBinary` caching across
+suspends. Host emulator and tests render to a GLES3 pbuffer under
+`-DFMTV_HOST_PBUFFER`. On the 55A7KAU TV, `glFinish()` wait averages 8.51 ms,
+warm Apps-grid focus moves average 17.05 ms median (down from ~700 ms originally
+and ~65.7 ms on the optimized CPU path), and reopen startup after suspend is
+3.1–3.4 ms. See
+`docs/models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md`.
 
 ## Evaluate a QML (Qt Quick) front end (2026-11-18)
 

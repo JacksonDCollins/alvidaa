@@ -71,12 +71,14 @@ The cross-build and supervised TV trial scripts live in `tv-runner/`:
 - `alvidaa/`: C++ `alvidaa` UI (`shell.cpp`, `presentation.cpp`, `c_api.cpp`),
   build-time asset converter (`assets.cjs`), and catalog importer (`catalog.cjs`).
 - `native_replacement.cpp`: UID-311 registration/lifecycle entry. Keeps only
-  the required graphics/Fusion groups (3010/3013) with zero effective
+  the required graphics/Fusion/Mali groups (3010/3013/3016) with zero effective
   capabilities, and connects `alvidaa/` to the TV's model, settings, source,
   and app services.
-- `fmtv/raster.c`, `fmtv/present.c`, `fmtv/upload.cjs`, `fmtv/image/main.go`:
-  FreeType/HarfBuzz CPU rasterizer, DirectFB surface presenter, bounded bundle
-  uploader, and Go RGBA image decoder.
+- `fmtv/raster.c`, `fmtv/gl_raster.c`, `fmtv/present.c`, `fmtv/upload.cjs`,
+  `fmtv/image/main.go`: FreeType/HarfBuzz text shaping and FMTV2 scene front-end,
+  runtime-`dlopen` GLES3 direct-to-window GPU renderer (host pbuffer under
+  `-DFMTV_HOST_PBUFFER`), DirectFB surface presenter, bounded bundle uploader,
+  and Go RGBA image decoder.
 - `native_app_interface.hpp`, `native_model_service.hpp`, `native_settings_*.hpp`,
   `native_source_*.hpp`, `native_browser_profile.hpp`: recovered P1015 ABI,
   model-service transport, settings controller/RPC, source switcher, and
@@ -92,7 +94,8 @@ The cross-build and supervised TV trial scripts live in `tv-runner/`:
   loop, seccomp fork/exec gate, and the minimal 6-tile fallback used by
   `emulator/demo.cjs` and `--legacy`.
 - `emulator/`: host-only software DirectFB shim (`display.c`, `session.cpp`,
-  `cli.cjs`, `demo.cjs`) for running and testing the launcher with no TV.
+  `cli.cjs`, `demo.cjs`) using GLES3 pbuffer rendering (`-DFMTV_HOST_PBUFFER`)
+  for running and testing the launcher with no TV.
 - `tv-runner/`: parameterized ARMv7 cross-build (`build-fmtv.py`) and
   supervised reversible TV runner (`run-fmtv.py`, `takeover.cjs`,
   `restore-stock.cjs`, trial scripts).
@@ -118,6 +121,7 @@ node --test backends/directfb-launcher/emulator/emulator.test.cjs \
   backends/directfb-launcher/native_*.test.cjs \
   backends/directfb-launcher/fmtv_upload.test.cjs \
   backends/directfb-launcher/tv-runner/*.test.cjs
+python3 -m unittest -v backends/directfb-launcher/test_fmtv_gl_raster.py
 python3 -m unittest discover -s backends/directfb-launcher -p 'test_native_*.py'
 python3 -m unittest discover -s backends/directfb-launcher/tv-runner -p 'test_*.py'
 python3 backends/directfb-launcher/runtime_compat/test_runtime_compat.py

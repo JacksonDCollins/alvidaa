@@ -40,20 +40,23 @@ class NativeSettingsWorkflows(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='.settings-raster-', dir=ROOT) as output:
             output = Path(output)
             raster = output / 'raster.o'
-            self.run_command(['gcc', '-std=c11', '-D_GNU_SOURCE', '-O1', '-c',
+            gl_raster = output / 'gl_raster.o'
+            self.run_command(['gcc', '-std=c11', '-D_GNU_SOURCE', '-DFMTV_HOST_PBUFFER', '-O1', '-c',
                               ROOT / 'fmtv/raster.c', '-o', raster, *flags])
+            self.run_command(['gcc', '-std=c11', '-D_GNU_SOURCE', '-DFMTV_HOST_PBUFFER', '-O1', '-c',
+                              ROOT / 'fmtv/gl_raster.c', '-o', gl_raster])
             for name, source in [('settings', 'settings_tests/raster_smoke.cpp'),
                                  ('home', 'alvidaa/smoke.cpp'),
                                  ('app-groups', 'alvidaa/app_groups_tests.cpp')]:
                 binary = output / name
                 state = output / (name + '-state')
                 state.mkdir(mode=0o700)
-                self.run_command(['g++', '-std=c++11', '-Wall', '-Wextra', '-Werror', '-O1',
+                self.run_command(['g++', '-std=c++11', '-DFMTV_HOST_PBUFFER', '-Wall', '-Wextra', '-Werror', '-O1',
                                   '-I', ROOT / 'emulator/include',
                                   ROOT / source, ROOT / 'alvidaa/shell.cpp',
-                                  ROOT / 'alvidaa/c_api.cpp', ROOT / 'alvidaa/presentation.cpp', raster,
+                                  ROOT / 'alvidaa/c_api.cpp', ROOT / 'alvidaa/presentation.cpp', raster, gl_raster,
                                   '-o', binary, *(['-Wl,--wrap=write,--wrap=fsync,--wrap=renameat']
-                                                 if name == 'app-groups' else []), *flags])
+                                                 if name == 'app-groups' else []), *flags, '-lm', '-ldl', '-lpthread'])
                 self.run_command([binary, assets, state])
 
 

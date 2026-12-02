@@ -309,10 +309,14 @@ bool Shell::suspend(){if(p->raster)fmtv_raster_detach_window(p->raster); // befo
  if(!p->tv.suspend()){p->page=Impl::TVSettings;p->index=0;p->autoAt=0;p->dirty=true;return false;}if(p->page==Impl::TVSettings)p->index=0;p->active=false;p->held=0;p->autoAt=0;p->idle=false;if(p->raster){fmtv_raster_close(p->raster);p->raster=nullptr;}return true;}
 void Shell::resume(uint64_t now,int64_t wall){p->active=true;p->held=0;p->lastActivity=now;p->now=now;p->wall=wall;p->dirty=true;p->nextCatalog=0;}
 void Shell::appLaunchRefused(){p->notify("This app cannot be launched right now");}
-bool Shell::render(void *window){if(!p->active)return false;try{if(!p->raster){p->raster=fmtv_raster_open_fd(p->assets);if(!p->raster||fmtv_raster_images(p->raster,p->state))return false;}if(window)fmtv_raster_attach_window(p->raster,window);Canvas c=p->scene();if(p->rev==UINT32_MAX)return false;c.finish(p->rev+1);struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);if(fmtv_raster_draw(p->raster,c.bytes.data(),c.bytes.size()))return false;clock_gettime(CLOCK_MONOTONIC,&end);p->lastRender=uint64_t(int64_t(end.tv_sec-start.tv_sec)*1000000+(end.tv_nsec-start.tv_nsec)/1000);++p->rev;p->dirty=false;return true;}catch(...){return false;}}
-void Shell::notePresent(uint64_t ns){if(p->raster)fmtv_raster_note_present(p->raster,ns);}
-bool Shell::presentedOnWindow()const{return p->raster&&fmtv_raster_on_window(p->raster);}
-const uint32_t *Shell::pixels()const{return p->raster?fmtv_raster_pixels(p->raster):nullptr;}
+bool Shell::render(void *window){if(!p->active)return false;try{if(!p->raster){p->raster=fmtv_raster_open_fd(p->assets);if(!p->raster||fmtv_raster_images(p->raster,p->state))return false;}if(window)fmtv_raster_attach_window(p->raster,window);
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+else fmtv_raster_attach_pbuffer(p->raster);
+#endif
+Canvas c=p->scene();if(p->rev==UINT32_MAX)return false;c.finish(p->rev+1);struct timespec start,end;clock_gettime(CLOCK_MONOTONIC,&start);if(fmtv_raster_draw(p->raster,c.bytes.data(),c.bytes.size()))return false;clock_gettime(CLOCK_MONOTONIC,&end);p->lastRender=uint64_t(int64_t(end.tv_sec-start.tv_sec)*1000000+(end.tv_nsec-start.tv_nsec)/1000);++p->rev;p->dirty=false;return true;}catch(...){return false;}}
+#if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
+const uint32_t *Shell::hostPixels()const{return p->raster?fmtv_raster_host_pixels(p->raster):nullptr;}
+#endif
 unsigned Shell::revision()const{return p->rev;}
 unsigned Shell::missingGlyphs()const{return p->raster?fmtv_raster_missing(p->raster):0;}
 uint64_t Shell::lastRenderMicros()const{return p->lastRender;}

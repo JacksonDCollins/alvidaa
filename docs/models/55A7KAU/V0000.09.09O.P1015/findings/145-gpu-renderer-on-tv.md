@@ -187,13 +187,81 @@ What changed compared to the earlier direct design (`fmtv-20261201T062331Z` et a
   per channel across all 2,073,600 pixels of the Apps grid (`gt2 = 0` pixels).
   The `--gpu on` and `--gpu-finish` Apps captures are bit-for-bit identical.
 
-Still not exercised on the TV:
+Still not exercised on the TV at that point:
 
 - The forced GPU-failure path (`gpu=failed` -> exit 126 -> supervisor stock
   restore) was verified in host tests (`test_fmtv_gl_raster.py`,
   `plex-takeover.test.cjs`), not injected on the TV.
-- Rapid physical-remote key repeat (back-pressure if keys arrive faster than
-  Mali's ~75–80 ms full-screen Apps-grid raster time) and full-screen animated
-  photos.
+- Rapid physical-remote key repeat and full-screen animated photos.
 
+## Removal of the CPU renderer and Mali shader rewrite (2026-12-02, later)
 
+Keeping bit-for-bit parity with the CPU rasterizer forced the GLES3 renderer into
+a single `highp` branching `discard` uber-shader (with integer staircase corners
+and per-fragment UV clamping), which was the cause of the ~75–80 ms Mali fragment
+cost measured above (`95–104 ms` per Apps-grid frame with `--gpu-finish`).
+
+The CPU software renderer (`pixels[1920*1080]`, CPU dirty-rect/image/glyph
+caches, `ALVIDAA_GPU=0`, `run-fmtv.py --gpu`, and `test_fmtv_raster.py`) has now
+been removed completely:
+
+- **Six tiny branchless, zero-`discard` GLES3 shaders** (`PROG_SOLID`,
+  `PROG_CORNER`, `PROG_GLYPH`, `PROG_IMAGE`, `PROG_IMAGE_TINT`, and lazily
+  compiled `PROG_IMAGE_ROUNDED` for rare rounded photos), each cached via
+  `glProgramBinary` across suspends.
+- **`GL_BLEND` disabled** for opaque solid/gradient rectangles and opaque images
+  (avoiding framebuffer read-modify-write on Mali).
+- **9-slice rounded rectangles:** up to 3 interior quads on `PROG_SOLID` plus
+  only the 4 small `r x r` corners on `PROG_CORNER` with smooth 1 px
+  anti-aliased coverage instead of staircase corner rounding.
+- **1 px duplicated clamp border** around every tile in the 2048x2048 RGBA image
+  atlas (eliminating per-fragment `clamp()` and `vClamp` varyings) and compact
+  24-byte vertices.
+- **GPU-only everywhere:** `fmtv/raster.c` drops the 8.3 MiB CPU framebuffer and
+  all CPU rasterizers; `native_replacement.cpp` always keeps `/dev/mali0` group
+  3016; the host emulator (`emulator/build.cjs`) and host tests
+  (`test_fmtv_gl_raster.py`, `alvidaa/smoke.cpp`, `settings_tests/raster_smoke.cpp`)
+  render via a host-only GLES3 pbuffer (`-DFMTV_HOST_PBUFFER`, never compiled into
+  the TV binary).
+
+### TV results (four unattended trials on 55A7KAU, GPU-only binary)
+
+All four trials passed on the same boot with stock `hisenseUI` restored each time
+(`recovery.ok: true`, `sameBoot: true`, `lowerUnchanged: true`,
+`stageRemoved: true`, no trial errors):
+
+| Trial | Mode | Key result |
+| --- | --- | --- |
+| `fmtv-20261202T012625Z` | `--navigation-only` | 15/15 GPU frames, `avg_ms=39.01`, `submit_avg=1.82 ms`, `swap_avg=0.62 ms`, `draws_avg=68.7` |
+| `fmtv-20261202T012754Z` | `--navigation-only --gpu-finish` | 13/13 GPU frames, `avg_ms=52.89`, **`finish_avg=8.51 ms`**, `submit_avg=2.13 ms`, `swap_avg=1.08 ms` |
+| `fmtv-20261202T012936Z` | `--source-trial` | HDMI3 switch + Home return; `start` dropped `87.69 ms -> 3.44 ms` on gen-2 reopen |
+| `fmtv-20261202T013103Z` | `--plex-trial` | 51/51 GPU frames (`avg_ms=24.52`, warm Apps-grid focus median `17.05 ms`, min `14.34 ms`), full DirectFB/EGL teardown, Plex launch/exit, gen-2 reopen (`start` `95.97 ms -> 3.14 ms`) |
+
+Comparison against the prior CPU and uber-shader GPU baselines on the same TV
+(ms per changed frame):
+
+| Frame | Old CPU total (draw + ~17.5 ms present) | Old GPU uber-shader (`--gpu-finish`) | New GPU-only (`--gpu-finish`) | New GPU-only (async swap) |
+| --- | ---: | ---: | ---: | ---: |
+| First frame | ~128 | 243.6 | 211.6 (incl. `104.9` start) | 201.8 (incl. `108.6` start) |
+| Dock with inputs | ~210 | 130.3 | 92.8 | 79.9 |
+| Second page, each step | ~20 to 44 | 42.2 to 67.5 | 19.0 to 21.9 (51.8 w/ icon upload) | 12.9 to 15.3 (36.3 w/ icon upload) |
+| Apps grid, first draw | ~183 | 153.5 | 88.1 | 79.9 |
+| Apps grid, focus / art redraw | ~39 to 71 | 95.0 to 104.3 | 37.0 to 45.9 (incl. art decode/upload) | 14.3 to 19.0 warm focus (22.6 to 28.1 w/ art) |
+| Average per changed frame | ~65.7 | 99.6 | **52.9** (`finish_avg=8.51`) | **39.0** (`24.5` on 51-frame Plex tour) |
+
+Key takeaways:
+
+- **~10x reduction in Mali fragment time:** `glFinish()` wait time averaged
+  **8.51 ms** across the navigation trial (down from ~75–80 ms on the old
+  uber-shader), dropping finished Apps-grid frames from `95–104 ms` to
+  `37–46 ms` (with background artwork decode/upload) and finished navigation
+  average from `99.6 ms` to `52.9 ms` — faster than both the old GPU uber-shader
+  and the removed CPU renderer (`~65.7 ms`), even when waiting synchronously for
+  Mali completion.
+- **Warm Apps-grid focus speed:** across 38 warm Apps-grid frames during
+  `--plex-trial`, median frame time was **17.05 ms** (min **14.34 ms**).
+- **Multi-program binary cache:** all 5 core programs reloaded from process
+  memory on gen-2 reopen in `3.14–3.44 ms` (down from `87.7–96.0 ms` cold).
+- **Visual check:** inspected both 1920x1080 PNG captures (`T012625Z-during.png`
+  and `T012625Z-navigation.png`); text, app artwork, 9-slice anti-aliased rounded
+  corners, and focus rings render cleanly with zero atlas edge bleed.

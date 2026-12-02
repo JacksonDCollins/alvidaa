@@ -21,7 +21,7 @@ int main(int argc,char **argv){
  uint64_t now=1000;const int64_t wall=1800000000000;
  auto tick=[&](uint64_t ms){now+=ms;ui.tick(now,wall+int64_t(now));};
  auto key=[&](alvidaa::Key k){now+=10;ui.key(k,true,now);ui.key(k,false,now+1);tick(350);};
- auto draw=[&](){assert(ui.render());assert(ui.pixels());};
+ auto draw=[&](){assert(ui.render());assert(ui.hostPixels());};
  ui.resume(now,wall);assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"}],"inputs":[{"id":"9","name":"HDMI 3","connected":true}]})"));draw();
  key(alvidaa::Down);draw();key(alvidaa::Select);draw();key(alvidaa::Select);assert(launches==1);
  int view=open(argv[2],O_RDONLY|O_DIRECTORY|O_NOFOLLOW);assert(view>=0);

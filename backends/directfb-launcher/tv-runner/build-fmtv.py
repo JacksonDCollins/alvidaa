@@ -191,20 +191,18 @@ def main(argv: list[str] | None = None) -> int:
         receipt.write_text(identity)
 
     units = []
-    sources = ['model.c', 'draw.c', 'window.c', 'process_gate.c', 'fmtv/raster.c', 'fmtv/present.c', 'native_replacement.cpp']
+    sources = ['model.c', 'draw.c', 'window.c', 'process_gate.c', 'fmtv/raster.c', 'fmtv/gl_raster.c', 'fmtv/present.c', 'native_replacement.cpp']
     if use_cxa_shim:
         sources.append('runtime_compat/cxa_call_terminate.cpp')
-    # Only the native UI attaches the GPU renderer to its window; the older free-my-tv variant
-    # (not accepted by run-fmtv.py) is built without the GPU backend, i.e. on the CPU renderer.
     if args.native_ui:
-        sources += ['fmtv/gl_raster.c', 'alvidaa/shell.cpp', 'alvidaa/presentation.cpp', 'alvidaa/c_api.cpp']
+        sources += ['alvidaa/shell.cpp', 'alvidaa/presentation.cpp', 'alvidaa/c_api.cpp']
     for name in sources:
         cpp = name.endswith('.cpp')
         obj = build_dir / (name.replace('/', '-') + '.o')
         command = [str(bin_dir / (triple + ('-g++' if cpp else '-gcc')))] + common + ['-DALVIDAA_FMTV', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror']
         if args.native_ui:
             command += ['-DALVIDAA_NATIVE_UI']
-        command += cxx + ['-std=gnu++11'] if cpp else ['-std=c11'] + (['-DALVIDAA_FMTV_GL'] if args.native_ui else [])
+        command += cxx + ['-std=gnu++11'] if cpp else ['-std=c11']
         if name == 'runtime_compat/cxa_call_terminate.cpp' and gnu_abi is not None:
             command += ['-I' + str(gnu_abi)]
         subprocess.run(command + ['-c', str(SOURCE / name), '-o', str(obj)], check=True, timeout=60)
@@ -232,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         'runtimeLayout': rt['layout'],
         'runtimeCompatInputs': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in compat_inputs},
         'ui': 'native-alvidaa' if args.native_ui else 'free-my-tv',
-        'gpuBackend': 'gles3-window-dlopen' if args.native_ui else 'none',
+        'gpuBackend': 'gles3-window-dlopen',
         'sceneOpcodes': 8,
         'bytes': binary.stat().st_size,
         'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),

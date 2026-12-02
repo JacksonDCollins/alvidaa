@@ -26,7 +26,7 @@ int main(int argc,char** argv){
  int assets=open(argv[1],O_RDONLY|O_DIRECTORY|O_NOFOLLOW);int state=open(argv[2],O_RDONLY|O_DIRECTORY|O_NOFOLLOW);assert(assets>=0&&state>=0);
  Evidence e;alvidaa::Hooks hooks;hooks.context=&e;hooks.action=[](void* p,alvidaa::Action,const std::string&,bool){++static_cast<Evidence*>(p)->actions;return true;};hooks.announce=[](void* p,const std::string& text){static_cast<Evidence*>(p)->announcements+=text+"\n";};
  alvidaa::Shell shell(assets,state,hooks);assert(shell.settingsAdapter(e.adapter()));shell.resume(e.now,1800000000000);assert(shell.catalog("{\"apps\":[],\"inputs\":[]}"));
- auto draw=[&](){assert(shell.render());assert(shell.pixels());};
+ auto draw=[&](){assert(shell.render());assert(shell.hostPixels());};
  auto key=[&](alvidaa::Key key){e.now+=10;shell.key(key,true,e.now);assert(!shell.key(key,true,e.now+1));shell.key(key,false,e.now+2);shell.tick(e.now,1800000000000+e.now);};
  auto category=[&](unsigned c){key(alvidaa::Home);key(alvidaa::Down);for(int i=0;i<8;++i)key(alvidaa::Left);key(alvidaa::Right);key(alvidaa::Select);for(unsigned i=0;i<c;++i)key(alvidaa::Down);key(alvidaa::Select);};
  draw();for(unsigned c=0;c<9;++c){category(c);draw();}
@@ -44,7 +44,7 @@ int main(int argc,char** argv){
  // A stale raster revision cannot activate a restored checkpoint.
  assert(!shell.pointer(350,270,true,shell.revision()-1,e.now));assert(e.writes==2);
  // Reviewer regression: Home/Back and external suspend cannot release ownership.
- category(1);key(alvidaa::Select);key(alvidaa::Select);key(alvidaa::Select);assert(e.writes==3);e.allowCancel=false;draw();const auto* retained=shell.pixels();key(alvidaa::Home);key(alvidaa::Back);assert(e.actions==0);assert(shell.status().find("\"page\":7")!=std::string::npos);assert(!shell.suspend());assert(shell.pixels()==retained);draw();assert(!shell.restoreView(state));e.allowCancel=true;assert(shell.suspend());assert(!shell.render());shell.resume(e.now,1800000000000);key(alvidaa::Home);key(alvidaa::Back);assert(e.actions==1);assert(shell.suspend());
+ category(1);key(alvidaa::Select);key(alvidaa::Select);key(alvidaa::Select);assert(e.writes==3);e.allowCancel=false;draw();const auto* retained=shell.hostPixels();key(alvidaa::Home);key(alvidaa::Back);assert(e.actions==0);assert(shell.status().find("\"page\":7")!=std::string::npos);assert(!shell.suspend());assert(shell.hostPixels()==retained);draw();assert(!shell.restoreView(state));e.allowCancel=true;assert(shell.suspend());assert(!shell.render());shell.resume(e.now,1800000000000);key(alvidaa::Home);key(alvidaa::Back);assert(e.actions==1);assert(shell.suspend());
  // Newly implemented screens also render through the existing native raster.
  e.extended=true;shell.resume(e.now,1800000000000);
  category(5);for(int i=0;i<4;++i)key(alvidaa::Down);key(alvidaa::Select);draw();key(alvidaa::Select);draw();key(alvidaa::Back);

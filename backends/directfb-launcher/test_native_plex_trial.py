@@ -64,13 +64,13 @@ class NativePlexTrialTests(unittest.TestCase):
         cls.build = navigation.NativeNavigationTests.build
         root = Path(cls.build.name)
         libs = subprocess.check_output(['pkg-config', '--libs', 'freetype2', 'harfbuzz'], text=True).split()
-        objects = [str(root / (n + '.o')) for n in ['raster.c', 'shell.cpp', 'presentation.cpp', 'c_api.cpp']]
+        objects = [str(root / (n + '.o')) for n in ['raster.c', 'gl_raster.c', 'shell.cpp', 'presentation.cpp', 'c_api.cpp']]
         includes = ['-I' + str(HERE / 'emulator/include'), '-I' + str(HERE)]
         source = (HERE / 'native_replacement.cpp').read_text().split('static bool plex_trial_command(', 1)[1].split('static bool ui_command(', 1)[0]
         command = root / 'plex-command.cpp'
         command.write_text(COMMAND.replace('__COMMAND__', 'static bool plex_trial_command(' + source))
         for name, file in [('shell', HERE / 'alvidaa/plex_trial_tests.cpp'), ('command', command)]:
-            subprocess.run(['c++', '-std=c++11', '-DALVIDAA_NATIVE_UI', '-Wall', '-Wextra', '-Werror', *includes, str(file), *objects, *libs, '-lm', '-o', str(root / ('plex-' + name))], check=True, timeout=60)
+            subprocess.run(['c++', '-std=c++11', '-DALVIDAA_NATIVE_UI', '-Wall', '-Wextra', '-Werror', *includes, str(file), *objects, *libs, '-lm', '-ldl', '-lpthread', '-o', str(root / ('plex-' + name))], check=True, timeout=60)
 
     @classmethod
     def tearDownClass(cls):
