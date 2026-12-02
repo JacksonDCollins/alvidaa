@@ -22,8 +22,10 @@ when `ALVIDAA_GPU` is not `0` and the node matches root:3016 with group
 read/write. The earlier EGL probes (findings 34 and 35 on the research branch)
 ran as root, which hid this.
 
-The failed trial is also the first evidence that the fallback works on the TV:
-the launcher drew every frame on the CPU and the trial passed.
+The failed trial is also the first evidence that the fallback worked on the TV:
+the launcher drew every frame on the CPU and the trial passed. (The redesign
+below removes the fallback; this case now ends the UI with
+`gpu=failed step=egl-init`.)
 
 ## Frame times on the TV (milliseconds, `renderMicros` per frame)
 
@@ -40,7 +42,8 @@ back with `glReadPixels`; the readback and first-use texture uploads cost more
 on this Mali than the CPU drawing they replace. The host benchmark that showed
 a gain ran on a software GL driver and does not predict the TV.
 
-`run-fmtv.py --gpu` therefore defaults to `off`. The before-optimisation figure
+`run-fmtv.py --gpu` therefore defaulted to `off` at the time (changed by the
+redesign below). The before-optimisation figure
 for an Apps grid frame was about 700 ms (finding 141), so the CPU stage 1 work
 is the real gain: about 170 ms for a first draw and about 20 ms per focus move.
 
@@ -93,9 +96,104 @@ does not wait for vertical sync, and swap interval 0 made no real difference.
 
 So the frame copy did cost about 24 ms per frame on the CPU path, but the
 GPU's own final pass costs about the same and its first draws are slower.
-Direct mode stays opt-in; the default is the CPU renderer.
+Direct mode stayed opt-in and the CPU renderer stayed the default, until the
+redesign below.
 
 Not tried: suspend and resume (app launch, input switch) with direct mode on;
 drawing the scene straight into the window with no offscreen buffer (every
 frame would be a full redraw, because the driver discards the back buffer);
 keeping the GPU context and textures alive across suspends.
+
+## Redesign: draw straight into the window, GPU by default (2026-12-02)
+
+- No offscreen framebuffer and no `glReadPixels`: each changed frame is cleared
+  and redrawn in full straight into the window surface's back buffer, then
+  swapped. Unchanged frames skip the draw and the swap. The full-screen copy
+  pass (15 to 22 ms per frame above) is gone, and the tiler never has to
+  reload an old frame.
+- One shader program and one vertex layout for rectangles, text and images;
+  the frame's quads are recorded on the CPU and drawn with one vertex upload
+  and one draw call per image texture change. Icons and artwork up to 256 px
+  share an RGBA atlas; glyphs go into an R8 atlas with one sub-upload per frame.
+  On the TV, draw calls averaged 2.2 to 2.9 per frame (was 93 first draw, 17
+  per focus move in the earlier GPU design).
+- Uploads: FRA1 bytes go to `glTexSubImage2D` as they are (BGRA swizzled in the
+  shader), into `glTexStorage2D` storage; only non-opaque pixels are
+  premultiplied on the CPU; glyphs are copied once from FreeType's bitmap.
+- The linked program is kept as a driver binary in process memory, so a
+  reopen after a suspend skips shader compilation when the driver supports
+  `glGetProgramBinary`. Everything EGL/GL is still released on suspend, in the
+  same order as before; textures are uploaded again on each reopen.
+- The GPU is the default in the native-UI build; `ALVIDAA_GPU=0`
+  (`run-fmtv.py --gpu off`) selects the CPU renderer. There is no fallback: a
+  GPU failure fails the draw with `fmtv-raster: gpu=failed step=... err=0x...
+  renderer=none`, the UI leaves the window loop and exits non-zero (126), and
+  the trial supervisor restores stock. The UI keeps the mali group unless
+  `ALVIDAA_GPU=0`.
+
+### TV results (six unattended trials on 55A7KAU, same binary)
+
+Six trials passed on the same boot with stock `hisenseUI` restored each time
+(`recovery.ok: true`, `sameBoot: true`, `lowerUnchanged: true`,
+`stageRemoved: true`, no trial errors):
+
+| Trial | Mode | Key result |
+| --- | --- | --- |
+| `fmtv-20261202T003524Z` | `--status-only --gpu on` | 3/3 GPU frames, `start=140.02 ms`, `draws_avg=3.0` |
+| `fmtv-20261202T003654Z` | `--navigation-only --gpu on` | 12/12 GPU frames, `upload=68.52 ms`, `draws_avg=2.9`, `submit_avg=0.50 ms`, `swap_avg=0.44 ms` |
+| `fmtv-20261202T003824Z` | `--navigation-only --gpu on --gpu-finish` | 11/11 GPU frames with `glFinish` before swap (`avg_ms=99.63`, `draws_avg=2.7`) |
+| `fmtv-20261202T004000Z` | `--navigation-only --gpu off` | 13 CPU frames, `avg_ms=48.14` + `cpu_present_avg_ms=17.51` (`max=19.36`) |
+| `fmtv-20261202T004128Z` | `--source-trial --gpu on` | HDMI3 switch + Home return; `start` dropped `87.96 ms -> 2.68 ms` on gen-2 reopen |
+| `fmtv-20261202T004301Z` | `--plex-trial --gpu on` | 50 GPU frames (`avg_ms=24.99`, `draws_avg=2.2`), full DirectFB/EGL teardown, Plex launch/exit, gen-2 reopen (`start` `96.12 ms -> 6.52 ms`, `draws_avg=2.0`) |
+
+Same-day navigation frame times (ms): CPU `renderMicros` excludes
+lock/copy/flip, so the CPU column adds the run's `cpu_present_avg_ms`
+(`17.51 ms`) for end-to-end totals; `--gpu on` measures CPU time through
+asynchronous `eglSwapBuffers`; `--gpu on --gpu-finish` adds `glFinish()` before
+swap to measure full Mali completion:
+
+| Frame | CPU total (`--gpu off`, draw + ~17.5 ms present) | GPU async swap (`--gpu on`) | GPU finished (`--gpu on --gpu-finish`) |
+| --- | ---: | ---: | ---: |
+| First frame | ~128 (`110.2` draw) | 202.1 (incl. `104.4` start) | 243.6 (incl. `102.1` start) |
+| Dock with inputs | ~210 (`192.4` draw) | 95.5 | 130.3 |
+| Second page, each step | ~20 to 44 (`2.8`–`26.6` draw) | 13.1 to 54.3 | 42.2 to 67.5 |
+| Apps grid, first draw | ~183 (`165.2` draw) | 71.6 | 153.5 |
+| Apps grid, focus move | ~39 to 71 (`21.2`–`54.0` draw) | 20.1 to 22.9 | 95.0 to 104.3 |
+| Average per changed frame | ~65.7 (`48.1` + `17.5`) | 52.9 | 99.6 |
+
+What changed compared to the earlier direct design (`fmtv-20261201T062331Z` et al.):
+
+- **Uploads and draw calls:** cumulative texture upload across the navigation
+  trial fell from about 400 ms to 59–69 ms; draw calls fell to 2.2–2.9 per
+  frame (`submit_avg` 0.50–0.53 ms, `swap_avg` 0.39–0.60 ms).
+- **Suspend/resume and `glProgramBinary`:** both `--source-trial` (HDMI3 switch
+  and Home return) and `--plex-trial` (full DirectFB/EGL teardown, Plex browser
+  handoff, exit, and reopen) succeeded cleanly. Reopen `start` time dropped
+  from `87.96 ms` to `2.68 ms` (`--source-trial`) and from `96.12 ms` to
+  `6.52 ms` (`--plex-trial`), confirming Mali accepts the cached program binary
+  and skips shader recompilation.
+- **Big redraws vs small focus moves (`--gpu-finish`):** on full-screen transitions
+  (dock with inputs, Apps grid first draw), the GPU is now faster than the CPU
+  even when waiting for `glFinish()`. On small focus moves, `eglSwapBuffers`
+  returns to the UI thread in 20–23 ms, while Mali takes roughly 75–80 ms to
+  finish rasterizing a full 1920x1080 frame (`95–104 ms` with `glFinish()`),
+  versus ~39–71 ms for CPU dirty-rect redraw + copy/flip. Because Mali's window
+  surface has `swap=destroyed` and no `EGL_EXT_buffer_age`, every changed frame
+  redraws all 1080p pixels; the main remaining GPU cost is full-screen fragment
+  work on the unified shader.
+- **Picture parity:** comparing the 1920x1080 PNG captures from `--gpu on`
+  (`T003654Z`) against `--gpu off` (`T004000Z`) shows at most 2 levels per
+  channel outside the clock on the dock (`gt2 = 0` pixels) and at most 2 levels
+  per channel across all 2,073,600 pixels of the Apps grid (`gt2 = 0` pixels).
+  The `--gpu on` and `--gpu-finish` Apps captures are bit-for-bit identical.
+
+Still not exercised on the TV:
+
+- The forced GPU-failure path (`gpu=failed` -> exit 126 -> supervisor stock
+  restore) was verified in host tests (`test_fmtv_gl_raster.py`,
+  `plex-takeover.test.cjs`), not injected on the TV.
+- Rapid physical-remote key repeat (back-pressure if keys arrive faster than
+  Mali's ~75–80 ms full-screen Apps-grid raster time) and full-screen animated
+  photos.
+
+

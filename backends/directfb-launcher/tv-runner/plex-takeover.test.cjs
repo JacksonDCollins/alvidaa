@@ -80,8 +80,9 @@ for(const mode of ['callback-throw','malformed','forced','missing-release','hang
  assert.ok(f.kills.includes('SIGKILL'));assert.ok(!f.kills.includes('SIGTERM'));
 });
 
-test('gpu=off and gpu=direct reach the UI child environment only, and renderer lines are reported',()=>{
-  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:\{\.\.\.\(data\.gpu==='off'\|\|data\.gpu==='direct'\?\{\.\.\.env,ALVIDAA_GPU:data\.gpu==='off'\?'0':'direct'\}:env\),/);
+test('the renderer choice reaches the UI child environment only (GPU unless gpu=off), and renderer lines are reported',()=>{
+  assert.match(source,/cp\.spawn\(file,[^\n]*\{env:\{\.\.\.env,ALVIDAA_GPU:data\.gpu==='off'\?'0':'1',/);
+  assert.match(source,/\/gpu=failed\/\.test\(line\)/);
   assert.match(source,/ALVIDAA_GPU_SWAP_INTERVAL:String\(data\.gpuSwapInterval\)/);
   assert.match(source,/ALVIDAA_GPU_FINISH:'1'/);
   assert.equal((source.match(/ALVIDAA_GPU/g)||[]).length,3);

@@ -183,17 +183,12 @@ struct fmtv_raster {
  uint64_t cpu_present_sum_ns, cpu_present_max_ns;
 
 #ifdef ALVIDAA_FMTV_GL
- struct fmtv_gl *gl;
- int gl_disabled;
- unsigned gl_fallbacks;
- void *window;  /* direct presentation target; while set, GPU frames skip pixels */
- int on_window; /* the window shows the latest drawn frame */
- unsigned direct_frames;
- int buffer_age; /* as reported before the last composite */
- uint64_t present_sum_ns, present_max_ns, scene_sum_ns;
-#ifdef FMTV_RASTER_TEST
- int gl_fail_next;
-#endif
+ struct fmtv_gl *gl; /* NULL only when ALVIDAA_GPU=0 asked for the CPU, or after gl_failed */
+ int gl_failed;      /* the GPU failed: every later draw fails, nothing falls back to the CPU */
+ void *window;       /* the IDirectFBSurface GPU frames are swapped onto */
+ int on_window;      /* the window shows the latest drawn frame */
+ unsigned window_frames;
+ uint64_t scene_sum_ns;
 #endif
 
  uint32_t pixels[WIDTH * HEIGHT];
@@ -233,21 +228,10 @@ void fmtv_raster_gl_test_stats(const struct fmtv_raster *r, struct fmtv_gl_stats
  memset(out, 0, sizeof *out);
  if (!r) return;
  if (r->gl) fmtv_gl_get_stats(r->gl, out);
- out->fallbacks = r->gl_fallbacks;
 }
 
-void fmtv_raster_gl_test_fail_next(struct fmtv_raster *r) {
- if (!r) return;
- r->gl_fail_next = 1;
- if (r->gl) fmtv_gl_test_arm_fail(r->gl);
-}
-
-void fmtv_raster_gl_test_fail_direct(struct fmtv_raster *r, int where) {
- if (r && r->gl) fmtv_gl_test_fail_direct(r->gl, where);
-}
-
-int fmtv_raster_gl_test_read_window(struct fmtv_raster *r, uint32_t *out) {
- return r && r->gl ? fmtv_gl_test_read_window(r->gl, out) : -1;
+void fmtv_raster_gl_test_fail(struct fmtv_raster *r, int where) {
+ if (r && r->gl) fmtv_gl_test_fail(r->gl, where);
 }
 #endif
 #endif
@@ -484,65 +468,61 @@ static uint64_t hash_shape_key(uint32_t size, uint32_t weight, const char *lang,
 /* ---- Diagnostics (stderr, a few lines per run, never per frame) ---- */
 
 #ifdef ALVIDAA_FMTV_GL
-/* Process-wide: after any direct-presentation failure every later raster stays on the CPU. */
-static int g_direct_failed;
-static int g_direct_reported;
+/* Once per process: the raster is reopened on every return to the launcher. */
+static int g_window_reported;
 #endif
 
+/* The renderer line: printed once when the renderer is known, and again if the GPU fails. */
 static void gpu_report(struct fmtv_raster *r, int ok) {
+ if (r->gpu_state == 2 || (ok && r->gpu_state == 1)) return;
 #ifdef ALVIDAA_FMTV_GL
+ if (!r->gl && !r->gl_failed) {
+  fprintf(stderr, "fmtv-raster: gpu=disabled renderer=cpu\n");
+  r->gpu_state = 2;
+  return;
+ }
  int major = 0, minor = 0;
  unsigned platform = 0, err = 0;
  const char *step = "none";
- if (r->gl) fmtv_gl_info(r->gl, &major, &minor, &platform, &step, &err);
- const char *present = r->window ? "direct" : "readback";
- if (ok && r->gpu_state == 0) {
-  fprintf(stderr, "fmtv-raster: gpu=active gl=%d.%d platform=0x%x present=%s\n", major, minor, platform, present);
+ fmtv_gl_info(r->gl, &major, &minor, &platform, &step, &err);
+ if (ok) {
+  fprintf(stderr, "fmtv-raster: gpu=active gl=%d.%d platform=0x%x present=window\n", major, minor, platform);
   r->gpu_state = 1;
- } else if (!ok && r->gpu_state != 2) {
-  if (r->gpu_state == 0 && fmtv_gl_env_disabled()) fprintf(stderr, "fmtv-raster: gpu=disabled\n");
-  else if (!r->gl && g_direct_failed) fprintf(stderr, "fmtv-raster: gpu=off reason=earlier-direct-failure\n");
-  else fprintf(stderr, "fmtv-raster: gpu=%s step=%s err=0x%x present=%s\n", r->gpu_state ? "fallback" : "unavailable",
-               !r->gl ? "create" : strcmp(step, "ok") ? step : "draw", err, present);
+ } else {
+  fprintf(stderr, "fmtv-raster: gpu=failed step=%s err=0x%x renderer=none\n", step, err);
   r->gpu_state = 2;
  }
 #else
  (void)ok;
- if (r->gpu_state == 0) fprintf(stderr, "fmtv-raster: gpu=not-built\n");
+ fprintf(stderr, "fmtv-raster: gpu=not-built renderer=cpu\n");
  r->gpu_state = 2;
 #endif
 }
 
 static void timing_report(const struct fmtv_raster *r) {
  if (!r->frames) return;
- char direct[96] = "", cpu[96] = "";
+ char cpu[96] = "";
  if (r->cpu_present_frames)
   snprintf(cpu, sizeof cpu, " cpu_present_n=%u cpu_present_avg_ms=%.2f cpu_present_max_ms=%.2f", r->cpu_present_frames,
            (double)r->cpu_present_sum_ns / r->cpu_present_frames / 1e6, (double)r->cpu_present_max_ns / 1e6);
-#ifdef ALVIDAA_FMTV_GL
- /* present_* is the FBO-to-window composite plus eglSwapBuffers, already inside avg/max_ms. */
- if (r->direct_frames)
-  snprintf(direct, sizeof direct, " direct_frames=%u present_avg_ms=%.2f present_max_ms=%.2f age=%d",
-           r->direct_frames, (double)r->present_sum_ns / r->direct_frames / 1e6, (double)r->present_max_ns / 1e6,
-           r->buffer_age);
-#endif
- fprintf(stderr, "fmtv-raster: frames=%u gpu_frames=%u first_ms=%.2f avg_ms=%.2f max_ms=%.2f%s%s\n",
+ fprintf(stderr, "fmtv-raster: frames=%u gpu_frames=%u first_ms=%.2f avg_ms=%.2f max_ms=%.2f%s\n",
          r->frames, r->gpu_frames, (double)r->first_ns / 1e6,
-         (double)r->sum_ns / r->frames / 1e6, (double)r->max_ns / 1e6, direct, cpu);
+         (double)r->sum_ns / r->frames / 1e6, (double)r->max_ns / 1e6, cpu);
 #ifdef ALVIDAA_FMTV_GL
- /* Direct split. Times are ms: start/upload/decode cumulative; scene (excludes start, upload and
-  * decode), pass, swap per direct frame; finish only with ALVIDAA_GPU_FINISH=1 (else scene and pass are
-  * CPU submit time and swap absorbs the GPU wait). interval -1 unset, -2 refused; cfg is the config's min-max. */
+ /* GPU split in ms: start (context, program, window surface), upload and decode (callbacks and
+  * premultiplying) are cumulative; record (CPU building the frame), submit (vertex upload and
+  * draw calls), swap and draws are per frame. finish=1 (ALVIDAA_GPU_FINISH) waits for the GPU
+  * before the swap; otherwise the swap absorbs the GPU wait. interval -1 unset, -2 refused. */
  struct fmtv_gl_timing t;
- if (r->gl && r->direct_frames) {
+ if (r->gl && r->window_frames) {
   fmtv_gl_get_timing(r->gl, &t);
-  uint64_t own = t.start_ns + t.upload_ns + t.decode_ns;
-  uint64_t scene = r->scene_sum_ns + t.finish_ns;
-  double n = r->direct_frames;
-  fprintf(stderr, "fmtv-raster: gpu_ms start=%.2f upload=%.2f upload_first=%.2f decode=%.2f scene_avg=%.2f pass_avg=%.2f "
-          "swap_avg=%.2f swap_max=%.2f finish=%d interval=%d cfg=%d-%d\n", (double)t.start_ns / 1e6, (double)t.upload_ns / 1e6,
-          (double)t.upload_first_ns / 1e6, (double)t.decode_ns / 1e6, (scene > own ? (double)(scene - own) : 0) / n / 1e6,
-          (double)t.pass_ns / n / 1e6, (double)t.swap_ns / n / 1e6, (double)t.swap_max_ns / 1e6, t.finish, t.interval,
+  uint64_t own = t.start_ns + t.upload_ns + t.decode_ns + t.submit_ns + t.swap_ns + t.finish_ns;
+  double n = r->window_frames;
+  fprintf(stderr, "fmtv-raster: gpu_ms start=%.2f upload=%.2f upload_first=%.2f decode=%.2f record_avg=%.2f submit_avg=%.2f "
+          "swap_avg=%.2f swap_max=%.2f draws_avg=%.1f finish=%d interval=%d cfg=%d-%d\n", (double)t.start_ns / 1e6,
+          (double)t.upload_ns / 1e6, (double)t.upload_first_ns / 1e6, (double)t.decode_ns / 1e6,
+          (r->scene_sum_ns > own ? (double)(r->scene_sum_ns - own) : 0) / n / 1e6, (double)t.submit_ns / n / 1e6,
+          (double)t.swap_ns / n / 1e6, (double)t.swap_max_ns / 1e6, (double)t.draw_calls / n, t.finish, t.interval,
           t.min_swap, t.max_swap);
  }
 #endif
@@ -560,12 +540,12 @@ static uint64_t now_ns(void) {
 static int gl_load_fra1_cb(void *ctx, const char *name, int is_photo,
                            const struct fmtv_gl_photo_sig *psig,
                            uint32_t *sw_out, uint32_t *sh_out,
-                           int *opaque_out, uint32_t **pixels_out);
+                           void **buffer_out, unsigned char **pixels_out);
 static int gl_render_glyph_cb(void *ctx, uint8_t font, uint32_t size,
                               uint32_t weight, uint32_t glyph_id,
                               int16_t *left_out, int16_t *top_out,
                               uint16_t *width_out, uint16_t *rows_out,
-                              uint8_t **alpha_out);
+                              const uint8_t **alpha_out, int *pitch_out);
 #endif
 
 struct fmtv_raster *fmtv_raster_open_fd(int assets) {
@@ -632,8 +612,15 @@ struct fmtv_raster *fmtv_raster_open_fd(int assets) {
   for (unsigned i = 0; i < r->count; i++) {
    if (r->axes[i]) axes_mask |= (1u << i);
   }
-  r->gl = g_direct_failed ? NULL : fmtv_gl_create(r, axes_mask, gl_load_fra1_cb, gl_render_glyph_cb);
-  if (!r->gl) r->gl_disabled = 1;
+  /* The GPU unless ALVIDAA_GPU=0 asks for the CPU; there is no fallback between them. */
+  if (!fmtv_gl_env_disabled()) {
+   r->gl = fmtv_gl_create(r, axes_mask, gl_load_fra1_cb, gl_render_glyph_cb);
+   if (!r->gl) goto fail;
+#ifdef FMTV_RASTER_TEST
+   /* Tests compare GPU frames with the CPU renderer through pixels. */
+   if (!getenv("FMTV_TEST_NO_CAPTURE")) fmtv_gl_test_capture(r->gl, r->pixels);
+#endif
+  }
  }
 #endif
  return r;
@@ -698,24 +685,23 @@ void fmtv_raster_close(struct fmtv_raster *r) {
 }
 
 #ifdef ALVIDAA_FMTV_GL
-/* Drops the GPU backend (window surface first) for the CPU path; the caller redraws in full. */
-static void gl_fall_back(struct fmtv_raster *r) {
+/* The GPU failed: report the step and error, release the window surface and context now (on the
+ * drawing thread, before the caller can release the DirectFB surface) and fail every later draw. */
+static void gl_fail(struct fmtv_raster *r) {
  gpu_report(r, 0);
- if (r->window) g_direct_failed = 1;
- r->window = NULL;
- r->on_window = 0;
  fmtv_gl_destroy(r->gl);
  r->gl = NULL;
- r->gl_disabled = 1;
- r->gl_fallbacks++;
+ r->gl_failed = 1;
+ r->window = NULL;
+ r->on_window = 0;
 }
 #endif
 
 void fmtv_raster_attach_window(struct fmtv_raster *r, void *window) {
 #ifdef ALVIDAA_FMTV_GL
- if (!r || !window || window == r->window) return;
+ if (!r || !window || window == r->window || !r->gl) return;
  fmtv_raster_detach_window(r);
- if (!r->gl || r->gl_disabled || !fmtv_gl_env_direct()) return;
+ if (!r->gl) return;
  r->window = window; /* the EGL surface is created by the next draw, on the drawing thread */
  r->has_prev = 0;
 #else
@@ -734,8 +720,8 @@ void fmtv_raster_note_present(struct fmtv_raster *r, uint64_t ns) {
 void fmtv_raster_detach_window(struct fmtv_raster *r) {
 #ifdef ALVIDAA_FMTV_GL
  if (!r || !r->window) return;
- r->has_prev = 0; /* pixels never received the direct frames */
- if (r->gl && fmtv_gl_detach_window(r->gl) < 0) gl_fall_back(r);
+ r->has_prev = 0; /* the next window starts with nothing on it */
+ if (r->gl && fmtv_gl_detach_window(r->gl) < 0) gl_fail(r);
  r->window = NULL;
  r->on_window = 0;
 #else
@@ -1585,14 +1571,15 @@ static void clear_rect_black(struct fmtv_raster *r, int dx0, int dy0, int dx1, i
 }
 
 #ifdef ALVIDAA_FMTV_GL
+/* Hands the GPU the file buffer itself: FRA1 pixels are BGRA bytes, uploaded as they are. */
 static int gl_load_fra1_cb(void *ctx, const char *name, int is_photo,
                            const struct fmtv_gl_photo_sig *psig,
                            uint32_t *sw_out, uint32_t *sh_out,
-                           int *opaque_out, uint32_t **pixels_out) {
+                           void **buffer_out, unsigned char **pixels_out) {
  struct fmtv_raster *r = (struct fmtv_raster *)ctx;
  *sw_out = 0;
  *sh_out = 0;
- *opaque_out = 0;
+ *buffer_out = NULL;
  *pixels_out = NULL;
  if (is_photo && (!psig || !psig->valid)) return 0;
 
@@ -1609,38 +1596,26 @@ static int gl_load_fra1_cb(void *ctx, const char *name, int is_photo,
   free(bytes);
   return -1;
  }
- size_t count = (size_t)sw * (size_t)sh;
- uint32_t *pixels = malloc(count * sizeof(uint32_t));
- if (!pixels) {
-  free(bytes);
-  return -1;
- }
- int opaque = 1;
- const unsigned char *src = bytes + 12;
- for (size_t i = 0; i < count; i++) {
-  uint32_t px = word(src + i * 4);
-  pixels[i] = px;
-  if ((px >> 24) != 255) opaque = 0;
- }
- free(bytes);
  *sw_out = sw;
  *sh_out = sh;
- *opaque_out = opaque;
- *pixels_out = pixels;
+ *buffer_out = bytes;
+ *pixels_out = bytes + 12;
  return 1;
 }
 
+/* Points the GPU at FreeType's bitmap; it copies it before the next glyph is rendered. */
 static int gl_render_glyph_cb(void *ctx, uint8_t font, uint32_t size,
                               uint32_t weight, uint32_t glyph_id,
                               int16_t *left_out, int16_t *top_out,
                               uint16_t *width_out, uint16_t *rows_out,
-                              uint8_t **alpha_out) {
+                              const uint8_t **alpha_out, int *pitch_out) {
  struct fmtv_raster *r = (struct fmtv_raster *)ctx;
  *left_out = 0;
  *top_out = 0;
  *width_out = 0;
  *rows_out = 0;
  *alpha_out = NULL;
+ *pitch_out = 0;
  if (ensure_face_state(r, font, size, weight) < 0) return -1;
  FT_Face face = r->fonts[font];
  if (FT_Load_Glyph(face, glyph_id, FT_LOAD_DEFAULT) ||
@@ -1648,23 +1623,12 @@ static int gl_render_glyph_cb(void *ctx, uint8_t font, uint32_t size,
  FT_GlyphSlot glyph = face->glyph;
  FT_Bitmap *bitmap = &glyph->bitmap;
  if (bitmap->pixel_mode != FT_PIXEL_MODE_GRAY && bitmap->rows) return -1;
-
- size_t pbytes = (size_t)bitmap->width * (size_t)bitmap->rows;
- uint8_t *alpha = NULL;
- if (pbytes) {
-  alpha = malloc(pbytes);
-  if (!alpha) return -1;
-  for (unsigned row = 0; row < bitmap->rows; row++) {
-   memcpy(alpha + (size_t)row * bitmap->width,
-          bitmap->buffer + (ptrdiff_t)row * bitmap->pitch,
-          bitmap->width);
-  }
- }
  *left_out = (int16_t)glyph->bitmap_left;
  *top_out = (int16_t)glyph->bitmap_top;
  *width_out = (uint16_t)bitmap->width;
  *rows_out = (uint16_t)bitmap->rows;
- *alpha_out = alpha;
+ *alpha_out = bitmap->buffer;
+ *pitch_out = bitmap->pitch;
  return 0;
 }
 
@@ -1683,127 +1647,99 @@ static void to_gl_psig(const struct photo_sig *src, struct fmtv_gl_photo_sig *ds
  }
 }
 
-static int draw_scene_gl(struct fmtv_raster *r, const struct dirty_list *dl, size_t curr_n) {
+/* One full-scene GPU frame swapped onto the attached window. -1: invalid content, -2: GPU failure. */
+static int draw_scene_gl(struct fmtv_raster *r, size_t curr_n) {
  if (r->window) {
   if (fmtv_gl_attach_window(r->gl, r->window) < 0) return -2;
   struct fmtv_gl_window_info wi;
-  if (!g_direct_reported && fmtv_gl_window_info(r->gl, &wi)) {
+  if (!g_window_reported && fmtv_gl_window_info(r->gl, &wi)) {
    char swap[16];
    if (wi.swap_behavior == 0x3094) snprintf(swap, sizeof swap, "preserved");
    else if (wi.swap_behavior == 0x3095) snprintf(swap, sizeof swap, "destroyed");
    else snprintf(swap, sizeof swap, "0x%x", (unsigned)wi.swap_behavior);
-   fprintf(stderr, "fmtv-raster: direct config=0x%x rgba=%d/%d/%d/%d surface_type=0x%x swap=%s buffer_age=%s "
-           "redraw=partial-fbo composite=full\n", (unsigned)wi.config_id, wi.red, wi.green, wi.blue, wi.alpha,
+   fprintf(stderr, "fmtv-raster: window config=0x%x rgba=%d/%d/%d/%d surface_type=0x%x swap=%s buffer_age=%s "
+           "redraw=full\n", (unsigned)wi.config_id, wi.red, wi.green, wi.blue, wi.alpha,
            (unsigned)wi.surface_type, swap, wi.buffer_age_ext ? "ext" : "none");
-   g_direct_reported = 1;
+   g_window_reported = 1;
   }
  }
- int rc = fmtv_gl_begin_frame(r->gl, dl->full);
+ int rc = fmtv_gl_begin_frame(r->gl); /* fails with step=no-window when nothing is attached */
  if (rc < 0) return rc;
-#ifdef FMTV_RASTER_TEST
- if (r->gl_fail_next) {
-  r->gl_fail_next = 0;
-  fmtv_gl_test_arm_fail(r->gl);
- }
-#endif
 
- for (int k = 0; k < dl->count; k++) {
-  int dx0 = dl->rects[k].x0, dy0 = dl->rects[k].y0, dx1 = dl->rects[k].x1, dy1 = dl->rects[k].y1;
-  size_t start_idx = 0;
-  int need_clear = dl->full ? 0 : 1;
-
-  for (size_t s = 0; s < curr_n; s++) {
-   const struct scene_cmd *cmd = &r->curr_cmds[s];
-   int covers = ((int)cmd->x <= dx0 && (int)(cmd->x + cmd->w) >= dx1 &&
-                 (int)cmd->y <= dy0 && (int)(cmd->y + cmd->h) >= dy1);
-   if (cmd->op == 1 || cmd->op == 8) {
-    if (covers && cmd->style == 0 && (cmd->c >> 24) == 255) {
-     uint32_t bottom = (cmd->op == 8) ? word(r->curr_bytes + cmd->offset + 32) : cmd->c;
-     if ((bottom >> 24) == 255) {
-      start_idx = s;
-      need_clear = 0;
-     }
-    }
-    continue;
-   }
-   break;
-  }
-
-  rc = fmtv_gl_begin_rect(r->gl, dx0, dy0, dx1, dy1, need_clear);
-  if (rc < 0) return rc;
-
-  for (size_t s = start_idx; s < curr_n; s++) {
-   const struct scene_cmd *cmd = &r->curr_cmds[s];
-   if ((int)cmd->x >= dx1 || (int)(cmd->x + cmd->w) <= dx0 ||
-       (int)cmd->y >= dy1 || (int)(cmd->y + cmd->h) <= dy0) continue;
-   const unsigned char *payload = r->curr_bytes + cmd->offset + 32;
-   if (cmd->op == 1 || cmd->op == 8) {
-    uint32_t bottom = (cmd->op == 8) ? word(payload) : cmd->c;
-    rc = fmtv_gl_draw_rect(r->gl, (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
-                           cmd->c, (int)cmd->style, bottom);
-    if (rc < 0) return rc;
-   } else if (cmd->op == 2 || cmd->op == 6 || cmd->op == 7) {
-    unsigned weight = (cmd->style >> 16) ? (cmd->style >> 16) : 400;
-    unsigned size = cmd->style & 65535;
-    struct shape_entry fb_shape;
-    fb_shape.glyphs = NULL;
-    const struct shaped_glyph *glyphs = cmd->temp_glyphs;
-    uint32_t gcount = cmd->temp_count;
-    int gextent = cmd->temp_extent;
-    if (!glyphs && cmd->n > 0) {
-     const struct shape_entry *se = get_shape(r, payload, cmd->n, size, weight, cmd->lang, &fb_shape);
-     if (!se) return -1;
-     glyphs = se->glyphs;
-     gcount = se->count;
-     gextent = se->extent;
-    }
-    if (gcount > 0) {
-     struct fmtv_gl_shaped_glyph sbuf[128];
-     struct fmtv_gl_shaped_glyph *gbuf = sbuf;
-     if (gcount > 128u) {
-      gbuf = malloc((size_t)gcount * sizeof *gbuf);
-      if (!gbuf) {
-       free(fb_shape.glyphs);
-       return -1;
-      }
-     }
-     for (uint32_t gi = 0; gi < gcount; gi++) {
-      gbuf[gi].font = glyphs[gi].font;
-      gbuf[gi].glyph_id = glyphs[gi].glyph_id;
-      gbuf[gi].rel_pen = glyphs[gi].rel_pen;
-      gbuf[gi].rel_baseline = glyphs[gi].rel_baseline;
-      gbuf[gi].x_off = glyphs[gi].x_off;
-      gbuf[gi].y_off = glyphs[gi].y_off;
-     }
-     rc = fmtv_gl_draw_text(r->gl, gbuf, gcount, gextent,
-                            (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
-                            cmd->c, size, weight, cmd->op >= 6, cmd->op == 7,
-                            dx0, dy0, dx1, dy1);
-     if (gbuf != sbuf) free(gbuf);
-    }
-    free(fb_shape.glyphs);
-    if (rc < 0) return rc;
-   } else if (cmd->op == 3 || cmd->op == 5) {
-    if (!asset_key(payload, cmd->n)) return -1;
-    char name[90];
-    memcpy(name, payload, cmd->n);
-    memcpy(name + cmd->n, ".rgba", 6);
-    struct fmtv_gl_photo_sig gsig;
-    if (cmd->is_photo) to_gl_psig(&cmd->psig, &gsig);
-    rc = fmtv_gl_draw_image(r->gl, name, cmd->is_photo,
-                            cmd->is_photo ? &gsig : NULL,
-                            (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
-                            cmd->c, cmd->style, cmd->op == 5);
-    if (rc < 0) return rc;
-   }
+ /* Start at the last opaque full-screen rectangle: nothing drawn before it can show. */
+ size_t start_idx = 0;
+ for (size_t s = 0; s < curr_n; s++) {
+  const struct scene_cmd *cmd = &r->curr_cmds[s];
+  if (cmd->op != 1 && cmd->op != 8) break;
+  if (cmd->x == 0 && cmd->y == 0 && cmd->w == WIDTH && cmd->h == HEIGHT && cmd->style == 0 && (cmd->c >> 24) == 255) {
+   uint32_t bottom = (cmd->op == 8) ? word(r->curr_bytes + cmd->offset + 32) : cmd->c;
+   if ((bottom >> 24) == 255) start_idx = s;
   }
  }
 
- struct fmtv_gl_rect grects[MAX_DIRTY_RECTS];
- for (int k = 0; k < dl->count; k++) {
-  grects[k] = (struct fmtv_gl_rect){dl->rects[k].x0, dl->rects[k].y0, dl->rects[k].x1, dl->rects[k].y1};
+ for (size_t s = start_idx; s < curr_n; s++) {
+  const struct scene_cmd *cmd = &r->curr_cmds[s];
+  const unsigned char *payload = r->curr_bytes + cmd->offset + 32;
+  if (cmd->op == 1 || cmd->op == 8) {
+   uint32_t bottom = (cmd->op == 8) ? word(payload) : cmd->c;
+   rc = fmtv_gl_draw_rect(r->gl, (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                          cmd->c, (int)cmd->style, bottom);
+   if (rc < 0) return rc;
+  } else if (cmd->op == 2 || cmd->op == 6 || cmd->op == 7) {
+   unsigned weight = (cmd->style >> 16) ? (cmd->style >> 16) : 400;
+   unsigned size = cmd->style & 65535;
+   struct shape_entry fb_shape;
+   fb_shape.glyphs = NULL;
+   const struct shaped_glyph *glyphs = cmd->temp_glyphs;
+   uint32_t gcount = cmd->temp_count;
+   int gextent = cmd->temp_extent;
+   if (!glyphs && cmd->n > 0) {
+    const struct shape_entry *se = get_shape(r, payload, cmd->n, size, weight, cmd->lang, &fb_shape);
+    if (!se) return -1;
+    glyphs = se->glyphs;
+    gcount = se->count;
+    gextent = se->extent;
+   }
+   if (gcount > 0) {
+    struct fmtv_gl_shaped_glyph sbuf[128];
+    struct fmtv_gl_shaped_glyph *gbuf = sbuf;
+    if (gcount > 128u) {
+     gbuf = malloc((size_t)gcount * sizeof *gbuf);
+     if (!gbuf) {
+      free(fb_shape.glyphs);
+      return -1;
+     }
+    }
+    for (uint32_t gi = 0; gi < gcount; gi++) {
+     gbuf[gi].font = glyphs[gi].font;
+     gbuf[gi].glyph_id = glyphs[gi].glyph_id;
+     gbuf[gi].rel_pen = glyphs[gi].rel_pen;
+     gbuf[gi].rel_baseline = glyphs[gi].rel_baseline;
+     gbuf[gi].x_off = glyphs[gi].x_off;
+     gbuf[gi].y_off = glyphs[gi].y_off;
+    }
+    rc = fmtv_gl_draw_text(r->gl, gbuf, gcount, gextent,
+                           (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                           cmd->c, size, weight, cmd->op >= 6, cmd->op == 7);
+    if (gbuf != sbuf) free(gbuf);
+   }
+   free(fb_shape.glyphs);
+   if (rc < 0) return rc;
+  } else if (cmd->op == 3 || cmd->op == 5) {
+   if (!asset_key(payload, cmd->n)) return -1;
+   char name[90];
+   memcpy(name, payload, cmd->n);
+   memcpy(name + cmd->n, ".rgba", 6);
+   struct fmtv_gl_photo_sig gsig;
+   if (cmd->is_photo) to_gl_psig(&cmd->psig, &gsig);
+   rc = fmtv_gl_draw_image(r->gl, name, cmd->is_photo,
+                           cmd->is_photo ? &gsig : NULL,
+                           (int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
+                           cmd->c, cmd->style, cmd->op == 5);
+   if (rc < 0) return rc;
+  }
  }
- return fmtv_gl_end_frame(r->gl, grects, dl->count, dl->full, r->window ? NULL : r->pixels);
+ return fmtv_gl_end_frame(r->gl);
 }
 #endif
 
@@ -2047,44 +1983,25 @@ static int raster_draw(struct fmtv_raster *r, const unsigned char *data, size_t 
  r->drew = 1;
 
 #ifdef ALVIDAA_FMTV_GL
- r->on_window = 0;
- if (r->gl && !r->gl_disabled) {
+ /* GPU: a full redraw swapped onto the window. A GPU failure fails this and every later draw. */
+ if (r->gl || r->gl_failed) {
+  r->on_window = 0;
   uint64_t scene_t0 = now_ns();
-  int gl_rc = draw_scene_gl(r, &dl, curr_n);
-  uint64_t scene_dt = now_ns() - scene_t0;
-  if (gl_rc == -1) {
+  int gl_rc = r->gl ? draw_scene_gl(r, curr_n) : -2;
+  if (gl_rc == -2 && r->gl) gl_fail(r);
+  if (gl_rc < 0) {
    free_temp_shapes(r->curr_cmds, curr_n);
    return -1;
   }
-  if (gl_rc == 0 && r->window) {
-   uint64_t t0 = now_ns();
-   gl_rc = fmtv_gl_present(r->gl);
-   uint64_t dt = now_ns() - t0;
-   if (gl_rc == 0) {
-    struct fmtv_gl_window_info wi;
-    r->buffer_age = fmtv_gl_window_info(r->gl, &wi) ? wi.buffer_age : -1;
-    r->on_window = 1;
-    r->direct_frames++;
-    r->present_sum_ns += dt;
-    r->scene_sum_ns += scene_dt;
-    if (dt > r->present_max_ns) r->present_max_ns = dt;
-   }
-  }
-  if (gl_rc == 0) {
-   gpu_report(r, 1);
-   r->drew_gpu = 1;
-   goto draw_done;
-  }
-  gl_fall_back(r);
-  dl.full = 1;
-  dl.count = 1;
-  dl.rects[0] = (struct rect){0, 0, WIDTH, HEIGHT};
- } else {
-  gpu_report(r, 0);
+  r->scene_sum_ns += now_ns() - scene_t0;
+  r->window_frames++;
+  r->on_window = 1;
+  gpu_report(r, 1);
+  r->drew_gpu = 1;
+  goto draw_done;
  }
-#else
- gpu_report(r, 0);
 #endif
+ gpu_report(r, 0);
 
  for (int k = 0; k < dl.count; k++) {
   int dx0 = dl.rects[k].x0, dy0 = dl.rects[k].y0, dx1 = dl.rects[k].x1, dy1 = dl.rects[k].y1;

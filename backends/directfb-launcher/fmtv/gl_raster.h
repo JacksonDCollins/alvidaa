@@ -29,108 +29,114 @@ struct fmtv_gl_shaped_glyph {
  int32_t y_off;
 };
 
-/* Cumulative CLOCK_MONOTONIC nanoseconds. start: init and window attach (context, FBO, shaders).
- * upload: glTexImage2D/glTexSubImage2D calls only; decode: the image and glyph callbacks.
- * finish_ns is the glFinish wait before the pass, non-zero only with ALVIDAA_GPU_FINISH=1.
+/* Cumulative CLOCK_MONOTONIC nanoseconds. start: context, shaders and window surface.
+ * upload: glTexSubImage2D calls only; decode: the image and glyph callbacks plus premultiplying.
+ * submit: vertex upload and draw calls at the end of each frame; swap: eglSwapBuffers.
+ * finish_ns is the glFinish wait before the swap, non-zero only with ALVIDAA_GPU_FINISH=1.
  * interval: -1 not requested, -2 requested but refused, else the value set. */
 struct fmtv_gl_timing {
- uint64_t start_ns, upload_ns, upload_first_ns, decode_ns, finish_ns, pass_ns, swap_ns, swap_max_ns;
+ uint64_t start_ns, upload_ns, upload_first_ns, decode_ns, finish_ns, submit_ns, swap_ns, swap_max_ns;
+ unsigned draw_calls; /* cumulative over presented frames */
  int finish, interval, min_swap, max_swap;
 };
 
-struct fmtv_gl_rect {
- int x0, y0, x1, y1;
-};
-
-struct fmtv_gl_stats {
- int active;
- unsigned fallbacks;
- unsigned frames_gpu;
- size_t tex_bytes;
- unsigned tex_entries;
- unsigned glyph_entries;
- unsigned atlas_gen;
- unsigned last_draw_calls;
- unsigned last_readback_calls;
- size_t last_readback_bytes;
- int direct;
- unsigned swaps;
-};
-
-/* What the attached EGL window surface reported (direct presentation). */
+/* What the attached EGL window surface reported. */
 struct fmtv_gl_window_info {
  int config_id, red, green, blue, alpha, surface_type;
  int swap_behavior;  /* EGL_SWAP_BEHAVIOR value */
- int buffer_age_ext; /* EGL_EXT_buffer_age advertised */
- int buffer_age;     /* last age queried before a composite; -1 unsupported, -2 query failed */
+ int buffer_age_ext; /* EGL_EXT_buffer_age advertised (unused: every frame is a full redraw) */
 };
 
+/* Image callback: the whole FRA1 file is returned in *buffer_out (caller frees it) and *pixels_out
+ * points at its sw*sh straight-alpha BGRA pixels inside that buffer, which the backend may modify.
+ * Returns 1 loaded, 0 missing, -1 invalid. */
 typedef int (*fmtv_gl_load_fra1_fn)(void *ctx, const char *name, int is_photo,
                                     const struct fmtv_gl_photo_sig *psig,
                                     uint32_t *sw_out, uint32_t *sh_out,
-                                    int *opaque_out, uint32_t **pixels_out);
+                                    void **buffer_out, unsigned char **pixels_out);
 
+/* Glyph callback: *alpha_out points at width x rows coverage bytes with row stride *pitch_out,
+ * owned by the callback and valid until its next call. */
 typedef int (*fmtv_gl_render_glyph_fn)(void *ctx, uint8_t font, uint32_t size,
                                        uint32_t weight, uint32_t glyph_id,
                                        int16_t *left_out, int16_t *top_out,
                                        uint16_t *width_out, uint16_t *rows_out,
-                                       uint8_t **alpha_out);
+                                       const uint8_t **alpha_out, int *pitch_out);
 
 struct fmtv_gl *fmtv_gl_create(void *cb_ctx, unsigned axes_mask,
                                fmtv_gl_load_fra1_fn load_fra1,
                                fmtv_gl_render_glyph_fn render_glyph);
 void fmtv_gl_destroy(struct fmtv_gl *g);
+/* ALVIDAA_GPU=0 asks for the CPU renderer; anything else (or unset) means the GPU. */
 int fmtv_gl_env_disabled(void);
-/* ALVIDAA_GPU=direct: present GPU frames on the caller's window instead of reading them back. */
-int fmtv_gl_env_direct(void);
 /* Returns 1 when the context is live; always fills the last step entered (the failing one on
  * failure) and the EGL or GL error code recorded with it (0 when none). */
 int fmtv_gl_info(const struct fmtv_gl *g, int *major, int *minor, unsigned *platform,
                  const char **step, unsigned *err);
 
-/* Direct presentation. native_window is the vendor EGLNativeWindowType (IDirectFBSurface *).
- * attach creates the EGL window surface and makes it current; detach unbinds and destroys it
- * and must run before the caller releases that surface. present composites the persistent
- * FBO onto the whole back buffer and swaps. -2 means the backend is unusable: destroy it. */
+/* native_window is the vendor EGLNativeWindowType (IDirectFBSurface *). attach creates the
+ * context on first use and the EGL window surface, and makes them current; detach unbinds and
+ * destroys the surface and must run before the caller releases that DirectFB surface.
+ * Every draw entry point returns 0, -1 for invalid content (frame dropped, backend fine) or
+ * -2 when the backend is unusable (destroy it). */
 int fmtv_gl_attach_window(struct fmtv_gl *g, void *native_window);
 int fmtv_gl_detach_window(struct fmtv_gl *g);
-int fmtv_gl_present(struct fmtv_gl *g);
 void fmtv_gl_get_timing(const struct fmtv_gl *g, struct fmtv_gl_timing *out);
 int fmtv_gl_window_info(const struct fmtv_gl *g, struct fmtv_gl_window_info *out);
 
 void fmtv_gl_evict_all_photos(struct fmtv_gl *g);
 void fmtv_gl_evict_photo(struct fmtv_gl *g, const char *name);
 
-int fmtv_gl_begin_frame(struct fmtv_gl *g, int full);
-int fmtv_gl_begin_rect(struct fmtv_gl *g, int dx0, int dy0, int dx1, int dy1, int need_clear);
+/* One frame: begin clears the window's back buffer, the draw calls record quads, end uploads
+ * them, issues the batched draws and swaps. Every frame is a full redraw. */
+int fmtv_gl_begin_frame(struct fmtv_gl *g);
 int fmtv_gl_draw_rect(struct fmtv_gl *g, int x, int y, int w, int h,
                       uint32_t top, int radius, uint32_t bottom);
 int fmtv_gl_draw_text(struct fmtv_gl *g,
                       const struct fmtv_gl_shaped_glyph *glyphs, uint32_t count, int extent,
                       int x, int y, int w, int h, uint32_t color,
                       unsigned size, unsigned weight,
-                      int aligned, int right_align,
-                      int dx0, int dy0, int dx1, int dy1);
+                      int aligned, int right_align);
 int fmtv_gl_draw_image(struct fmtv_gl *g, const char *name, int is_photo,
                        const struct fmtv_gl_photo_sig *psig,
                        int x, int y, int w, int h,
                        uint32_t tint, unsigned style, int animated);
-int fmtv_gl_end_frame(struct fmtv_gl *g, const struct fmtv_gl_rect *rects,
-                      int rect_count, int full, uint32_t *pixels_out);
+int fmtv_gl_end_frame(struct fmtv_gl *g);
 
 #ifdef FMTV_RASTER_TEST
+struct fmtv_gl_stats {
+ int active;
+ int window;
+ unsigned frames_gpu;
+ unsigned swaps;
+ size_t tex_bytes;
+ unsigned tex_entries;
+ unsigned glyph_entries;
+ unsigned atlas_gen;
+ unsigned image_atlas_gen;
+ unsigned last_draw_calls;
+};
+/* Process-wide cumulative CPU-side counts (exact on any driver): draw calls; state calls
+ * (program/VAO/buffer/texture binds, uniforms, enables, pixel store, parameters); clears;
+ * texture uploads (TexSubImage2D/TexImage2D with data) and their bytes; texture allocations
+ * (TexStorage2D, TexImage2D); vertex buffer uploads and bytes; shader compiles; program binaries
+ * loaded; read-backs; prep_ns is CPU time in the image/glyph callbacks plus pixel preparation. */
+struct fmtv_gl_counts {
+ unsigned draw_calls, state_calls, clears, tex_uploads, tex_allocs, buffer_uploads, shader_compiles, program_binaries, readbacks;
+ uint64_t tex_upload_bytes, buffer_upload_bytes, readback_bytes, prep_ns;
+};
+void fmtv_gl_test_counts(struct fmtv_gl_counts *out);
 void fmtv_gl_get_stats(const struct fmtv_gl *g, struct fmtv_gl_stats *out);
-void fmtv_gl_test_arm_fail(struct fmtv_gl *g);
 /* A native_window value that attaches a 1920x1080 pbuffer instead of a window surface. */
 void *fmtv_gl_test_pbuffer_window(void);
-/* where: 1 = fail attach right after the surface exists, 2 = fail present right before the swap. */
-void fmtv_gl_test_fail_direct(struct fmtv_gl *g, int where);
-/* Reads the attached surface back as top-down premultiplied ARGB (raster pixel layout). */
-int fmtv_gl_test_read_window(struct fmtv_gl *g, uint32_t *out);
+/* where: 1 = fail attach right after the surface exists (start-up), 2 = fail the next frame right
+ * before the swap (mid-frame). */
+void fmtv_gl_test_fail(struct fmtv_gl *g, int where);
+/* Test-only read-back: when set, each frame is read from the back buffer into out (top-down
+ * premultiplied ARGB, the raster pixel layout) just before the swap. */
+void fmtv_gl_test_capture(struct fmtv_gl *g, uint32_t *out);
 void fmtv_raster_gl_test_stats(const struct fmtv_raster *r, struct fmtv_gl_stats *out);
-void fmtv_raster_gl_test_fail_next(struct fmtv_raster *r);
-void fmtv_raster_gl_test_fail_direct(struct fmtv_raster *r, int where);
-int fmtv_raster_gl_test_read_window(struct fmtv_raster *r, uint32_t *out);
+void fmtv_raster_gl_test_fail(struct fmtv_raster *r, int where);
 #endif
 
 #endif

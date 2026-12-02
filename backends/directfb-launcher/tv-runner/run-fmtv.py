@@ -32,10 +32,10 @@ parser.add_argument('--settings-target', type=int, help='Settings trial only: ta
 parser.add_argument('--source-trial', action='store_true', help='One bounded native input switch through the Dock tile path, 5 s hold, injected Home return; no app/settings actions')
 parser.add_argument('--source-input', choices=['TV', 'AVS', 'HDMI1', 'HDMI2', 'HDMI3'], help='Source trial only: input to select (default: the model current input; must be in the model input list)')
 parser.add_argument('--journey-trial', action='store_true', help='One native process: current input view, Plex (42) round trip, the same input again, 9Now (1671) round trip; injected Home/owned exits, bounded 150 s')
-parser.add_argument('--gpu', choices=['auto', 'off', 'direct'], default='off', help='Renderer for the UI process: off (default) sets ALVIDAA_GPU=0 (CPU raster, faster on the 55A7KAU); auto tries the GPU with CPU fallback and keeps the mali group; direct sets ALVIDAA_GPU=direct (GPU draws onto the window via an EGL window surface, CPU fallback)')
+parser.add_argument('--gpu', choices=['on', 'off'], default='on', help='Renderer for the UI process: on (default) sets ALVIDAA_GPU=1 (GPU drawing straight onto the window; keeps the mali group; a GPU failure ends the trial, no CPU fallback); off sets ALVIDAA_GPU=0 (CPU renderer)')
 parser.add_argument('--candidate', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-candidate')
-parser.add_argument('--gpu-swap-interval', type=int, choices=range(10), default=None, help='Sets ALVIDAA_GPU_SWAP_INTERVAL for the UI process (eglSwapInterval; unset leaves the driver default). Try 0 with --gpu direct')
-parser.add_argument('--gpu-finish', action='store_true', help='Sets ALVIDAA_GPU_FINISH=1: glFinish around the direct pass so scene/pass/swap times are honest (adds its own delay)')
+parser.add_argument('--gpu-swap-interval', type=int, choices=range(10), default=None, help='Sets ALVIDAA_GPU_SWAP_INTERVAL for the UI process (eglSwapInterval; unset leaves the driver default). Try 0 with the GPU')
+parser.add_argument('--gpu-finish', action='store_true', help='Sets ALVIDAA_GPU_FINISH=1: glFinish before each swap so record/submit/swap times are honest (adds its own delay)')
 parser.add_argument('--baseline-dir', type=Path, default=Path(os.environ.get('ALVIDAA_DIRECTFB_BASELINE', str(ROOT / 'firmware/55a7kau-09.09o/directfb-launcher'))),
                     help='Directory containing private independence-audit-002 and native-baseline-001 JSONs')
 parser.add_argument('--host', default=os.environ.get('TV_HOST', '192.168.0.11'), help='TV IP/host (or set TV_HOST)')

@@ -58,7 +58,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Web apps (Plex, 9Now, 4-step input/app journey) | Verified (TV trials + owner session) |
 | Native apps (YouTube, Netflix, Prime Video) | Verified via TV state trials (panel view + physical Home/Back inside native apps untested) |
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
-| GPU rendering (GLES3, optional direct-to-window presentation, CPU fallback) | Runs on the TV; about level with the CPU for navigation and slower on first draws, so off by default ([finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
+| GPU rendering (GLES3, drawn straight onto the window, the default; CPU only with `ALVIDAA_GPU=0`, no fallback) | Verified on TV (status, navigation with/without `glFinish`, HDMI3 source switch, Plex launch/exit + `glProgramBinary` reopen; <=2/255 capture parity with CPU; faster than CPU on first draws, async swap 20–23 ms / `glFinish` 95–104 ms on Apps focus moves; see [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
 | Boot-time install, hot keys | Not implemented yet |
 
 Related research included in this PR:
@@ -102,15 +102,23 @@ no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
    in `backends/directfb-launcher/fmtv/raster.c` (bit-for-bit parity verified
    on x86_64 with `7.7x–48x` warm frame speedups). Stage 2 adds a GLES3
    backend in `fmtv/gl_raster.c`: it loads the TV's EGL/GLES libraries with
-   `dlopen`, draws into an offscreen framebuffer and reads changed regions
-   back into the same pixel buffer, so DirectFB presentation is unchanged. Any
-   EGL/GL error falls back to the CPU renderer, and `ALVIDAA_GPU=0` turns it
-   off. On the 55A7KAU the CPU stage draws the Apps grid in about 170 ms
-   first time and about 20 ms per focus move (it was about 700 ms per frame).
-   The GPU backend starts and draws correctly there, but is slower than the
-   CPU in every case measured, because of the readback; the faster host
-   numbers came from a software GL driver. A direct window-surface path that
-   skips the readback is the open work (see
+   `dlopen` and draws every frame in full straight into the back buffer of an
+   EGL window surface on the launcher window, then swaps (no offscreen buffer,
+   no readback; unchanged frames skip the swap). It is the default in the
+   native-UI build; `ALVIDAA_GPU=0` selects the CPU renderer. There is no
+   fallback: a GPU failure fails the draw, the UI exits with the failing step
+   and EGL/GL error on stderr, and the trial supervisor restores stock. On the
+   55A7KAU the CPU stage draws the Apps grid in about 170 ms first time and
+   about 20 ms per focus move (it was about 700 ms per frame; add ~17.5 ms
+   present). The earlier GPU designs (offscreen with readback, then offscreen plus a
+   full-screen copy to the window) were no faster than that on the TV. The
+   window-only redesign has now been verified on the 55A7KAU across status,
+   navigation (with and without `glFinish`), HDMI3 source switch, and Plex
+   launch/exit: uploads fell from ~400 ms to 59–69 ms, draw calls averaged
+   2.2–2.9 per frame, `glProgramBinary` dropped reopen startup from ~90 ms to
+   2.7–6.5 ms, and first draws beat CPU even with `glFinish`; the main remaining
+   cost is full-screen 1080p fragment work (~75–80 ms on Mali for an Apps-grid
+   focus move when measured with `glFinish`, vs 20–23 ms async swap; see
    [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)
    and [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
 2. **Replacing the Node (`phoenix`) supervisor** with a tiny C++ root helper

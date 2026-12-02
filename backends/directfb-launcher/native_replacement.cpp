@@ -1119,11 +1119,12 @@ int main(int argc,char** argv) {
         for(unsigned i=0;i<2;++i){struct stat device={};if(lstat(devices[i],&device)||!graphics_device_matches(i,device))return 125;}
     }
     // The Mali driver node is root:mali (3016, 0660); stock hisenseUI holds that group.
-    // Keep it only when the GPU renderer is wanted (ALVIDAA_GPU not "0") and the node matches;
-    // without it eglInitialize fails and the CPU renderer is used (TV trial fmtv-20261201T051511Z).
+    // The GPU renderer is the default: keep it unless the CPU is asked for (ALVIDAA_GPU exactly
+    // "0", the same test as fmtv_gl_env_disabled) and the node matches. Without it eglInitialize
+    // fails (TV trial fmtv-20261201T051511Z) and, with no CPU fallback, the UI exits with the error.
     gid_t groups[3]={graphics_groups[0],graphics_groups[1],3016};size_t group_count=2;
     const char* gpu=getenv("ALVIDAA_GPU");struct stat mali={};
-    if(!check&&!(gpu&&gpu[0]=='0')&&!lstat("/dev/mali0",&mali)&&S_ISCHR(mali.st_mode)&&mali.st_uid==0&&
+    if(!check&&!(gpu&&!strcmp(gpu,"0"))&&!lstat("/dev/mali0",&mali)&&S_ISCHR(mali.st_mode)&&mali.st_uid==0&&
        mali.st_gid==3016&&(mali.st_mode&0060)==0060)group_count=3;
     if(setgroups(check?0:group_count,check?nullptr:groups)||setgid(311)||setuid(311))return 125;
     __user_cap_header_struct cap_header={_LINUX_CAPABILITY_VERSION_3,0};

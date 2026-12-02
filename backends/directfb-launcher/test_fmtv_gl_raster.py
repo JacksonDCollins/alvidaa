@@ -86,6 +86,14 @@ void cpu_fmtv_raster_test_stats(const struct fmtv_raster *r, struct fmtv_raster_
 static const size_t PIXEL_COUNT = 1920u * 1080u;
 static const size_t FRAME_BYTES = PIXEL_COUNT * 4u;
 
+// GPU rasters draw onto a pbuffer standing in for the launcher window; FMTV_RASTER_TEST builds read
+// each frame back into fmtv_raster_pixels() just before the swap, for comparison with the CPU.
+static struct fmtv_raster *gpu_open(int assets) {
+    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    if (r) fmtv_raster_attach_window(r, fmtv_gl_test_pbuffer_window());
+    return r;
+}
+
 struct DiffMetrics {
     int max_diff = 0;
     double mean_abs_diff = 0.0;
@@ -140,10 +148,10 @@ static void assert_parity(const uint32_t *gpu, const uint32_t *cpu,
 static void assert_gpu_active(const struct fmtv_raster *r, const char *label) {
     struct fmtv_gl_stats gst{};
     fmtv_raster_gl_test_stats(r, &gst);
-    if (gst.active != 1 || gst.fallbacks != 0 || gst.frames_gpu == 0) {
+    if (gst.active != 1 || gst.window != 1 || gst.frames_gpu == 0) {
         std::fprintf(stderr,
-                     "GPU INACTIVE [%s]: active=%d fallbacks=%u frames_gpu=%u\n",
-                     label, gst.active, gst.fallbacks, gst.frames_gpu);
+                     "GPU INACTIVE [%s]: active=%d window=%d frames_gpu=%u\n",
+                     label, gst.active, gst.window, gst.frames_gpu);
         std::abort();
     }
 }
@@ -178,7 +186,7 @@ static void check_gpu_vs_fresh_and_cpu(const struct fmtv_raster *r,
     }
 
     if (check_fresh) {
-        struct fmtv_raster *fresh = __real_fmtv_raster_open_fd(assets_fd);
+        struct fmtv_raster *fresh = gpu_open(assets_fd);
         assert(fresh != nullptr);
         if (images_fd >= 0) {
             assert(__real_fmtv_raster_images(fresh, images_fd) == 0);
@@ -234,7 +242,7 @@ static Monitor g_mon;
 
 extern "C" {
 struct fmtv_raster *__wrap_fmtv_raster_open_fd(int assets) {
-    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    struct fmtv_raster *r = gpu_open(assets);
     if (g_mon.wrap_active && r) {
         g_mon.tracked = r;
         g_mon.assets_fd = fcntl(assets, F_DUPFD_CLOEXEC, 3);
@@ -413,7 +421,7 @@ static int run_synthetic_parity(const char *assets_path, const char *images_path
     write_fra1(images, "photo_opaque1to1.rgba", 320, 240, 3, false);
     write_fra1(images, "photo_kenburns.rgba", 640, 480, 11, true);
 
-    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    struct fmtv_raster *r = gpu_open(assets);
     assert(r != nullptr);
     assert(__real_fmtv_raster_images(r, images) == 0);
     struct fmtv_raster *cpu_r = cpu_fmtv_raster_open_fd(assets);
@@ -731,7 +739,7 @@ static int run_invalidation_tests(const char *assets_path, const char *dir1_path
     write_fra1(dir1, "photo_swap.rgba", 200, 150, 2, false);
     write_fra1(dir2, "photo_swap.rgba", 200, 150, 99, false);
 
-    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    struct fmtv_raster *r = gpu_open(assets);
     assert(r != nullptr);
     assert(__real_fmtv_raster_images(r, dir1) == 0);
     struct fmtv_raster *cpu_r = cpu_fmtv_raster_open_fd(assets);
@@ -827,7 +835,7 @@ static int run_gpu_caps_and_atlas(const char *assets_path, const char *images_pa
         write_fra1(images, name, 640, 400, static_cast<uint32_t>(i + 1), false);
     }
 
-    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    struct fmtv_raster *r = gpu_open(assets);
     assert(r != nullptr);
     assert(__real_fmtv_raster_images(r, images) == 0);
     struct fmtv_raster *cpu_r = cpu_fmtv_raster_open_fd(assets);
@@ -838,7 +846,7 @@ static int run_gpu_caps_and_atlas(const char *assets_path, const char *images_pa
     auto check_tex_caps = [&]() {
         struct fmtv_gl_stats gst{};
         fmtv_raster_gl_test_stats(r, &gst);
-        assert(gst.active == 1 && gst.fallbacks == 0);
+        assert(gst.active == 1 );
         assert(gst.tex_entries <= 64u);
         assert(gst.tex_bytes <= 24u * 1024u * 1024u);
         return gst;
@@ -897,7 +905,7 @@ static int run_gpu_caps_and_atlas(const char *assets_path, const char *images_pa
         assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
         struct fmtv_gl_stats gst{};
         fmtv_raster_gl_test_stats(r, &gst);
-        assert(gst.active == 1 && gst.fallbacks == 0);
+        assert(gst.active == 1 );
         assert(gst.glyph_entries <= 2048u);
         observed_gen = gst.atlas_gen;
         if (observed_gen > 0) break;
@@ -926,7 +934,7 @@ static int run_gpu_caps_and_atlas(const char *assets_path, const char *images_pa
     return 0;
 }
 
-static int run_lifecycle_and_fallback(const char *assets_path, const char *images_path,
+static int run_lifecycle_and_failure(const char *assets_path, const char *images_path,
                                       const char *state_path, const char *catalog_json_path) {
     int assets = open(assets_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     int images = open(images_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
@@ -937,7 +945,7 @@ static int run_lifecycle_and_fallback(const char *assets_path, const char *image
 
     // 1. Repeated open/draw/close suspend/resume cycles (5 cycles)
     for (int cycle = 0; cycle < 5; cycle++) {
-        struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+        struct fmtv_raster *r = gpu_open(assets);
         struct fmtv_raster *cpu = cpu_fmtv_raster_open_fd(assets);
         assert(r != nullptr && cpu != nullptr);
         assert(__real_fmtv_raster_images(r, images) == 0);
@@ -961,8 +969,8 @@ static int run_lifecycle_and_fallback(const char *assets_path, const char *image
 
     // 2. Simultaneous dual fmtv_raster instances drawing interleaved frames
     {
-        struct fmtv_raster *r1 = __real_fmtv_raster_open_fd(assets);
-        struct fmtv_raster *r2 = __real_fmtv_raster_open_fd(assets);
+        struct fmtv_raster *r1 = gpu_open(assets);
+        struct fmtv_raster *r2 = gpu_open(assets);
         struct fmtv_raster *c1 = cpu_fmtv_raster_open_fd(assets);
         struct fmtv_raster *c2 = cpu_fmtv_raster_open_fd(assets);
         assert(r1 && r2 && c1 && c2);
@@ -1018,11 +1026,10 @@ static int run_lifecycle_and_fallback(const char *assets_path, const char *image
         cpu_fmtv_raster_close(c2);
     }
 
-    // 3. Mid-frame GL fault injection -> transparent CPU fallback (bit-for-bit CPU match)
+    // 3. Mid-frame GPU fault -> the draw fails, the pixels are untouched, later draws fail too
     {
-        struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
-        struct fmtv_raster *cpu = cpu_fmtv_raster_open_fd(assets);
-        assert(r && cpu);
+        struct fmtv_raster *r = gpu_open(assets);
+        assert(r);
 
         FMTV2Builder b;
         b.rect(0, 0, 1920, 1080, 0xff112233u, 0);
@@ -1030,33 +1037,24 @@ static int run_lifecycle_and_fallback(const char *assets_path, const char *image
         b.text(2, "Before fault", 120, 140, 260, 60, 0xffffffffu, 28, 500);
         b.finish(1);
         assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
-        assert(cpu_fmtv_raster_draw(cpu, b.bytes.data(), b.bytes.size()) == 0);
         assert_gpu_active(r, "pre-fault");
+        std::vector<uint32_t> shown(fmtv_raster_pixels(r), fmtv_raster_pixels(r) + PIXEL_COUNT);
 
-        fmtv_raster_gl_test_fail_next(r);
+        fmtv_raster_gl_test_fail(r, 2);
         b.rect(120, 140, 260, 80, 0xaa22cc88u, 16);
         b.img("icon_netflix", 500, 100, 160, 160, 0, 24);
         b.finish(2);
-
-        assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
-        assert(cpu_fmtv_raster_draw(cpu, b.bytes.data(), b.bytes.size()) == 0);
+        assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == -1);
 
         struct fmtv_gl_stats gst{};
         fmtv_raster_gl_test_stats(r, &gst);
-        assert(gst.fallbacks == 1);
-        assert(gst.active == 0);
-        assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
+        assert(gst.active == 0 && !fmtv_raster_on_window(r));
+        assert(memcmp(fmtv_raster_pixels(r), shown.data(), FRAME_BYTES) == 0);
 
-        // Subsequent draw remains cleanly on CPU
         b.rect(800, 400, 200, 100, 0xffcc4422u, 10);
         b.finish(3);
-        assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
-        assert(cpu_fmtv_raster_draw(cpu, b.bytes.data(), b.bytes.size()) == 0);
-        fmtv_raster_gl_test_stats(r, &gst);
-        assert(gst.fallbacks == 1 && gst.active == 0);
-        assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
-
-        cpu_fmtv_raster_close(cpu);
+        assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == -1);
+        assert(memcmp(fmtv_raster_pixels(r), shown.data(), FRAME_BYTES) == 0);
         __real_fmtv_raster_close(r);
     }
 
@@ -1088,7 +1086,7 @@ static int run_lifecycle_and_fallback(const char *assets_path, const char *image
     close(assets);
     close(images);
     close(state);
-    std::printf("lifecycle_and_fallback passed\n");
+    std::printf("lifecycle_and_failure passed\n");
     return 0;
 }
 
@@ -1102,7 +1100,7 @@ static int run_gpu_disabled(const char *assets_path, const char *images_path,
 
     write_fra1(images, "photo_off.rgba", 320, 240, 17, true);
 
-    struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
+    struct fmtv_raster *r = gpu_open(assets);
     struct fmtv_raster *cpu = cpu_fmtv_raster_open_fd(assets);
     assert(r && cpu);
     assert(__real_fmtv_raster_images(r, images) == 0);
@@ -1120,7 +1118,7 @@ static int run_gpu_disabled(const char *assets_path, const char *images_path,
 
     struct fmtv_gl_stats gst{};
     fmtv_raster_gl_test_stats(r, &gst);
-    assert(gst.active == 0 && gst.frames_gpu == 0 && gst.fallbacks == 0);
+    assert(gst.active == 0 && gst.frames_gpu == 0 );
     assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
 
     cpu_fmtv_raster_close(cpu);
@@ -1153,25 +1151,19 @@ static int run_gpu_disabled(const char *assets_path, const char *images_path,
     return 0;
 }
 
-// Direct presentation against a pbuffer standing in for the DirectFB window surface.
-static void assert_window_parity(struct fmtv_raster *r, struct fmtv_raster *cpu, const char *label) {
-    std::vector<uint32_t> win(PIXEL_COUNT);
-    assert(fmtv_raster_gl_test_read_window(r, win.data()) == 0);
-    assert_parity(win.data(), cpu_fmtv_raster_pixels(cpu), 8, 0.5, 4, label);
-}
-
+// The GPU renderer on a pbuffer standing in for the launcher's DirectFB window.
 static void draw_both(struct fmtv_raster *r, struct fmtv_raster *cpu, const FMTV2Builder &b) {
     assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
     assert(cpu_fmtv_raster_draw(cpu, b.bytes.data(), b.bytes.size()) == 0);
 }
 
-static int run_direct(const char *assets_path, const char *images_path,
+static int run_window(const char *assets_path, const char *images_path,
                       const char *state_path, const char *catalog_json_path) {
     int assets = open(assets_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     int images = open(images_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     int state = open(state_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(assets >= 0 && images >= 0 && state >= 0);
-    write_fra1(images, "photo_direct.rgba", 320, 240, 9, true);
+    write_fra1(images, "photo_window.rgba", 320, 240, 9, true);
     void *window = fmtv_gl_test_pbuffer_window();
 
     struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
@@ -1186,23 +1178,24 @@ static int run_direct(const char *assets_path, const char *images_path,
     b.grad(0, 0, 1920, 1080, 0xff112233u, 0xff221133u, 0);
     b.rect(100, 100, 300, 200, 0xff336699u, 20);
     b.img("icon_netflix", 500, 100, 160, 160, 0, 24);
-    b.anim_photo("photo_direct", 800, 200, 640, 360, 200, 30, 50);
-    b.text(2, "Direct presentation", 120, 600, 900, 60, 0xffffffffu, 36, 600);
+    b.anim_photo("photo_window", 800, 200, 640, 360, 200, 30, 50);
+    b.text(2, "Window presentation", 120, 600, 900, 60, 0xffffffffu, 36, 600);
     b.finish(1);
     draw_both(r, cpu, b);
     struct fmtv_gl_stats gst{};
     fmtv_raster_gl_test_stats(r, &gst);
-    assert(fmtv_raster_on_window(r) && gst.active == 1 && gst.direct == 1 && gst.swaps == 1);
-    assert(gst.last_readback_calls == 0 && gst.last_readback_bytes == 0);
-    assert_window_parity(r, cpu, "direct-first");
+    assert(fmtv_raster_on_window(r) && gst.active == 1 && gst.window == 1 && gst.swaps == 1);
+    // Atlas (icon) then the photo's own texture; the text joins the last batch.
+    assert(gst.last_draw_calls == 2);
+    assert_parity(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), 8, 0.5, 4, "window-first");
 
     // Unchanged scene: no swap, the window still shows the frame.
     b.finish(2);
     draw_both(r, cpu, b);
     fmtv_raster_gl_test_stats(r, &gst);
-    assert(fmtv_raster_on_window(r) && gst.swaps == 1);
+    assert(fmtv_raster_on_window(r) && gst.swaps == 1 && gst.frames_gpu == 1);
 
-    // Small change: partial FBO redraw, full composite.
+    // Small change: still a full redraw and one swap.
     b.rect(120, 140, 260, 80, 0xaa22cc88u, 16);
     b.finish(3);
     draw_both(r, cpu, b);
@@ -1210,31 +1203,23 @@ static int run_direct(const char *assets_path, const char *images_path,
     fmtv_raster_test_stats(r, &rst);
     fmtv_raster_gl_test_stats(r, &gst);
     assert(rst.last_dirty_area < 1920ull * 1080ull);
-    assert(fmtv_raster_on_window(r) && gst.swaps == 2 && gst.last_readback_calls == 0);
-    assert_window_parity(r, cpu, "direct-partial");
-
-    // Detach: back to readback with a full redraw, so pixels are complete again.
-    fmtv_raster_detach_window(r);
-    fmtv_raster_gl_test_stats(r, &gst);
-    assert(!fmtv_raster_on_window(r) && gst.direct == 0 && gst.active == 1);
-    b.rect(900, 700, 200, 100, 0xffcc4422u, 10);
-    b.finish(4);
-    draw_both(r, cpu, b);
-    fmtv_raster_test_stats(r, &rst);
-    assert(rst.last_dirty_area == 1920ull * 1080ull && !fmtv_raster_on_window(r));
-    assert_parity(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), 8, 0.5, 4, "direct-detached");
+    assert(fmtv_raster_on_window(r) && gst.swaps == 2 && gst.last_draw_calls == 2);
+    assert_parity(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), 8, 0.5, 4, "window-change");
 
     // Re-attach (a new surface on the same window): full redraw onto it.
+    fmtv_raster_detach_window(r);
+    fmtv_raster_gl_test_stats(r, &gst);
+    assert(!fmtv_raster_on_window(r) && gst.window == 0 && gst.active == 1);
     fmtv_raster_attach_window(r, window);
-    b.finish(5);
+    b.finish(4);
     draw_both(r, cpu, b);
     fmtv_raster_gl_test_stats(r, &gst);
-    assert(fmtv_raster_on_window(r) && gst.direct == 1 && gst.swaps == 3);
-    assert_window_parity(r, cpu, "direct-reattached");
+    assert(fmtv_raster_on_window(r) && gst.window == 1 && gst.swaps == 3);
+    assert_parity(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), 8, 0.5, 4, "window-reattached");
     cpu_fmtv_raster_close(cpu);
     __real_fmtv_raster_close(r);
 
-    // Shell: render(window) presents directly; suspend detaches before the window would go.
+    // Shell: render(window) presents on the window; suspend detaches before the window would go.
     {
         std::string catalog_json = read_file_str(catalog_json_path);
         g_mon = Monitor{};
@@ -1254,7 +1239,7 @@ static int run_direct(const char *assets_path, const char *images_path,
             ui.tick(now, wall + static_cast<int64_t>(now));
             assert(ui.render(window) && ui.presentedOnWindow());
             fmtv_raster_gl_test_stats(g_mon.tracked, &gst);
-            assert(gst.direct == 1 && gst.swaps >= 1 && gst.fallbacks == 0);
+            assert(gst.window == 1 && gst.swaps >= 1 && gst.swaps <= 2);
             assert(ui.suspend());
             assert(!ui.presentedOnWindow());
         }
@@ -1263,64 +1248,128 @@ static int run_direct(const char *assets_path, const char *images_path,
     close(assets);
     close(images);
     close(state);
-    std::printf("direct passed\n");
+    std::printf("window passed\n");
     return 0;
 }
 
-// where: attach (surface creation), present (before the swap) or scene (GL error mid-frame).
-static int run_direct_fail(const char *assets_path, const char *where) {
+// where: start (window surface creation fails), frame (failure right before the swap) or
+// no-window (a draw with no window attached). The draw fails, no pixels are produced, and every
+// later draw on that raster fails too.
+static int run_gpu_fail(const char *assets_path, const char *where) {
     int assets = open(assets_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     assert(assets >= 0);
     std::string w = where;
     struct fmtv_raster *r = __real_fmtv_raster_open_fd(assets);
-    struct fmtv_raster *cpu = cpu_fmtv_raster_open_fd(assets);
-    assert(r && cpu);
-    fmtv_raster_attach_window(r, fmtv_gl_test_pbuffer_window());
+    assert(r);
+    if (w != "no-window") fmtv_raster_attach_window(r, fmtv_gl_test_pbuffer_window());
 
     FMTV2Builder b;
     b.rect(0, 0, 1920, 1080, 0xff112233u, 0);
     b.rect(100, 100, 300, 200, 0xff336699u, 20);
     b.text(2, "Before fault", 120, 140, 260, 60, 0xffffffffu, 28, 500);
     b.finish(1);
-    if (w == "attach") fmtv_raster_gl_test_fail_direct(r, 1);
-    draw_both(r, cpu, b);
-    struct fmtv_gl_stats gst{};
-    if (w != "attach") {
-        fmtv_raster_gl_test_stats(r, &gst);
-        assert(fmtv_raster_on_window(r) && gst.direct == 1);
-        if (w == "present") fmtv_raster_gl_test_fail_direct(r, 2);
-        else fmtv_raster_gl_test_fail_next(r);
+    std::vector<uint32_t> before(PIXEL_COUNT, 0u); // a fresh raster's pixels are zero
+    if (w == "start") fmtv_raster_gl_test_fail(r, 1);
+    if (w == "frame") {
+        assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == 0);
+        assert(fmtv_raster_on_window(r));
+        memcpy(before.data(), fmtv_raster_pixels(r), FRAME_BYTES);
+        fmtv_raster_gl_test_fail(r, 2);
         b.rect(120, 140, 260, 80, 0xaa22cc88u, 16);
         b.img("icon_netflix", 500, 100, 160, 160, 0, 24);
         b.finish(2);
-        draw_both(r, cpu, b);
     }
-    // The failing frame itself lands on the CPU, complete and exact.
+    assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == -1);
+    struct fmtv_gl_stats gst{};
     fmtv_raster_gl_test_stats(r, &gst);
-    assert(!fmtv_raster_on_window(r) && gst.fallbacks == 1 && gst.active == 0);
-    assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
+    assert(!fmtv_raster_on_window(r) && gst.active == 0);
+    assert(memcmp(fmtv_raster_pixels(r), before.data(), FRAME_BYTES) == 0);
 
+    // Later draws fail as well; the CPU never takes over.
     b.rect(800, 400, 200, 100, 0xffcc4422u, 10);
     b.finish(3);
-    draw_both(r, cpu, b);
-    assert(!fmtv_raster_on_window(r));
-    assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
-    cpu_fmtv_raster_close(cpu);
-    __real_fmtv_raster_close(r);
-
-    // Process latch: a later raster (the next resume) never touches the GPU again.
-    r = __real_fmtv_raster_open_fd(assets);
-    cpu = cpu_fmtv_raster_open_fd(assets);
-    assert(r && cpu);
+    assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == -1);
     fmtv_raster_attach_window(r, fmtv_gl_test_pbuffer_window());
-    draw_both(r, cpu, b);
-    fmtv_raster_gl_test_stats(r, &gst);
-    assert(!fmtv_raster_on_window(r) && gst.active == 0 && gst.frames_gpu == 0);
-    assert(memcmp(fmtv_raster_pixels(r), cpu_fmtv_raster_pixels(cpu), FRAME_BYTES) == 0);
-    cpu_fmtv_raster_close(cpu);
+    assert(__real_fmtv_raster_draw(r, b.bytes.data(), b.bytes.size()) == -1);
+    assert(!fmtv_raster_on_window(r));
+    assert(memcmp(fmtv_raster_pixels(r), before.data(), FRAME_BYTES) == 0);
+    fmtv_raster_detach_window(r);
     __real_fmtv_raster_close(r);
     close(assets);
-    std::printf("direct_fail %s passed\n", where);
+    std::printf("gpu_fail %s passed\n", where);
+    return 0;
+}
+
+static fmtv_gl_counts counts_now() {
+    fmtv_gl_counts c{};
+    fmtv_gl_test_counts(&c);
+    return c;
+}
+
+static void print_counts(const char *label, const fmtv_gl_counts &a, const fmtv_gl_counts &b) {
+    std::printf("%-14s draws=%u state=%u clears=%u tex_uploads=%u tex_allocs=%u tex_bytes=%llu vbo_uploads=%u vbo_bytes=%llu "
+                "compiles=%u binaries=%u readbacks=%u readback_bytes=%llu prep_ms=%.2f\n", label,
+                b.draw_calls - a.draw_calls, b.state_calls - a.state_calls, b.clears - a.clears, b.tex_uploads - a.tex_uploads,
+                b.tex_allocs - a.tex_allocs, static_cast<unsigned long long>(b.tex_upload_bytes - a.tex_upload_bytes),
+                b.buffer_uploads - a.buffer_uploads, static_cast<unsigned long long>(b.buffer_upload_bytes - a.buffer_upload_bytes),
+                b.shader_compiles - a.shader_compiles, b.program_binaries - a.program_binaries, b.readbacks - a.readbacks,
+                static_cast<unsigned long long>(b.readback_bytes - a.readback_bytes), static_cast<double>(b.prep_ns - a.prep_ns) / 1e6);
+}
+
+// CPU-side GL counts for the 28-app Apps grid: a cold first draw, one focus move, an unchanged
+// frame, and the first draw after suspend/resume (the raster is reopened). Run with
+// FMTV_TEST_NO_CAPTURE=1 so the test read-back does not count.
+static int run_counts(const char *assets_path, const char *state_path, const char *catalog_json_path) {
+    int assets = open(assets_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int state = open(state_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    assert(assets >= 0 && state >= 0);
+    std::string catalog_json = read_file_str(catalog_json_path);
+    void *window = fmtv_gl_test_pbuffer_window();
+    {
+        alvidaa::Shell ui(assets, state);
+        uint64_t now = 1000;
+        const int64_t wall = 1800000000000;
+        ui.resume(now, wall);
+        assert(ui.catalog(catalog_json));
+        auto press = [&](alvidaa::Key k) {
+            now += 10;
+            ui.key(k, true, now);
+            ui.key(k, false, now + 1);
+            now += 350;
+            ui.tick(now, wall + static_cast<int64_t>(now));
+        };
+        press(alvidaa::Down);
+        press(alvidaa::Select); // the Apps grid, nothing drawn yet
+        fmtv_gl_counts c0 = counts_now();
+        assert(ui.render(window));
+        fmtv_gl_counts c1 = counts_now();
+        press(alvidaa::Right);
+        assert(ui.render(window));
+        fmtv_gl_counts c2 = counts_now();
+        assert(ui.render(window));
+        fmtv_gl_counts c3 = counts_now();
+        print_counts("first-draw", c0, c1);
+        print_counts("focus-move", c1, c2);
+        print_counts("no-change", c2, c3);
+        assert(c1.draw_calls - c0.draw_calls <= 4 && c2.draw_calls - c1.draw_calls <= 4);
+        assert(c1.clears - c0.clears == 1 && c2.clears - c1.clears == 1 && c2.tex_uploads == c1.tex_uploads);
+        assert(c2.buffer_uploads - c1.buffer_uploads == 1);
+        assert(c3.draw_calls == c2.draw_calls && c3.clears == c2.clears && c3.state_calls == c2.state_calls);
+        assert(c3.readbacks == 0);
+        assert(ui.suspend());
+        ui.resume(now, wall);
+        fmtv_gl_counts c4 = counts_now();
+        assert(ui.render(window));
+        fmtv_gl_counts c5 = counts_now();
+        print_counts("reopen-first", c4, c5);
+        // The program comes back from the in-process binary when the driver offers one.
+        assert(c5.program_binaries - c4.program_binaries == 1 ? c5.shader_compiles == c4.shader_compiles
+                                                              : c5.shader_compiles - c4.shader_compiles == 2);
+        assert(ui.suspend());
+    }
+    close(assets);
+    close(state);
+    std::printf("counts passed\n");
     return 0;
 }
 
@@ -1331,10 +1380,11 @@ int main(int argc, char **argv) {
     if (mode == "shell_tour" && argc == 5) return run_shell_tour(argv[2], argv[3], argv[4]);
     if (mode == "invalidation" && argc == 5) return run_invalidation_tests(argv[2], argv[3], argv[4]);
     if (mode == "caps" && argc == 4) return run_gpu_caps_and_atlas(argv[2], argv[3]);
-    if (mode == "lifecycle" && argc == 6) return run_lifecycle_and_fallback(argv[2], argv[3], argv[4], argv[5]);
+    if (mode == "lifecycle" && argc == 6) return run_lifecycle_and_failure(argv[2], argv[3], argv[4], argv[5]);
     if (mode == "disabled" && argc == 6) return run_gpu_disabled(argv[2], argv[3], argv[4], argv[5]);
-    if (mode == "direct" && argc == 6) return run_direct(argv[2], argv[3], argv[4], argv[5]);
-    if (mode == "direct_fail" && argc == 4) return run_direct_fail(argv[2], argv[3]);
+    if (mode == "window" && argc == 6) return run_window(argv[2], argv[3], argv[4], argv[5]);
+    if (mode == "gpu_fail" && argc == 4) return run_gpu_fail(argv[2], argv[3]);
+    if (mode == "counts" && argc == 5) return run_counts(argv[2], argv[3], argv[4]);
     return 2;
 }
 '''
@@ -1353,7 +1403,11 @@ BENCH_CPP = r'''
 
 extern "C" {
 #include "fmtv/raster.h"
+#include "fmtv/gl_raster.h"
 }
+
+// The GPU renderer needs a window: a pbuffer stands in (attach is a no-op for ALVIDAA_GPU=0).
+static void *const g_window = fmtv_gl_test_pbuffer_window();
 
 static std::string read_file_str(const std::string &path) {
     FILE *f = std::fopen(path.c_str(), "rb");
@@ -1398,6 +1452,7 @@ static double bench_kenburns(int assets, int images) {
     struct fmtv_raster *r = fmtv_raster_open_fd(assets);
     assert(r != nullptr);
     assert(fmtv_raster_images(r, images) == 0);
+    fmtv_raster_attach_window(r, g_window);
 
     std::vector<unsigned char> buf(16 + 32 + 9, 0);
     memcpy(buf.data(), "FMTV2\0\0\0", 8);
@@ -1476,15 +1531,15 @@ int main(int argc, char **argv) {
         };
 
         // 1. Dock cold + warm nav avg
-        assert(ui.render());
+        assert(ui.render(g_window));
         dock_cold_ms = static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         press(alvidaa::Right);
-        assert(ui.render());
+        assert(ui.render(g_window));
         double dock_warm_total = 0.0;
         const int dock_iters = 20;
         for (int i = 0; i < dock_iters; i++) {
             press((i % 2 == 0) ? alvidaa::Right : alvidaa::Left);
-            assert(ui.render());
+            assert(ui.render(g_window));
             dock_warm_total += static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         }
         dock_warm_ms = dock_warm_total / dock_iters;
@@ -1493,15 +1548,15 @@ int main(int argc, char **argv) {
         assert(ui.suspend());
         ui.resume(now, wall);
         press(alvidaa::Down);
-        assert(ui.render());
+        assert(ui.render(g_window));
         shortcuts_cold_ms = static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         press(alvidaa::Right);
-        assert(ui.render());
+        assert(ui.render(g_window));
         double sc_warm_total = 0.0;
         const int sc_iters = 20;
         for (int i = 0; i < sc_iters; i++) {
             press((i % 6 < 3) ? alvidaa::Right : alvidaa::Left);
-            assert(ui.render());
+            assert(ui.render(g_window));
             sc_warm_total += static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         }
         shortcuts_warm_ms = sc_warm_total / sc_iters;
@@ -1511,28 +1566,28 @@ int main(int argc, char **argv) {
         ui.resume(now, wall);
         press(alvidaa::Down);
         press(alvidaa::Select);
-        assert(ui.render());
+        assert(ui.render(g_window));
         apps_cold_ms = static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         press(alvidaa::Right);
-        assert(ui.render());
+        assert(ui.render(g_window));
         double apps_warm_total = 0.0;
         const int apps_iters = 20;
         for (int i = 0; i < apps_iters; i++) {
             press((i % 2 == 0) ? alvidaa::Right : alvidaa::Left);
-            assert(ui.render());
+            assert(ui.render(g_window));
             apps_warm_total += static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         }
         apps_warm_ms = apps_warm_total / apps_iters;
 
         press(alvidaa::Down);
-        assert(ui.render());
+        assert(ui.render(g_window));
         press(alvidaa::Down);
-        assert(ui.render());
+        assert(ui.render(g_window));
         double scroll_total = 0.0;
         const int scroll_iters = 10;
         for (int i = 0; i < scroll_iters; i++) {
             press((i % 2 == 0) ? alvidaa::Down : alvidaa::Up);
-            assert(ui.render());
+            assert(ui.render(g_window));
             scroll_total += static_cast<double>(ui.lastRenderMicros()) / 1000.0;
         }
         apps_scroll_ms = scroll_total / scroll_iters;
@@ -1726,33 +1781,57 @@ class FmtvGlRasterTests(unittest.TestCase):
         self.last_stderr = res.stderr
         return res.stdout
 
-    def test_direct_presentation_pbuffer_parity_skip_and_detach(self):
-        img_dir = self.root / 'images-direct'
-        state = self.root / 'state-direct'
+    def assert_collector_limits(self, lines):
+        # takeover.cjs keeps the frames summary up to 320 characters and every other line up to 200.
+        for line in lines:
+            self.assertLessEqual(len(line), 320 if ' frames=' in line else 200, line)
+
+    def test_window_presentation_parity_no_change_skip_and_detach(self):
+        img_dir = self.root / 'images-window'
+        state = self.root / 'state-window'
         img_dir.mkdir(mode=0o700, exist_ok=True)
         state.mkdir(mode=0o700, exist_ok=True)
-        out = self._run_case('direct', str(self.assets_dir), str(img_dir), str(state),
-                             str(self.catalog_path), env={'ALVIDAA_GPU': 'direct'})
-        self.assertIn('direct passed', out)
+        out = self._run_case('window', str(self.assets_dir), str(img_dir), str(state), str(self.catalog_path))
+        self.assertIn('window passed', out)
         lines = [line for line in self.last_stderr.splitlines() if line.startswith('fmtv-raster:')]
-        self.assertTrue(any(' present=direct' in line and 'gpu=active' in line for line in lines), lines)
-        self.assertEqual(sum(1 for line in lines if line.startswith('fmtv-raster: direct config=')), 1, lines)
-        self.assertTrue(any('swap=' in line and 'redraw=partial-fbo composite=full' in line for line in lines), lines)
-        self.assertTrue(any(' direct_frames=' in line and 'present_avg_ms=' in line for line in lines), lines)
-        self.assertTrue(any(re.fullmatch(r'fmtv-raster: gpu_ms start=[\d.]+ upload=[\d.]+ upload_first=[\d.]+ decode=[\d.]+ '
-                                         r'scene_avg=[\d.]+ pass_avg=[\d.]+ swap_avg=[\d.]+ swap_max=[\d.]+ finish=0 interval=-1 cfg=-?\d+--?\d+', line)
+        self.assertTrue(any(re.fullmatch(r'fmtv-raster: gpu=active gl=\d+\.\d+ platform=0x[0-9a-f]+ present=window', line)
                             for line in lines), lines)
-        self.assertTrue(all(len(line) <= 200 for line in lines), lines)
+        self.assertEqual(sum(1 for line in lines if line.startswith('fmtv-raster: window config=')), 1, lines)
+        self.assertTrue(any('swap=' in line and line.endswith(' redraw=full') for line in lines), lines)
+        self.assertTrue(any(re.fullmatch(r'fmtv-raster: frames=\d+ gpu_frames=\d+ first_ms=[\d.]+ avg_ms=[\d.]+ max_ms=[\d.]+', line)
+                            for line in lines), lines)
+        self.assertTrue(any(re.fullmatch(r'fmtv-raster: gpu_ms start=[\d.]+ upload=[\d.]+ upload_first=[\d.]+ decode=[\d.]+ '
+                                         r'record_avg=[\d.]+ submit_avg=[\d.]+ swap_avg=[\d.]+ swap_max=[\d.]+ draws_avg=[\d.]+ '
+                                         r'finish=0 interval=-1 cfg=-?\d+--?\d+', line)
+                            for line in lines), lines)
+        # gpu=not-built lines come from the CPU reference raster the harness compares against.
+        self.assertFalse(any('gpu=disabled' in line or 'gpu=failed' in line for line in lines), lines)
+        self.assert_collector_limits(lines)
 
-    def test_direct_presentation_failures_land_on_cpu_frames(self):
-        expected = {'attach': 'step=egl-window-surface-test', 'present': 'step=egl-swap-test', 'scene': 'gpu=fallback'}
-        for where, line in expected.items():
+    def test_gpu_failures_fail_the_draw_without_cpu_pixels(self):
+        expected = {'start': 'step=egl-window-surface-test', 'frame': 'step=frame-test', 'no-window': 'step=no-window'}
+        for where, step in expected.items():
             with self.subTest(where=where):
-                out = self._run_case('direct_fail', str(self.assets_dir), where, env={'ALVIDAA_GPU': 'direct'})
-                self.assertIn(f'direct_fail {where} passed', out)
-                self.assertIn(line, self.last_stderr)
-                self.assertIn('present=direct', self.last_stderr)
-                self.assertIn('gpu=off reason=earlier-direct-failure', self.last_stderr)
+                out = self._run_case('gpu_fail', str(self.assets_dir), where)
+                self.assertIn(f'gpu_fail {where} passed', out)
+                lines = [line for line in self.last_stderr.splitlines() if line.startswith('fmtv-raster:')]
+                failed = [line for line in lines if 'gpu=failed' in line]
+                self.assertEqual(len(failed), 1, lines)
+                self.assertRegex(failed[0], rf'^fmtv-raster: gpu=failed {re.escape(step)} err=0x[0-9a-f]+ renderer=none$')
+                self.assertFalse(any('gpu=disabled' in line or 'gpu=not-built' in line for line in lines), lines)
+                self.assertEqual(any('gpu=active' in line for line in lines), where == 'frame', lines)
+                self.assert_collector_limits(lines)
+
+    def test_apps_grid_cpu_side_counts(self):
+        state = self.root / 'state-counts'
+        state.mkdir(mode=0o700, exist_ok=True)
+        out = self._run_case('counts', str(self.assets_dir), str(state), str(self.catalog_path),
+                             env={'FMTV_TEST_NO_CAPTURE': '1'})
+        self.assertIn('counts passed', out)
+        for label in ('first-draw', 'focus-move', 'no-change', 'reopen-first'):
+            self.assertRegex(out, rf'(?m)^{label} +draws=\d+ ')
+        if os.environ.get('FMTV_PRINT_COUNTS'):
+            print(out)
 
     def test_no_egl_gles_dt_needed(self):
         if not shutil.which('readelf'):
@@ -1787,14 +1866,14 @@ class FmtvGlRasterTests(unittest.TestCase):
         out = self._run_case('caps', str(self.assets_dir), str(img_dir))
         self.assertIn('gpu_caps_and_atlas passed', out)
 
-    def test_lifecycle_dual_instance_and_fault_fallback(self):
+    def test_lifecycle_dual_instance_and_fault_failure(self):
         img_dir = self.root / 'images-life'
         state = self.root / 'state-life'
         img_dir.mkdir(mode=0o700, exist_ok=True)
         state.mkdir(mode=0o700, exist_ok=True)
         out = self._run_case('lifecycle', str(self.assets_dir), str(img_dir),
                              str(state), str(self.catalog_path))
-        self.assertIn('lifecycle_and_fallback passed', out)
+        self.assertIn('lifecycle_and_failure passed', out)
 
     def test_alvidaa_gpu_zero_disables_gpu(self):
         img_dir = self.root / 'images-off'
@@ -1804,6 +1883,8 @@ class FmtvGlRasterTests(unittest.TestCase):
         out = self._run_case('disabled', str(self.assets_dir), str(img_dir),
                              str(state), str(self.catalog_path), env={'ALVIDAA_GPU': '0'})
         self.assertIn('gpu_disabled passed', out)
+        self.assertIn('fmtv-raster: gpu=disabled renderer=cpu', self.last_stderr)
+        self.assertNotIn('gpu=active', self.last_stderr)
 
     def test_asan_ubsan_live_egl_and_cpu_lsan(self):
         asan_dir = self.root / 'build-asan'
@@ -1842,7 +1923,7 @@ class FmtvGlRasterTests(unittest.TestCase):
             capture_output=True, text=True, timeout=180, env=env_noleak,
         )
         self.assertEqual(res_life.returncode, 0, f'stdout:\n{res_life.stdout}\nstderr:\n{res_life.stderr}')
-        self.assertIn('lifecycle_and_fallback passed', res_life.stdout)
+        self.assertIn('lifecycle_and_failure passed', res_life.stdout)
 
         res_caps = subprocess.run(
             [str(asan_bin), 'caps', str(self.assets_dir), str(img_caps)],
@@ -1881,13 +1962,13 @@ def compile_bench_binary(build_dir: Path):
 
     subprocess.run(
         ['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror',
-         '-DALVIDAA_FMTV_GL', '-I' + str(HERE / 'fmtv'), *cflags,
+         '-DALVIDAA_FMTV_GL', '-DFMTV_RASTER_TEST', '-I' + str(HERE / 'fmtv'), *cflags,
          '-c', str(HERE / 'fmtv/raster.c'), '-o', str(raster_obj)],
         check=True, timeout=60,
     )
     subprocess.run(
         ['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror',
-         '-DALVIDAA_FMTV_GL', '-I' + str(HERE / 'fmtv'),
+         '-DALVIDAA_FMTV_GL', '-DFMTV_RASTER_TEST', '-I' + str(HERE / 'fmtv'),
          '-c', str(HERE / 'fmtv/gl_raster.c'), '-o', str(gl_obj)],
         check=True, timeout=60,
     )
@@ -1899,7 +1980,7 @@ def compile_bench_binary(build_dir: Path):
     binary = build_dir / 'fmtv-gl-bench'
     subprocess.run(
         ['c++', '-std=c++11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror',
-         *includes, str(bench_cpp), str(shell_obj), str(raster_obj), str(gl_obj),
+         '-DALVIDAA_FMTV_GL', '-DFMTV_RASTER_TEST', *includes, str(bench_cpp), str(shell_obj), str(raster_obj), str(gl_obj),
          *libs, '-ldl', '-lm', '-lpthread', '-o', str(binary)],
         check=True, timeout=60,
     )
@@ -1921,6 +2002,7 @@ def run_benchmark():
             state_dir.mkdir(mode=0o700)
             env = os.environ.copy()
             env['ALVIDAA_GPU'] = gpu_val
+            env['FMTV_TEST_NO_CAPTURE'] = '1'  # no test read-back in the timings
             out = subprocess.check_output(
                 [str(binary), str(assets_dir), str(img_dir), str(state_dir), str(catalog_path)],
                 text=True, timeout=180, env=env,
