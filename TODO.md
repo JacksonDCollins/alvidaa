@@ -107,6 +107,23 @@ without a device observation stays labelled as a claim.
       cycling, Settings toggle, installed app button launch/return, uninstalled
       app toast, `CECVolKey` toast with soundbar (and TV-speaker Volume/Mute),
       and hotkey wake from an unplugged HDMI input.
+- [ ] **DirectFB launcher: live 55A7KAU verification of Group 3 C++ supervisor and boot-time install.**
+      The standalone C++11 root supervisor (`backends/directfb-launcher/supervisor/`,
+      245,708 B ARMv7 binary, ABI-verified against pinned TV `libstdc++.so.6`)
+      and reversible installer (`tv-runner/install-standalone.py`,
+      `alvidaa-directfb-boot.sh`, `alvidaa-directfb-hook.sh`) are implemented
+      and offline-tested (`test_supervisor_broker.py`,
+      `test_supervisor_lifecycle.py`, `test_install_standalone.py`; see
+      [finding 149](docs/models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)).
+      When ready to test on 55A7KAU (in order):
+      1. Run `alvidaa-supervisor --self-check` and `--status` read-only on TV.
+      2. Run one ephemeral `/dev/shm` session with `alvidaa-supervisor --run`
+         (zero persistent changes) and verify UI startup, catalog, app
+         launch/return, clean stop-file restore, and a forced fallback drill
+         back to stock `hisenseUI`.
+      3. Check `/var/local` free space (`totalBytes + 32 MiB` reserve), test
+         `install-standalone.py install --no-enable` -> `status` -> `uninstall`
+         rollback before enabling boot-time startup or cold-boot testing.
 
 ## Next — from the Android TV launchers
 

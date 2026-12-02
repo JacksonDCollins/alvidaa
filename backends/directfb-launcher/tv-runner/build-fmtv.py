@@ -133,6 +133,20 @@ def resolve_runtime(archive: Path, vendor: Path, vendor_egl: Path | None) -> dic
     }
 
 
+def check_needed_libraries(binary: Path, allowed: set[str]) -> list[str]:
+    output = subprocess.check_output(
+        ['readelf', '-W', '-d', str(binary)],
+        text=True,
+        env={**os.environ, 'LC_ALL': 'C'},
+        stderr=subprocess.PIPE,
+    )
+    needed = re.findall(r'\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]', output)
+    extra = sorted(set(needed) - allowed)
+    if extra:
+        raise SystemExit(f'Unexpected shared library dependencies in {binary}: {", ".join(extra)}')
+    return needed
+
+
 def main(argv: list[str] | None = None) -> int:
     default_egl = ROOT / 'firmware/55a7kau-09.09o/linux-gui-recon/vendor-egl/include'
     env_egl = os.environ.get('ALVIDAA_VENDOR_EGL_HEADERS', '')
@@ -141,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, help='Output directory (default: firmware/directfb-launcher/<name>)')
     parser.add_argument('--native-ui', action='store_true', help='Build the C++ alvidaa UI, without a JavaScript UI worker')
+    parser.add_argument('--supervisor', action='store_true', help='Build the standalone C++ root supervisor binary (replaces Node/phoenix)')
     parser.add_argument('--arm-runtime', type=Path, default=Path(os.environ.get('ALVIDAA_ARM_RUNTIME', '')),
                         help='ARMv7 cross-toolchain/sysroot directory (or set ALVIDAA_ARM_RUNTIME)')
     parser.add_argument('--vendor-headers', type=Path,
@@ -151,8 +166,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not str(args.arm_runtime):
         raise SystemExit('Specify --arm-runtime or set ALVIDAA_ARM_RUNTIME to your ARMv7 sysroot/toolchain directory')
+    if args.supervisor and args.native_ui:
+        raise SystemExit('Specify either --supervisor or --native-ui, not both')
 
-    build_dir = (args.output or ROOT / 'firmware/directfb-launcher' / ('alvidaa-candidate' if args.native_ui else 'fmtv-candidate')).resolve()
+    default_name = 'alvidaa-supervisor-candidate' if args.supervisor else ('alvidaa-candidate' if args.native_ui else 'fmtv-candidate')
+    build_dir = (args.output or ROOT / 'firmware/directfb-launcher' / default_name).resolve()
     archive = args.arm_runtime.resolve()
     vendor = args.vendor_headers.resolve()
     vendor_egl = args.vendor_egl_headers.resolve() if args.vendor_egl_headers else None
@@ -176,6 +194,56 @@ def main(argv: list[str] | None = None) -> int:
     gnu_abi = rt['gnu_abi']
     use_cxa_shim = rt['use_cxa_shim']
     archives = rt['archives']
+
+    if args.supervisor:
+        sup_common = [flag for flag in common if not flag.startswith(('-I', '-L'))]
+        units = []
+        sup_sources = ['supervisor/supervisor_main.cpp']
+        if use_cxa_shim:
+            sup_sources.append('runtime_compat/cxa_call_terminate.cpp')
+        for name in sup_sources:
+            obj = build_dir / (name.replace('/', '-') + '.o')
+            command = [str(bin_dir / (triple + '-g++'))] + sup_common + cxx + [
+                '-std=gnu++11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror',
+            ]
+            if name == 'runtime_compat/cxa_call_terminate.cpp' and gnu_abi is not None:
+                command += ['-I' + str(gnu_abi)]
+            subprocess.run(command + ['-c', str(SOURCE / name), '-o', str(obj)], check=True, timeout=60)
+            units.append(str(obj))
+
+        binary = build_dir / 'alvidaa-supervisor'
+        subprocess.run(
+            [str(bin_dir / (triple + '-g++'))] + sup_common + cxx + units +
+            ['-Wl,--version-script=' + str(COMPAT / 'local.map'), '-lpthread',
+             '-pie', '-Wl,--gc-sections', '-Wl,-z,relro,-z,now',
+             '-Wl,--dynamic-linker=/lib/ld-linux-armhf.so.3', '-o', str(binary)],
+            check=True,
+            timeout=60,
+        )
+
+        abi_receipt = check_abi(binary)
+        glibc_versions = check_glibc_versions(binary)
+        needed_libs = check_needed_libraries(
+            binary,
+            {'libstdc++.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libpthread.so.0', 'libc.so.6', 'ld-linux-armhf.so.3'},
+        )
+        compat_inputs = [COMPAT / 'cxa_call_terminate.cpp', COMPAT / 'local.map', COMPAT / 'check_cxx_abi.py']
+        if use_cxa_shim and gnu_abi is not None:
+            compat_inputs.append(gnu_abi / 'unwind-cxx.h')
+
+        manifest = {
+            'role': 'alvidaa-supervisor',
+            'cxxAbi': abi_receipt,
+            'glibcVersions': glibc_versions,
+            'neededLibraries': needed_libs,
+            'runtimeLayout': rt['layout'],
+            'runtimeCompatInputs': {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in compat_inputs},
+            'bytes': binary.stat().st_size,
+            'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+        }
+        (build_dir / 'build.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        print(json.dumps(manifest))
+        return 0
 
     hb_obj = build_dir / 'harfbuzz.o'
     hb_command = [str(bin_dir / (triple + '-g++'))] + common + cxx + [

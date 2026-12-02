@@ -3,43 +3,44 @@
 Things the owner wants eventually. None is scheduled and none blocks the
 current port. Add new entries at the bottom with the date.
 
-## Replace the Node (`phoenix`) root helper with a small C++ one (2026-11-18)
+## Replace the Node (`phoenix`) root helper with a small C++ one (2026-11-18; implemented offline 2026-12-02)
 
-Today a root JavaScript supervisor under the TV's `phoenix` runtime does the
-privileged work, and the unprivileged C++ UI (UID 311) does everything visible.
-The want is to drop the Node dependency without giving the UI process root.
+Implemented in `backends/directfb-launcher/supervisor/` (`sha256.hpp`,
+`hex_json.hpp`, `app_profile.hpp`, `catalog.hpp`, `broker.hpp`,
+`process_guard.hpp`, `supervisor_main.cpp`) and built via
+`backends/directfb-launcher/tv-runner/build-fmtv.py --supervisor`:
 
-Target shape:
+- **Root C++ supervisor (`alvidaa-supervisor`, ~240 KiB ARMv7 PIE)** replaces
+  the entire on-TV Node (`phoenix`) stack (`takeover.cjs`, `restore-stock.cjs`,
+  `native_service.cjs`, `native_catalog.cjs`, `native_app_profile.cjs`,
+  `native_app_message.cjs`, `native_plex_profile.cjs`, `fmtv-guard.sh`) with
+  zero Node, OpenSSL, or vendor graphics library dependencies.
+- **UID 311 UI binary (`alvidaa-ui`)** keeps its exact unprivileged security
+  boundary and FD `3/4/6/7/8/9/10` pipe contract, so `/opt/webengine/configs/<id>_config.json`
+  (UID 313) stays served by the root supervisor and host-side `*-trial.cjs`
+  harnesses remain intact.
+- Cross-compiled for ARMv7 (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`)
+  and verified offline via `test_supervisor_broker.py` and
+  `test_supervisor_lifecycle.py`. Live TV verification on 55A7KAU is queued in
+  `TODO.md` (deferred per owner request). See
+  `docs/models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md`.
 
-- **UI binary (C++, UID 311)** takes over what needs no privilege: app-launch
-  admission and private app-message replies (`native_service.cjs`,
-  `native_app_message.cjs`, `native_app_profile.cjs`, `native_plex_profile.cjs`)
-  and catalog/artwork publishing (`native_catalog.cjs`, `native_artwork.cjs`).
-  This removes the text-line pipe between the two halves.
-- **A separate small C++ helper (root)** keeps only what needs privilege:
-  start the UI, watch it, restore stock `hisenseUI` if it dies
-  (`takeover.cjs`, `restore-stock.cjs`, `fmtv-guard.sh` today).
+## Permanent boot-time install (2026-11-18; implemented offline 2026-12-02)
 
-Why: faster start and less memory than a Node process, one language for the
-runtime, no reliance on Hisense keeping `phoenix` in later firmware, and the
-same security boundary as now.
+Implemented in `backends/directfb-launcher/tv-runner/install-standalone.py`,
+`alvidaa-directfb-boot.sh`, and `alvidaa-directfb-hook.sh`:
 
-Open questions to answer first:
-
-- How stock `hisenseUI` (UID 311) reads `/opt/webengine/configs/<id>_config.json`
-  (owned by UID 313, not world-readable). If it uses a group or a service, the UI
-  can too; if not, the root helper must serve those files.
-- Whether trial drivers (`*-trial.cjs`) stay as host-side scripts. Probably yes.
-
-Do it after the UI bugs from the physical-remote sessions are closed: the
-rewrite touches the same app-launch path.
-
-## Permanent boot-time install (2026-11-18)
-
-Start the native UI at boot instead of from a laptop over SSH. This is a
-persistent startup change, which is ruled out for now. It needs a teardown path
-and a tested fallback to stock before it is attempted. The root helper above is
-the natural place for both.
+- Enforces `tools/launcher-host/never-touch.json` on every target TV path;
+  stages only under `/var/local/alvidaa/directfb/`, supports reversible
+  shell-hook or IPK `postinst` patching with SHA-256-verified byte-for-byte
+  rollback on `uninstall`, and includes `disable`/`enable`/`status` commands.
+- `alvidaa-supervisor` enforces a startup `first-frame` deadline, an
+  independent forked fallback watchdog (recovering even on supervisor
+  `SIGKILL`), and a `boot_id`-scoped `fallback.json` marker so a failure falls
+  back cleanly to stock `hisenseUI` without boot-looping.
+- Verified offline (`test_install_standalone.py`, `test_supervisor_lifecycle.py`).
+  Live TV staging, fallback drill, and cold-boot verification are queued in
+  `TODO.md` (deferred per owner request).
 
 ## Hardware-accelerated rendering (2026-11-18; implemented 2026-12-02)
 
