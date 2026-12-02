@@ -40,6 +40,7 @@ int alvidaa_ui_suspend(struct alvidaa_ui *);
 void alvidaa_ui_resume(struct alvidaa_ui *);
 // Resume after a refused app admission (graphics never released) with a short notice.
 void alvidaa_ui_app_refused(struct alvidaa_ui *);
+void alvidaa_ui_set_no_signal(struct alvidaa_ui *,int active,const char *input_id,const char *label,unsigned step);
 int alvidaa_ui_device_inputs(struct alvidaa_ui *,const char *json);
 int alvidaa_ui_save_view(struct alvidaa_ui *,int owned_directory);
 int alvidaa_ui_restore_view(struct alvidaa_ui *,int owned_directory);

@@ -76,6 +76,7 @@ struct Shell::Impl {
  int assets=-1,state=-1,lock=-1;Hooks hooks;fmtv_raster *raster=nullptr;
  J nativeInputs;bool nativeFresh=false,sourceReady=false;std::string nativeInputBytes;
  J prefs=defaults();bool broken=false,active=true,dirty=true,payload=false,idle=false,snapshot=false;unsigned rev=0;uint64_t now=0,lastActivity=0,toastUntil=0,autoAt=0,nextCatalog=0,lastRender=0;int64_t wall=0,minute=-1;
+ bool noSignal=false;std::string noSignalId,noSignalLabel;unsigned noSignalStep=0;
  Page page=Dock;int dock=0,shortcut=0,index=0,kb=0;uint32_t held=0;std::string toast,autoId,draft,nameId,lastCatalog,artBefore,currentArt;uint64_t artAt=0,panAt=0;int pan=0,panFrom=0,panTo=0;
  std::vector<Item> all,inputs,apps,overlay;std::vector<Group> groups;std::vector<Hit> hits;
  explicit Impl(int a,int s,Hooks h):hooks(h){try{assets=ownedDirectory(a,false);state=ownedDirectory(s,true);lock=openat(state,"alvidaa.lock",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);struct stat ls;if(lock<0||fstat(lock,&ls)||!S_ISREG(ls.st_mode)||ls.st_uid!=geteuid()||ls.st_nlink!=1||(ls.st_mode&0077)||flock(lock,LOCK_EX|LOCK_NB))throw std::runtime_error("native UI already owned");try{std::string data=readFile(state,"alvidaa-prefs.json",true);if(!data.empty()){J saved=parse(data);validatePrefs(saved);for(const auto& kv:saved.get<O>())prefs.get<O>()[kv.first]=kv.second;}}catch(...){broken=true;toast="Preferences could not be read; original file preserved";toastUntil=UINT64_MAX;}}catch(...){if(lock>=0)close(lock);if(state>=0)close(state);if(assets>=0)close(assets);throw;}}
@@ -171,7 +172,22 @@ struct Shell::Impl {
   if(page==TVSettings&&tv.editing()){c.rect(356,254,1208,88,0xff0a1018,12);c.text(clipped(tv.editorDisplay(),48)+"|",380,275,1130,30,0xfff8fafc);for(size_t k=0;k<tv.keyboardSize();++k){int x=356+int(k%10)*120,y=360+int(k/10)*56;c.rect(x,y,112,48,int(k)==index?0xff334155:0xff151f2d,8);c.text(tv.keyboardLabel(k),x+2,y+9,108,18,0xfff8fafc,600,1);hit(x,y,112,48,int(k));}return;}
   if(page==Keyboard){c.rect(356,254,1208,88,0xff0a1018,12);c.text(nameDisplay()+"│",380,275,1130,34,0xfff8fafc);const std::string chars="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";for(int k=0;k<40;k++){int x=356+(k%6)*204,y=374+(k/6)*74;bool selected=k==kb;c.rect(x,y,188,62,selected?0xff334155:0xff151f2d,12);std::string label=k<36?std::string(1,chars[size_t(k)]):k==36?"SPACE":k==37?"BACKSPACE":k==38?"CLEAR":"DONE";c.text(label,x+4,y+14,180,k<36?26:16,0xfff8fafc,600,1);hit(x,y,188,62,k);}return;}
   auto list=rows();int first=std::max(0,std::min(index-6,int(list.size())-7));if(list.empty())c.text(page==SettingsInputs?"no inputs reported":"no apps reported",356,280,1208,24,0xff94a3b8);for(int i=first;i<std::min(int(list.size()),first+7);i++){int y=254+(i-first)*88;const Row& row=list[size_t(i)];c.rect(340,y,1240,80,i==index?0xff243247:0xff111a27,14);c.text(clipped(row.label,44),364,y+8,850,24,0xfff8fafc,600);c.text(row.hint,364,y+44,980,17,0xff64748b);c.text(row.value,1190,y+16,360,22,0xff94a3b8,500,2);hit(340,y,1240,80,i);}if(page==SettingsApps&&!array(prefs,"alvidaa_only_apps").empty())c.text("Only-list overrides hidden apps; clear it in Home settings before visibility edits",356,914,1208,17,0xff94a3b8);}
- Canvas scene(){Canvas c;hits.clear();c.gradient(0,0,1920,1080,0xff101827,0xff07080c);c.image("wallpaper",0,0,1920,1080);if(idle){clock(c,true);return c;}
+ void drawNoSignal(Canvas& c){
+  c.gradient(0,0,1920,1080,0xff090d14,0xff04060a);
+  std::string label=noSignalLabel.empty()?noSignalId:noSignalLabel;
+  for(const Item& in:inputs)if(lower(in.id)==lower(noSignalId)){label=inputName(in);break;}
+  if(label.empty())label="Input";
+  static const int pos[9][2]={{620,420},{1060,160},{180,680},{1060,680},{180,160},{620,160},{1060,420},{620,680},{180,420}};
+  const int x=pos[noSignalStep%9][0],y=pos[noSignalStep%9][1];
+  c.gradient(x,y,680,240,0xff161f2c,0xff0e141e,24);
+  c.rect(x+36,y+32,260,34,0x1affffff,17);
+  c.rect(x+52,y+45,8,8,0xfff59e0b,4);
+  c.text(clipped(label,20),x+70,y+38,216,18,0xffcbd5e1,600);
+  c.text("No signal",x+36,y+86,608,44,0xfff8fafc,700);
+  c.text("Check the connected device or cable",x+36,y+144,608,22,0xff94a3b8,500);
+  c.text("Press Home for inputs",x+36,y+186,608,19,0xff64748b,500);
+ }
+ Canvas scene(){Canvas c;hits.clear();if(noSignal){drawNoSignal(c);return c;}c.gradient(0,0,1920,1080,0xff101827,0xff07080c);c.image("wallpaper",0,0,1920,1080);if(idle){clock(c,true);return c;}
   if(page==Dock&&!currentArt.empty()){double t=artBefore.empty()?1.0:std::min(1.0,double(now-artAt)/300);if(!artBefore.empty()&&t<1)c.image(artBefore,960,210,660,440,alpha(0x2294a3b8,1-t));c.image(currentArt,960,210,660,440,alpha(0x2294a3b8,t));}else if(page==Shortcuts){auto fav=favorites();if(shortcut>0&&shortcut<=int(fav.size()))c.gradient(0,0,1920,1080,alpha(brand(fav[size_t(shortcut-1)].name),.15),0x00000000);}
   drawHome(c);if(page==Apps){hits.clear();drawApps(c);}else if(page>=SettingsRoot){hits.clear();drawSettings(c);}if(!toast.empty()||autoAt){std::string message=toast;if(autoAt)message="Switching input in "+std::to_string((autoAt-now+999)/1000)+"s — press any key to stay";c.rect(340,1000,1240,56,0xf01b2635,28);c.text(clipped(message,100),360,1013,1200,18,0xfff8fafc,500,1);}return c;}
 };
@@ -299,7 +315,7 @@ int Shell::appTrial(const std::string& id,uint64_t now){
 }
 bool Shell::key(Key key,bool down,uint64_t now){if(p->hooks.navigationOnly||p->hooks.plexTrial)return false;const std::string before=p->toast;bool changed=p->key(key,down,now);if(changed&&down&&p->hooks.announce&&p->toast==before)p->hooks.announce(p->hooks.context,p->focusText());return changed;}
 bool Shell::pointer(int x,int y,bool activate,unsigned displayed,uint64_t now){if(p->hooks.navigationOnly||p->hooks.plexTrial)return false;if(!p->active||p->dirty||displayed!=p->rev||x<0||x>=1920||y<0||y>=1080)return false;p->now=now;p->lastActivity=now;if(p->idle){p->idle=false;p->dirty=true;return true;}if(p->autoAt){p->autoAt=0;p->notify("Auto-switch cancelled");return true;}for(auto i=p->hits.rbegin();i!=p->hits.rend();++i)if(x>=i->x&&x<i->x+i->w&&y>=i->y&&y<i->y+i->h){if(p->page==Impl::Dock){p->dock=i->index;p->syncArt();}else if(p->page==Impl::Shortcuts)p->shortcut=i->index;else if(p->page==Impl::Keyboard)p->kb=i->index;else p->index=i->index;p->dirty=true;if(activate)p->activate(true);return true;}return false;}
-bool Shell::tick(uint64_t now,int64_t wall){if(!p->active)return false;if(now<p->now)p->lastActivity=now;p->now=now;p->wall=wall;if(wall/60000!=p->minute){p->minute=wall/60000;p->dirty=true;}if(p->toastUntil&&now>=p->toastUntil){p->toast.clear();p->toastUntil=0;p->dirty=true;}if(p->autoAt&&now>=p->autoAt){std::string id=p->autoId;p->autoAt=0;p->action(Input,id,false);}else if(p->autoAt)p->dirty=true;
+bool Shell::tick(uint64_t now,int64_t wall){if(!p->active)return false;if(now<p->now)p->lastActivity=now;p->now=now;p->wall=wall;if(p->noSignal)return p->dirty;if(wall/60000!=p->minute){p->minute=wall/60000;p->dirty=true;}if(p->toastUntil&&now>=p->toastUntil){p->toast.clear();p->toastUntil=0;p->dirty=true;}if(p->autoAt&&now>=p->autoAt){std::string id=p->autoId;p->autoAt=0;p->action(Input,id,false);}else if(p->autoAt)p->dirty=true;
  auto beforeSettings=p->tv.screen();if(p->tv.tick(now)){p->dirty=true;if(beforeSettings!=p->tv.screen()){p->index=p->tv.screen()==native_settings::Controller::Screen::Items&&p->tvStepIndex>=0?p->tvStepIndex:0;p->tvStepIndex=-1;}}
  p->tvNotice();
  if(p->page==Impl::TVSettings&&now>=p->nextSettings){p->nextSettings=now+500;p->dirty=true;}
@@ -307,9 +323,13 @@ bool Shell::tick(uint64_t now,int64_t wall){if(!p->active)return false;if(now<p-
  if(now>=p->nextCatalog){p->nextCatalog=now+1000;try{std::string data=readFile(p->state,"catalog.json",true);if(!data.empty()&&data!=p->lastCatalog)p->loadCatalog(data);}catch(...){p->notify("Catalog unavailable; retaining current inputs/apps");}}
  return p->dirty;}
 bool Shell::suspend(){if(p->raster)fmtv_raster_detach_window(p->raster); // before any caller releases the window
- if(!p->tv.suspend()){p->page=Impl::TVSettings;p->index=0;p->autoAt=0;p->dirty=true;return false;}if(p->page==Impl::TVSettings)p->index=0;p->active=false;p->held=0;p->autoAt=0;p->idle=false;if(p->raster){fmtv_raster_close(p->raster);p->raster=nullptr;}return true;}
+ if(!p->tv.suspend()){p->page=Impl::TVSettings;p->index=0;p->autoAt=0;p->dirty=true;return false;}if(p->page==Impl::TVSettings)p->index=0;p->active=false;p->held=0;p->autoAt=0;p->idle=false;p->noSignal=false;p->noSignalId.clear();p->noSignalLabel.clear();p->noSignalStep=0;if(p->raster){fmtv_raster_close(p->raster);p->raster=nullptr;}return true;}
 void Shell::resume(uint64_t now,int64_t wall){p->active=true;p->held=0;p->lastActivity=now;p->now=now;p->wall=wall;p->dirty=true;p->nextCatalog=0;}
 void Shell::appLaunchRefused(){p->notify("This app cannot be launched right now");}
+void Shell::setNoSignal(bool active,const std::string& inputId,const std::string& label,unsigned step){
+ if(p->noSignal==active&&p->noSignalId==inputId&&p->noSignalLabel==label&&p->noSignalStep==step)return;
+ p->noSignal=active;p->noSignalId=active?inputId:"";p->noSignalLabel=active?label:"";p->noSignalStep=active?step:0;p->dirty=true;
+}
 bool Shell::render(void *window){if(!p->active)return false;try{if(!p->raster){p->raster=fmtv_raster_open_fd(p->assets);if(!p->raster||fmtv_raster_images(p->raster,p->state))return false;}if(window)fmtv_raster_attach_window(p->raster,window);
 #if defined(FMTV_HOST_PBUFFER) || defined(FMTV_RASTER_TEST)
 else fmtv_raster_attach_pbuffer(p->raster);

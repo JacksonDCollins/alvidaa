@@ -289,6 +289,7 @@ public:
 #include "native_settings_rpc.hpp"
 #include "native_settings_adapter.hpp"
 #include "native_source_rpc.hpp"
+#include "native_source_signal.hpp"
 #include "native_source_supervisor.hpp"
 #endif
 #include <memory>
@@ -851,9 +852,16 @@ static bool ui_command(const std::string& line) {
 #ifdef ALVIDAA_NATIVE_UI
 // Live input under the launcher. Stock VIDAA keeps its UI process presenting a
 // transparent page over the video plane, so a source selection keeps graphics:
-// window.c hides the window (opacity 0) while the input is shown. App launches
-// still release graphics. The UI's own draw/poll are wrapped while it runs.
-struct SourceOsd { bool shown=false,released=false;unsigned generation=0;std::string input; };
+// window.c hides the window (opacity 0) while the input has signal. When a
+// physical input has no signal for >= 2 s, we render a dark burn-in-safe
+// drifting "No signal" card (opacity 255) and drop back to opacity 0 as soon
+// as signal returns. App launches still release graphics.
+struct SourceOsd {
+    bool shown=false,released=false,ui_resumed=false;
+    unsigned generation=0;
+    std::string input;
+    native_source::SignalTracker signal;
+};
 static SourceOsd source_osd;
 static launcher_presentation source_osd_launcher;
 static bool source_osd_hold() {
@@ -863,24 +871,43 @@ static bool source_osd_hold() {
             state==NativeSession::Activating||state==NativeSession::Native)&&
         !native_source::source_id(session->selection()).empty();
 }
-static int source_osd_transparent(void*) { return source_osd_hold()?1:0; }
+static int source_osd_transparent(void*) { return (source_osd_hold()&&!source_osd.signal.shown)?1:0; }
 static void source_osd_call_failed(void*,const char* call,int result) {
     if(dprintf(3,"{\"stage\":\"source-osd-call\",\"call\":\"%s\",\"result\":%d}\n",call,result)<0)stopping=1;
 }
 static DFBResult source_osd_draw(IDirectFBSurface* surface,int width,int height,void* context) {
     if(source_osd_hold()){
-        // window.c already set opacity 0; nothing is drawn under a hidden window.
-        // native_source_select suspended the shell, so it must not render here.
         const unsigned generation=session->generation();
         if(!source_osd.shown||source_osd.generation!=generation){
+            if(source_osd.ui_resumed){
+                alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
+                alvidaa_ui_suspend(native_ui);
+            }
             source_osd=SourceOsd();source_osd.generation=generation;source_osd.shown=true;
             source_osd.input=native_source::source_id(session->selection());
             if(dprintf(3,"{\"stage\":\"source-osd-transparent\",\"generation\":%u,\"input\":%s,\"mode\":\"opacity0\"}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
         }
+        if(source_osd.signal.shown){
+            if(!source_osd.ui_resumed){
+                alvidaa_ui_resume(native_ui);
+                source_osd.ui_resumed=true;
+                if(dprintf(3,"{\"stage\":\"source-osd-no-signal\",\"generation\":%u,\"input\":%s,\"shown\":true}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
+            }
+            alvidaa_ui_set_no_signal(native_ui,1,source_osd.input.c_str(),source_osd.signal.label.c_str(),source_osd.signal.drift_step);
+            return source_osd_launcher.draw(surface,width,height,context);
+        }
+        if(source_osd.ui_resumed){
+            alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
+            alvidaa_ui_suspend(native_ui);
+            source_osd.ui_resumed=false;
+            if(dprintf(3,"{\"stage\":\"source-osd-no-signal\",\"generation\":%u,\"input\":%s,\"shown\":false}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
+        }
+        // window.c already set opacity 0; nothing is drawn under a hidden window.
         return DFB_OK;
     }
     if(source_osd.shown){
         if(!session||session->state()!=NativeSession::Drawing)return DFB_OK; // Failure path: the loop is ending.
+        alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
         alvidaa_ui_resume(native_ui); // Undo native_source_select's suspend, as the renderer entry does.
     }
     const DFBResult result=source_osd_launcher.draw(surface,width,height,context);
@@ -900,6 +927,17 @@ static int source_osd_poll(void* context) {
         // display handoff (an app launch releases the renderer instead).
         source_osd.released=true;
         alarm(5);session->released(session->generation(),true,now_ms());alarm(0);
+    }
+    if(session->state()==NativeSession::Native&&source_supervisor->model().activated()&&!source_osd.input.empty()){
+        source_osd.signal.activate(source_osd.input);
+        const uint64_t now=now_ms();
+        if(model_service&&source_osd.signal.due_for_poll(now)){
+            bool has_signal=true;std::string label;
+            alarm(5);const bool ok=model_service->source_signal(source_osd.input,has_signal,label);alarm(0);
+            if(source_osd.signal.observe(now,ok,has_signal,label))return 1;
+        }else if(source_osd.signal.tick(now)){
+            return 1;
+        }
     }
     return 0;
 }

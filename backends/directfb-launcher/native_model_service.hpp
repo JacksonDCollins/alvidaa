@@ -282,6 +282,37 @@ public:
         }
         out+=']';if(!healthy())return false;json=std::move(out);return true;
     }
+    // Read-only signal check for an active physical input. Matches stock
+    // sdk.js::ja() (status == "2" in source.input.name) and also honors
+    // kilby.sl2.i32.video.signal.status == 1 so live video is never covered.
+    bool source_signal(const std::string& target_id,bool& has_signal,std::string& label) {
+        std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
+        if(!healthy()||target_id.empty())return false;
+        using native_model_check_detail::symbol;
+        std::vector<std::string> inputs;
+        void* access=nullptr;bool ok=attach("kilby.sl2.vstr.source.input.name",4,nullptr,access);int size=-1;
+        if(ok){
+            symbol<void(*)(void*,int&)>("_ZN10lomodelrpc22AccessVectorStringImpl7getSizeERi")(access,size);
+            ok=size>=0&&size<=128;
+            if(ok)symbol<void(*)(void*,std::vector<std::string>&)>("_ZN10lomodelrpc22AccessVectorStringImpl9getVectorERSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS7_EE")(access,inputs);
+        }
+        if(access)disconnect_(root_,"kilby.sl2.vstr.source.input.name",nullptr,access);
+        if(!ok||inputs.size()>128||inputs.size()%4)return false;
+        auto upper=[](std::string text){for(char& c:text)if(c>='a'&&c<='z')c-=32;return text;};
+        const std::string needle=upper(target_id);
+        for(size_t i=0;i<inputs.size();i+=4){
+            if(inputs[i].size()>240||inputs[i+2].size()>240)return false;
+            const std::string id=upper(inputs[i]);
+            if(id!=needle)continue;
+            const bool connected=inputs[i+1]=="2";
+            int video_sig=0;
+            const bool video_present=integer("kilby.sl2.i32.video.signal.status",video_sig)&&video_sig!=0;
+            has_signal=connected||video_present;
+            label=inputs[i+2].empty()?(id=="AVS"?"AV":id):inputs[i+2];
+            return healthy();
+        }
+        return false;
+    }
     bool source_profile(std::string& last,std::string& input) {
         std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
         if(!healthy())return false;

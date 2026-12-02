@@ -64,6 +64,8 @@ public:
     void resume(uint64_t monotonicMs,int64_t wallMs);
     // After resume(): the integration refused an app admission before any release or request.
     void appLaunchRefused();
+    // Physical-input "No signal" overlay mode (burn-in-safe drifting card over dark background).
+    void setNoSignal(bool active,const std::string &inputId,const std::string &label,unsigned step);
     // Renders onto the caller's native window (IDirectFBSurface *) via GLES3 and swaps.
     // suspend() detaches the window, so suspend before releasing it.
     // Under FMTV_HOST_PBUFFER / FMTV_RASTER_TEST, window==nullptr renders to a host pbuffer.
