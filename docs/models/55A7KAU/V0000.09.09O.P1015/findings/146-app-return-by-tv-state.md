@@ -30,13 +30,27 @@ physical input, the launcher keeps waiting and draws nothing. The app's
 | --- | --- | --- |
 | YouTube | returns (owner, Back and Home, earlier build `T023045Z`) | returns |
 | Netflix | returns by the state rule, settle 1.4 s (two Backs) | not run |
-| Prime Video | not achieved: keys were pressed blind, no exit found | returns |
-| 9Now (browser) | **does nothing**: menu item Exit is selectable but the app stays | returns |
-| Plex (browser) | **does nothing**: Back at the user picker leaves it there | returns |
+| Prime Video | not achieved: its screen cannot be captured and no exit was found pressing blind | returns |
+| 9Now (browser) | returns by the state rule, settle 2.0 s (menu, Exit, OK; `fmtv-20261202T040438Z`) | returns |
+| Plex (browser) | returns by the state rule, settle 1.6 s (Back twice, "Exit", OK; same session) | returns |
 
-For the two browser apps no message reached the launcher and the model did not
-change when the in-app exit was pressed. How stock handles a browser app's
-exit request is not known; it was not compared under stock.
+Browser apps end `stopped` and follow the same source sequence as native apps
+(`dmp`, `None`, `dmp`).
+
+### Trap: an injected Enter is not the remote's OK
+
+The first attempt appeared to show that browser apps ignore their own exit.
+That was the test, not the launcher. The TV's app manager translates Linux key
+codes to key symbols before passing them to apps: `KEY_ENTER` (28) has no
+symbol (`key_symbol 0x0`, "No match App handle the key event" in
+`/var/log/log.txt`), so the app never saw it. The remote's OK is `KEY_OK`
+(352), symbol `0xf00b`. The launcher itself special-cases code 28, which is why
+injected Enter works on the launcher but not inside apps. Separately, Back on
+Plex's user picker does nothing under stock either.
+
+`/var/log/log.txt` on the TV records the app manager's key dispatch and the
+browser's handling per key; it is the place to look when a key seems ignored.
+It also contains account tokens, so filter before copying anything out.
 
 ## Bugs found and fixed on the way
 
