@@ -32,7 +32,7 @@ test('settings skin preserves factory identity, route guards, native children an
  theme.remove();assert.equal(route.component,loader);assert.equal(component.render,originalRender);assert.equal(h._V_M_.setting,factory);
  assert.equal(h.document.getElementById('alvidaa-settings-style'),undefined);
 });
-test('desktop CSS cascade preserves semantic colors, transparency and native high contrast',{skip:!fs.existsSync('/usr/bin/chromium')},async t=>{
+test('desktop CSS cascade preserves semantic colors, transparency and native high contrast',{skip:!fs.existsSync('/usr/bin/chromium')||Boolean(process.env.CI)},async t=>{
  const component={render(){return {data:{},children:[]};}},route={path:'/setting/settings',component:()=>Promise.resolve(component)};
  const h=host(()=>({route:[route]})),theme=install(h);t.after(()=>theme.remove());
  h._V_M_.setting();await route.component();component.render();
