@@ -280,6 +280,7 @@ with tempfile.TemporaryDirectory(prefix='fmtv-trial-bundle-') as temporary:
     failed_trial = next((x for x in events if x.get('stage') == 'trial-error'), {})
     summary = {'firstFrame': first_frame_seen, 'interactive': args.interactive, 'recovery': recovered,
                'rasterDiagnostics': (ended if ended is not None else failed_trial).get('raster', []),
+               'staleStages': [x for x in events if x.get('stage') in ('stale-stage', 'stale-stage-error')],
                'stageRemoved': any(x.get('stage') == 'stage-removed' for x in events),
                'trialErrors': [x.get('message') for x in events if x.get('stage') in ['trial-error', 'preparation-error', 'upload-error']],
                'uploadErrors': upload_errors, 'statusOnly': args.status_only, 'navigationOnly': args.navigation_only,

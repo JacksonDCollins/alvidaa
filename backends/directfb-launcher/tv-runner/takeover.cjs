@@ -42,7 +42,10 @@ function ownedKill(id,signal){if(same(identity(id.pid),id))process.kill(id.pid,s
  }
  admitMemory('prepare',preTakeoverKiB);
  for(const [p,reserve] of [['/APPS',65*1024*1024],['/var/local',32*1024*1024]]){const s=fs.statfsSync(p);if(s.bavail*s.bsize<reserve)throw Error('disk reserve at '+p);}
+ try{const m={exports:{}};new Function('require','module',data.restoreScript)(require,m);m.exports.sweepStale({emit});}catch(e){emit({stage:'stale-stage-error',message:e.message});}
  const stage=fs.mkdtempSync('/dev/shm/alvidaa-replacement-');fs.chmodSync(stage,0o711);
+ // Held open until exit so a later run's sweep sees this stage as in use.
+ fs.openSync(stage,fs.constants.O_RDONLY|fs.constants.O_DIRECTORY);
  const file=stage+'/replacement',override=stage+'/startgui.sh',uiRoot=stage+'/ui';
  if(!data.fmtv)fs.writeFileSync(file,Buffer.from(data.binary,'base64'),{flag:'wx',mode:0o555});
  fs.writeFileSync(override,'#!/bin/sh\n# Temporary trial: original executable is untouched.\nexit 0\n',{flag:'wx',mode:0o555});

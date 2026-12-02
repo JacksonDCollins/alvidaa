@@ -28,9 +28,9 @@ physical input, the launcher keeps waiting and draws nothing. The app's
 
 | App | Closed from inside the app | Exit key |
 | --- | --- | --- |
-| YouTube | returns (owner, Back and Home, earlier build `T023045Z`) | returns |
+| YouTube | returns by the state rule, settle 1.4 s (Back at the account picker; `fmtv-20261202T041306Z`) | returns |
 | Netflix | returns by the state rule, settle 1.4 s (two Backs) | not run |
-| Prime Video | not achieved: its screen cannot be captured and no exit was found pressing blind | returns |
+| Prime Video | returns by the state rule, settle 1.9 s (Back, Back, OK pressed blind; same session) | returns |
 | 9Now (browser) | returns by the state rule, settle 2.0 s (menu, Exit, OK; `fmtv-20261202T040438Z`) | returns |
 | Plex (browser) | returns by the state rule, settle 1.6 s (Back twice, "Exit", OK; same session) | returns |
 
@@ -74,5 +74,9 @@ It also contains account tokens, so filter before copying anything out.
   or a look at an HDMI input after the change, would tell.
 - Captures of Netflix and Prime Video are scrambled or black, so their screens
   cannot be checked unattended.
-- The interactive runner sometimes leaves a 2 MB stage directory in
-  `/dev/shm` when a session is killed from the host; one was removed by hand.
+- Fixed: a session killed from the host left its 2 MB stage directory in
+  `/dev/shm` after the watchdog restored stock. The next run now removes
+  finished leftovers and reports the earlier watchdog result (`stale-stage`
+  receipt). Confirmed on the TV by killing a session and starting another. A
+  run killed during the upload still leaves its stage; that case is reported
+  but not removed.
