@@ -53,6 +53,10 @@ LANE 2 — bridge on the TV (root)
 LANE 3 — native (root)
 vendor home engine ─► route[0].component for /Launcher replaced ─► native-alvidaa / Free My TV
                       (no browser, no bounce, stock Settings preserved)
+
+LANE 4 — DirectFB C++ (root, experimental — 55A7KAU / MTK9602)
+alvidaa-supervisor (root) ─► stops hisenseUI ─► alvidaa-ui (UID 311, Mali GLES3 + DirectFB)
+                             (no Cobalt/Vue, ~17 ms frames, watchdog fallback to stock)
 ```
 
 Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](launcher/README.md), [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md), and [docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md).
