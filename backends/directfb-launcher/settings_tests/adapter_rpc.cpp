@@ -19,8 +19,8 @@ struct FakeModel;
 struct Object {virtual ~Object(){}FakeModel* owner=nullptr;std::string key,text;int value=40,min=0,max=100;std::vector<std::string> vector;lomodelapi::Observer* observer=nullptr;};
 struct FakeModel {
     std::recursive_mutex gate;std::map<std::string,Object> objects;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
-    RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0;
-    bool allowed=true,apply=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
+    RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0,actionError=0;
+    bool allowed=true,apply=false,applyPictureMode=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
     Object& object(const std::string& key){Object& o=objects[key];o.owner=this;o.key=key;return o;}
     static int type(void*,const std::string& key){if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
     static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
@@ -36,7 +36,11 @@ struct FakeModel {
     static void invoke(void* p,unsigned& request,const std::vector<lomodelapi::Argument>& args){
         auto& o=*static_cast<Object*>(p);o.owner->args=args;o.owner->writes.push_back(o.key);request=71;
         auto* observer=dynamic_cast<lomodelapi::ObserverAction*>(o.observer);assert(observer);o.owner->observer=observer;
-        observer->result(70,{});observer->result(71,{}); // synchronous and stale callbacks
+        observer->result(70,{});
+        if(o.owner->actionError){observer->error(71,o.owner->actionError);return;}
+        if(o.owner->applyPictureMode&&o.key=="kilby.sl2.action.video.set.picture.adjustment"&&!args.empty())
+            o.owner->object("kilby.sl2.i32.video.enum.picture.adjustment").value=std::stoi(args[0].value);
+        observer->result(71,{}); // synchronous and stale callbacks
     }
     NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;return a;}
     void value(int n){std::lock_guard<std::recursive_mutex> l(gate);object(controls[0].key).value=n;}
@@ -279,11 +283,139 @@ static void reviewedScalarSurvivesSlowReview(){
     ui.activate(0);assert(!ui.pending()&&model.count()==1&&ui.screen()==Controller::Screen::Message);
     assert(ui.suspend());
 }
+static void pictureSoundChoicesAndActions(){
+    FakeModel model;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=1;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").min=0;
+    model.object("kilby.sl2.i32.video.enum.picture.adjustment").max=11;
+    model.object("kilby.sl2.i32.video.hdr.flag").value=0;
+    model.object("kilby.sl2.i32.video.hdr.flag").min=0;
+    model.object("kilby.sl2.i32.video.hdr.flag").max=3;
+    model.object("kilby.sl2.i32.video.colour.intensity").value=50;
+    model.object("kilby.sl2.i32.video.hue").min=-50;
+    model.object("kilby.sl2.i32.video.hue").max=50;
+    model.object("kilby.sl2.i32.video.hue").value=0;
+    model.object("kilby.sl2.i32.video.color.space").min=0;
+    model.object("kilby.sl2.i32.video.color.space").max=1;
+    model.object("kilby.sl2.i32.video.color.space").value=1;
+    model.object("kilby.sl2.i32.video.autodimming.video").min=0;
+    model.object("kilby.sl2.i32.video.autodimming.video").max=4;
+    model.object("kilby.sl2.i32.video.autodimming.video").value=1;
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=0;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").min=0;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").max=4;
+    model.object("kilby.sl2.i32.video.enum.low.blue.light.level").value=0;
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=2;
+    model.object("kilby.sl2.i32.video.overscan").min=0;
+    model.object("kilby.sl2.i32.video.overscan").max=1;
+    model.object("kilby.sl2.i32.video.overscan").value=1;
+    model.object("kilby.sl2.i32.sound.enum.adjust").min=0;
+    model.object("kilby.sl2.i32.sound.enum.adjust").max=5;
+    model.object("kilby.sl2.i32.sound.enum.adjust").value=0;
+    model.object("kilby.sl2.i32.sound.spdif.mode").min=0;
+    model.object("kilby.sl2.i32.sound.spdif.mode").max=6;
+    model.object("kilby.sl2.i32.sound.spdif.mode").value=3;
+    Transport rpc(model);
+    // Hardware capability gate: LocalDimming fails closed when supported == 0.
+    Snapshot gated;assert(!rpc.read(Contract::LocalDimming,gated));
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=1;
+    assert(rpc.read(Contract::LocalDimming,gated)&&gated.choices.size()==4);
+    model.object("kilby.sl2.i32.video.local.dimming.supported").value=0;
+    // LowBlueLight flag=0 unavailable; flag=1 gives 3 choices; flag=2 gives 5 choices.
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=0;
+    assert(!rpc.read(Contract::LowBlueLight,gated));
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=1;
+    assert(rpc.read(Contract::LowBlueLight,gated)&&gated.choices.size()==3);
+    model.object("kilby.sl2.i32.video.low.blue.light.flag").value=2;
+    assert(rpc.read(Contract::LowBlueLight,gated)&&gated.choices.size()==5);
+    // ColourSpace filtered to model min..max (0..1 -> Auto, Native).
+    assert(rpc.read(Contract::ColourSpace,gated)&&gated.choices.size()==2&&gated.choices[1].label=="Native");
+    // Unknown HDR flag fails closed.
+    model.object("kilby.sl2.i32.video.hdr.flag").value=4;
+    assert(!rpc.read(Contract::PictureMode,gated));
+    model.object("kilby.sl2.i32.video.hdr.flag").value=0;
+
+    RpcQualification q;
+    q.serializedWorkerReads=true;
+    q.legacyScalarObservedWrites=true;
+    q.pictureSoundScalarObservedWrites=true;
+    Service service(rpc,q);
+
+    // PictureMode SDR choices & Action invocation with delayed getter readback.
+    Snapshot pm=awaitRead(service,Contract::PictureMode);
+    assert(pm.qualified&&pm.choices.size()==8&&pm.choices[0].value==1&&pm.choices[0].label=="Standard");
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Picture));
+    assert(ui.rows()[0].label=="Picture mode"&&ui.rows()[0].value=="Standard");
+    assert(ui.step(0,1)&&ui.pending()); // Standard(1) -> Dynamic(0)
+    for(int i=0;i<100&&model.count()==0;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(model.count()==1&&model.writes.back()=="kilby.sl2.action.video.set.picture.adjustment");
+    assert(model.args.size()==3&&model.args[0].value=="0"&&model.args[1].value=="1"&&model.args[2].value=="1");
+    // Action result alone does NOT settle before getter reflects value 0.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    service.ownership(true,1);ui.tick(settingsMonotonicMs());assert(ui.pending());
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=0;}
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Picture mode Dynamic"&&ui.rows()[0].value=="Dynamic");
+
+    // PictureMode action error settles immediately as Failed and releases action observer.
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.actionError=-7;}
+    assert(ui.step(0,1)&&ui.pending()); // Dynamic(0) -> Cinema Day(3)
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    Result stepRes=Result::Pending;int stepStat=0;
+    assert(!ui.pending()&&ui.stepResult(stepRes,stepStat)&&stepRes==Result::Failed&&stepStat==-7);
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.actionError=0;model.applyPictureMode=true;}
+    // Subsequent write works cleanly after error release (and HDR Dolby Vision choices refresh revision).
+    const uint64_t sdrRev=awaitRead(service,Contract::PictureMode).revision;
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.video.hdr.flag").value=2;model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=3;}
+    Snapshot dv;
+    for(int i=0;i<100;++i){service.ownership(true,1);if(service.read(Contract::PictureMode,dv)&&dv.revision!=sdrRev)break;std::this_thread::sleep_for(std::chrono::milliseconds(15));}
+    assert(dv.revision!=sdrRev&&dv.choices.size()==5&&dv.choices[0].label=="Dolby Vision Bright");
+
+    // Overscan binary toggle wraps on both Left and Right.
+    model.apply=true;
+    awaitRead(service,Contract::Overscan);
+    auto picRows=ui.rows();size_t overscanRow=picRows.size();
+    for(size_t i=0;i<picRows.size();++i)if(picRows[i].label=="Overscan"){overscanRow=i;break;}
+    assert(overscanRow<picRows.size()&&picRows[overscanRow].value=="On");
+    assert(ui.step(overscanRow,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Overscan Off"&&ui.rows()[overscanRow].value=="Off");
+
+    // SoundMode direct step + reviewed Confirm label formatting.
+    awaitRead(service,Contract::SoundMode);
+    ui.back();ui.activate(unsigned(Category::Sound));
+    auto soundRows=ui.rows();size_t soundModeRow=soundRows.size();
+    for(size_t i=0;i<soundRows.size();++i)if(soundRows[i].label=="Sound mode"){soundModeRow=i;break;}
+    assert(soundModeRow<soundRows.size()&&soundRows[soundModeRow].value=="Standard");
+    assert(ui.step(soundModeRow,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Sound mode Speech"&&ui.rows()[soundModeRow].value=="Speech");
+    ui.activate(soundModeRow);assert(ui.screen()==Controller::Screen::Scalar&&ui.rows()[0].value=="Speech");
+    ui.adjust(1);assert(ui.rows()[0].value=="Late Night");
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm&&ui.rows()[0].value=="Speech -> Late Night");
+    ui.back();ui.back();
+
+    // Colour & Tint sliders are qualified under pictureSoundScalarObservedWrites.
+    assert(awaitRead(service,Contract::Colour).qualified);
+    assert(awaitRead(service,Contract::Tint).qualified);
+
+    // Non-Picture/Sound contracts and all workflows MUST remain unqualified and refused.
+    for(const auto& d:descriptors()){
+        if(d.legacy<0&&!pictureSoundScalar(d.id)){
+            Request denied=request(d.id,900+unsigned(d.id));
+            assert(!service.submit(denied,true));
+        }
+    }
+    assert(ui.suspend());
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
     for(auto loss:{BoundaryLoss::Revoked,BoundaryLoss::StaleEpoch,BoundaryLoss::Cancelled,BoundaryLoss::ExpiredCapability,BoundaryLoss::ExpiredLease})finalAdmissionRejected(loss);
     admittedRevocation();uncertainSetter();rollbackAdmissionRevoked();
     reviewedScalarSurvivesSlowReview();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope and uncertain setter passed\n";
+    pictureSoundChoicesAndActions();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter and Picture/Sound choices passed\n";
 }

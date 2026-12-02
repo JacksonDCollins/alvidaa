@@ -353,13 +353,13 @@ static bool native_settings_ownership(bool force_loss=false) {
 static bool settings_trial_gesture=false;
 static bool native_settings_physical(void*,native_settings::Contract id) {
     const auto* descriptor=native_settings::descriptor(id);
-    if(!descriptor||descriptor->legacy<0)return false;
+    if(!descriptor||(descriptor->legacy<0&&!native_settings::pictureSoundScalar(id)))return false;
     native_settings_ownership();
     // The trial's single step is a supervised test input, not physical remote evidence.
     if(settings_trial)return settings_trial_gesture&&native_settings_owned&&id==native_settings::Contract::Volume;
     if(navigation_only||plex_trial)return false;
     // Select confirms a reviewed value. Left/Right is the stock-style immediate
-    // step, reachable only from a legacy scalar row (Controller::step).
+    // step, reachable only from an admitted scalar/choice row (Controller::step).
     return native_settings_owned&&(native_current_key==LAUNCH_SELECT||native_current_key==LAUNCH_LEFT||native_current_key==LAUNCH_RIGHT);
 }
 static int native_prepare_release(void*,int forced) {
@@ -1300,6 +1300,7 @@ int main(int argc,char** argv) {
     native_settings::RpcQualification settings_qualification;
     settings_qualification.serializedWorkerReads=true;
     settings_qualification.legacyScalarObservedWrites=true;
+    settings_qualification.pictureSoundScalarObservedWrites=true;
     std::unique_ptr<NativeSettingsRpc> settings_rpc;
     std::unique_ptr<SettingsAdapter> settings_owner;
     if((!navigation_only||settings_trial)&&!plex_trial&&model_service&&settings_qualification.serializedWorkerReads){

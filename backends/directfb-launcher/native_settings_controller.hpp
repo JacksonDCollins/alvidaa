@@ -19,7 +19,7 @@ private:
  int candidate_=0,editField_=0;std::string message_;unsigned pinLength_=0;uint64_t challenge_=0;
  // Immediate legacy-scalar step state: the latest settled step result and a short UI notice.
  bool direct_=false,stepDone_=false;Result stepResult_=Result::Pending;int stepStatus_=0;std::string notice_;
- static std::string valueText(Contract id,int value){const auto* d=descriptor(id);return d&&d->legacy>=0&&controls[d->legacy].toggle?(value?"On":"Off"):std::to_string(value);}
+ static std::string valueText(Contract id,const Snapshot& s,int value){for(const auto& c:s.choices)if(c.value==value)return c.label;const auto* d=descriptor(id);return d&&d->legacy>=0&&controls[d->legacy].toggle?(value?"On":"Off"):std::to_string(value);}
  static bool safeText(const std::string& s,size_t max){if(s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127)return false;return true;}
  bool read(Contract id,Snapshot& s)const {s=Snapshot();return adapter_.read&&adapter_.read(adapter_.context,id,s)&&s.available&&s.display.size()<=160&&safeText(s.display,160);}
  void clearSecrets(){entry_.clear();password_.clear();pinLength_=0;challenge_=0;pairingCode_.clear();bluetoothChallenge_=0;if(authorization_&&adapter_.revoke)adapter_.revoke(adapter_.context,authorization_);authorization_=0;authorizedGeneration_=authorizedSequence_=0;}
@@ -130,15 +130,27 @@ public:
  bool sensitive()const{return editing()||screen_==Screen::PairDialog;}
  bool hasAdapter()const{return adapter_.read!=nullptr;}
  int itemLegacy(size_t index)const{if(screen_!=Screen::Items||index>=items_.size())return -1;const auto* d=descriptor(items_[index]);return d?d->legacy:-1;}
+ bool itemStepable(size_t index)const{if(screen_!=Screen::Items||index>=items_.size())return false;const auto* d=descriptor(items_[index]);return d&&d->kind==Kind::Scalar&&(d->legacy>=0||pictureSoundScalar(d->id));}
  bool current(Contract id,Snapshot& s)const{return read(id,s);}
- // Stock-style immediate +/-1 (toggle for Mute) on one of the nine legacy
- // scalar rows. Uses the same fresh-read, submit, Pending, cancel and suspend
- // barriers as the reviewed Confirm path; nothing else is reachable here.
+ // Stock-style immediate step on legacy scalars and admitted Picture/Sound rows.
+ // Uses the same fresh-read, submit, Pending, cancel and suspend barriers as
+ // the reviewed Confirm path; nothing else is reachable here.
  bool step(size_t index,int direction){
   if(pending_||screen_!=Screen::Items||index>=items_.size()||(direction!=-1&&direction!=1))return false;
-  const auto* d=descriptor(items_[index]);if(!d||d->kind!=Kind::Scalar||d->legacy<0)return false;
+  const auto* d=descriptor(items_[index]);if(!d||d->kind!=Kind::Scalar||(d->legacy<0&&!pictureSoundScalar(d->id)))return false;
   Snapshot s;int value=0;
-  if(!read(d->id,s)||!writable(*d,s)||!native_settings::next(unsigned(d->legacy),s.value,s.minimum,s.maximum,direction,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
+  if(!read(d->id,s)||!writable(*d,s)){notice_=std::string(d->label)+" cannot be changed now";return false;}
+  if(d->legacy>=0){
+   if(!native_settings::next(unsigned(d->legacy),s.value,s.minimum,s.maximum,direction,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
+  }else if(!s.choices.empty()){
+   size_t at=s.choices.size();for(size_t i=0;i<s.choices.size();++i)if(s.choices[i].value==s.value){at=i;break;}
+   if(at>=s.choices.size()){notice_=std::string(d->label)+" cannot be changed now";return false;}
+   if(s.choices.size()==2)value=s.choices[(at+1)%2].value;
+   else {int next=int(at)+direction;if(next<0||size_t(next)>=s.choices.size())return false;value=s.choices[size_t(next)].value;}
+  }else {
+   int64_t next=int64_t(s.value)+direction;if(next<s.minimum||next>s.maximum)return false;value=int(next);
+  }
+  if(!scalarDomain(d->id,s,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
   if(value==s.value)return false;
   clearSecrets();changePinFlow_=false;selected_=d->id;snapshot_=s;candidate_=value;direct_=true;stepDone_=false;
   submit();if(pending_)return true;
@@ -149,7 +161,7 @@ public:
  std::vector<ViewRow> rows()const{
   std::vector<ViewRow> out;
   if(screen_==Screen::Categories){for(unsigned c=0;c<9;++c)out.push_back({categoryName(Category(c)),"","Open native settings"});}
-  else if(screen_==Screen::Items){for(Contract id:items_){const auto* d=descriptor(id);Snapshot s;bool available=read(id,s);std::string state=d->kind==Kind::Prohibited?"Prohibited":d->kind==Kind::Unqualified?"Not qualified":!available?"Unavailable":s.display.empty()?valueText(id,s.value):s.display;out.push_back({d->label,state,d->kind==Kind::Scalar&&d->legacy>=0?"Left / right: change now; OK: edit and review":d->kind==Kind::Scalar?"OK: edit; changes require fresh policy approval":d->evidence});}}
+  else if(screen_==Screen::Items){for(Contract id:items_){const auto* d=descriptor(id);Snapshot s;bool available=read(id,s);std::string state=d->kind==Kind::Prohibited?"Prohibited":d->kind==Kind::Unqualified?"Not qualified":!available?"Unavailable":s.display.empty()?valueText(id,s,s.value):s.display;out.push_back({d->label,state,d->kind==Kind::Scalar&&(d->legacy>=0||pictureSoundScalar(id))?"Left / right: change now; OK: edit and review":d->kind==Kind::Scalar?"OK: edit; changes require fresh policy approval":d->evidence});}}
   else if(screen_==Screen::Scalar){out.push_back({"Value",std::to_string(candidate_),"Left / right changes the draft; OK reviews"});for(const auto& c:snapshot_.choices)if(c.value==candidate_)out[0].value=c.label;out.push_back({"Review change","","Nothing is written until confirmation"});out.push_back({"Cancel","","Keep current device value"});}
   else if(screen_==Screen::NetworkForm){if(selected_==Contract::WifiConnect){out.push_back({"Network name (SSID)",network_.ssid,"Select a discovered network or enter its exact SSID"});out.push_back({"Access point (BSSID)",network_.bssid,"Exact MAC address; not a display label"});out.push_back({"Password",password_.size()?"Entered":"Not entered","Never stored in home preferences or view checkpoints"});out.push_back({"Security",wirelessSecurityName(network_.security),"OK: cycle independently qualified security modes"});out.push_back({"Review connection","","Requires wireless mode, owned interface and rollback admission"});}
    else {const std::string values[]={network_.address,network_.mask,network_.gateway,network_.dns1,network_.dns2};const char* labels[]={"IP address","Subnet mask","Gateway","Primary DNS","Secondary DNS"};for(int i=0;i<5;++i)out.push_back({labels[i],values[i],"IPv4 dotted decimal; all five values required"});out.push_back({"Review manual IPv4","","Requires an owned Ethernet interface and rollback admission"});}out.push_back({"Cancel","","Discard network draft"});}
@@ -159,7 +171,7 @@ public:
   else if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions)return managedRows();
   else if(screen_==Screen::PairDialog){out.push_back({"Compare the code on both devices",pairingCode_,"Approve only if both devices show the same code"});out.push_back({"Codes match","","Allow this pairing challenge"});out.push_back({"Reject pairing","","Do not pair with this device"});}
   else if(screen_==Screen::PinInfo){out.push_back({"Enter PIN for current challenge","","Only an active vendor-verifiable challenge can be confirmed"});out.push_back({"Cancel","","No stored PIN is ever read or compared locally"});}
-  else if(screen_==Screen::Confirm){std::string summary="Physical OK submits once; device policy is checked again",value;const auto* d=descriptor(selected_);if(d&&d->kind==Kind::Scalar){value=std::to_string(snapshot_.value)+" -> "+std::to_string(candidate_);for(const auto& c:snapshot_.choices)if(c.value==candidate_)summary="New value: "+c.label;}else if(selected_==Contract::WifiConnect){value=wirelessSecurityName(network_.security);summary="Connect to "+network_.ssid+" ("+network_.bssid+")";}else if(selected_==Contract::WiredStatic){value=network_.address;summary="Apply manual IPv4; mask "+network_.mask+", gateway "+network_.gateway;}else if(selected_==Contract::InputLocks){value=enabled_?"Locked":"Unlocked";summary="Change input lock: "+target_;}else if(selected_==Contract::ChannelAttributeSet){value=enabled_?"On":"Off";summary="Change selected channel attribute: "+target_;}else if(selected_==Contract::BluetoothSelect||selected_==Contract::BluetoothDelete){summary=title()+": "+target_;}else if(selected_==Contract::ManualTune||selected_==Contract::AutoTune){summary="Scan Australian DVB-T; existing channel data may change";value=selected_==Contract::ManualTune?target_:"Automatic";}else if(selected_==Contract::ChangePin){value="New PIN masked";summary="Replace parental PIN using the single-use vendor-authorized grant";}else if(selected_==Contract::PinConfirm){value="PIN masked";summary="Send entered PIN to the current vendor challenge; no local unlock";}out.push_back({"Confirm",value,summary});out.push_back({"Cancel","","Discard draft; do not change device state"});}
+  else if(screen_==Screen::Confirm){std::string summary="Physical OK submits once; device policy is checked again",value;const auto* d=descriptor(selected_);if(d&&d->kind==Kind::Scalar){value=valueText(selected_,snapshot_,snapshot_.value)+" -> "+valueText(selected_,snapshot_,candidate_);for(const auto& c:snapshot_.choices)if(c.value==candidate_)summary="New value: "+c.label;}else if(selected_==Contract::WifiConnect){value=wirelessSecurityName(network_.security);summary="Connect to "+network_.ssid+" ("+network_.bssid+")";}else if(selected_==Contract::WiredStatic){value=network_.address;summary="Apply manual IPv4; mask "+network_.mask+", gateway "+network_.gateway;}else if(selected_==Contract::InputLocks){value=enabled_?"Locked":"Unlocked";summary="Change input lock: "+target_;}else if(selected_==Contract::ChannelAttributeSet){value=enabled_?"On":"Off";summary="Change selected channel attribute: "+target_;}else if(selected_==Contract::BluetoothSelect||selected_==Contract::BluetoothDelete){summary=title()+": "+target_;}else if(selected_==Contract::ManualTune||selected_==Contract::AutoTune){summary="Scan Australian DVB-T; existing channel data may change";value=selected_==Contract::ManualTune?target_:"Automatic";}else if(selected_==Contract::ChangePin){value="New PIN masked";summary="Replace parental PIN using the single-use vendor-authorized grant";}else if(selected_==Contract::PinConfirm){value="PIN masked";summary="Send entered PIN to the current vendor challenge; no local unlock";}out.push_back({"Confirm",value,summary});out.push_back({"Cancel","","Discard draft; do not change device state"});}
   else if(screen_==Screen::Pending){out.push_back({message_,quarantined_?"Blocked":"Pending","Success is not inferred from submission or elapsed time"});out.push_back({"Cancel operation","","Wait for acknowledged cleanup; no reboot fallback"});}
   else if(screen_==Screen::Message)out.push_back({message_,"","OK or Back returns"});
   return out;
@@ -221,7 +233,7 @@ public:
      // Show the re-read device value; any failure keeps (and shows) the previous value.
      direct_=false;stepDone_=true;stepResult_=result.result;stepStatus_=result.setterStatus;changePinFlow_=false;++generation_;
      const auto* d=descriptor(selected_);const std::string label=d?d->label:"Setting";Snapshot after;
-     if(result.result==Result::Succeeded)notice_=read(selected_,after)?(after.value==candidate_?label+" "+valueText(selected_,after.value):label+" change not confirmed"):label+" changed";
+     if(result.result==Result::Succeeded)notice_=read(selected_,after)?(after.value==candidate_?label+" "+valueText(selected_,after,after.value):label+" change not confirmed"):label+" changed";
      else notice_=result.result==Result::Cancelled?label+" change cancelled":label+" change failed; previous value kept";
      listItems();return true;
     }

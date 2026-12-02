@@ -2,7 +2,9 @@
 #pragma once
 #include "native_model_service.hpp"
 #include "native_settings_contracts.hpp"
+#include <initializer_list>
 #include <memory>
+#include <utility>
 
 // Internal transport only: no raw writable key is accepted from UI/catalog data.
 // New workflow setters are deliberately not admission: the adapter below has a
@@ -61,6 +63,72 @@ private:
         return true;
     }
     void disconnectAction(){if(actionAccess_)abi_.disconnect(abi_.root,actionKey_,action_.get(),actionAccess_);actionAccess_=nullptr;action_.reset();actionKey_.clear();}
+    static void fillChoices(native_settings::Snapshot& out,std::initializer_list<std::pair<int,const char*>> items){
+        out.choices.clear();
+        for(const auto& item:items)if(out.minimum<=item.first&&item.first<=out.maximum)out.choices.push_back({item.first,item.second});
+    }
+    bool populateScalarChoices(native_settings::Contract id,native_settings::Snapshot& out){
+        using namespace native_settings;
+        switch(id){
+        case Contract::PictureMode:{
+            if(!abi_.type||abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
+            int hdr=0;
+            if(abi_.type(abi_.root,"kilby.sl2.i32.video.hdr.flag")==1&&!number("kilby.sl2.i32.video.hdr.flag",hdr))return false;
+            if(hdr==0)fillChoices(out,{{1,"Standard"},{0,"Dynamic"},{3,"Cinema Day"},{2,"Cinema Night"},{9,"Filmmaker"},{5,"Sports"},{4,"Game"},{10,"PC"}});
+            else if(hdr==1)fillChoices(out,{{1,"HDR Standard"},{0,"HDR Dynamic"},{3,"HDR Day"},{2,"HDR Night"},{9,"Filmmaker"},{5,"HDR Sports"},{4,"HDR Game"},{11,"IMAX Cinema"}});
+            else if(hdr==2)fillChoices(out,{{3,"Dolby Vision Bright"},{2,"Dolby Vision Dark"},{1,"Dolby Vision Custom"},{9,"Filmmaker"},{4,"Dolby Vision Game"}});
+            else if(hdr==3)fillChoices(out,{{1,"HDR10+ Standard"},{0,"HDR10+ Dynamic"},{3,"HDR10+ Cinema"},{9,"Filmmaker"},{4,"HDR10+ Game"}});
+            else return false;
+            return !out.choices.empty();
+        }
+        case Contract::SoundMode:
+            fillChoices(out,{{0,"Standard"},{1,"Speech"},{2,"Late Night"},{3,"Music"},{4,"Theatre"},{5,"Sports"}});
+            return !out.choices.empty();
+        case Contract::ColourTemperature:
+            fillChoices(out,{{0,"Cool"},{1,"Standard"},{2,"Warm1"},{3,"Warm2"}});
+            return !out.choices.empty();
+        case Contract::AspectRatio:
+            fillChoices(out,{{13,"Auto"},{0,"16:9"},{1,"4:3"},{12,"Movie Zoom"},{3,"Dot to Dot"},{15,"21:9"}});
+            return !out.choices.empty();
+        case Contract::AdaptiveContrast:
+        case Contract::NoiseReduction:
+        case Contract::DigitalNoiseReduction:
+            fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"}});
+            return !out.choices.empty();
+        case Contract::ColourSpace:
+            fillChoices(out,{{0,"Auto"},{1,"Native"},{2,"BT.709"},{3,"DCI-P3"},{4,"BT.2020"},{5,"Adobe RGB"}});
+            return !out.choices.empty();
+        case Contract::Gamma:
+            fillChoices(out,{{4,"1.8"},{5,"1.9"},{0,"2.0"},{6,"2.1"},{1,"2.2"},{7,"2.3"},{2,"2.4"},{8,"2.5"},{9,"2.6"},{3,"BT.1886"}});
+            return !out.choices.empty();
+        case Contract::LocalDimming:{
+            int supported=0;
+            if(!number("kilby.sl2.i32.video.local.dimming.supported",supported)||supported==0)return false;
+            fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"}});
+            return !out.choices.empty();
+        }
+        case Contract::LowBlueLight:{
+            int flag=0;
+            if(!number("kilby.sl2.i32.video.low.blue.light.flag",flag)||flag<=0)return false;
+            if(flag==1)fillChoices(out,{{0,"Off"},{1,"On"},{2,"Auto"}});
+            else fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"},{4,"Very High"}});
+            return !out.choices.empty();
+        }
+        case Contract::Overscan:
+        case Contract::SurroundSound:
+        case Contract::DialogClarity:
+        case Contract::BassBoost:
+        case Contract::TruVolume:
+        case Contract::HdmiEarc:
+            fillChoices(out,{{0,"Off"},{1,"On"}});
+            return !out.choices.empty();
+        case Contract::DigitalAudioOut:
+            fillChoices(out,{{3,"Auto"},{1,"Pass Through"},{2,"PCM"},{4,"Dolby Digital"},{5,"Dolby Digital Plus"},{6,"DTS Surround"}});
+            return !out.choices.empty();
+        default:
+            return true;
+        }
+    }
 public:
     NativeSettingsRpc(Abi abi,std::recursive_mutex& gate):abi_(abi),gate_(gate){}
     explicit NativeSettingsRpc(NativeModelService& model):gate_(model.rpc_mutex_),model_(&model){
@@ -91,7 +159,7 @@ public:
             Connection c(*this,d->key);
             if(!abi_.integer||!abi_.minimum||!abi_.maximum||!attach(d->key,1,nullptr,c.access))return false;
             out.value=abi_.integer(c.access);out.minimum=abi_.minimum(c.access);out.maximum=abi_.maximum(c.access);
-            out.available=out.minimum<=out.value&&out.value<=out.maximum;
+            out.available=out.minimum<=out.value&&out.value<=out.maximum&&populateScalarChoices(id,out);
         }else if(id==Contract::NetworkStatus){out.available=number(d->key,out.value);}
         else if(id==Contract::NetworkAddress){out.available=text(d->key,out.display,64);}
         else if(id==Contract::InputLocks){

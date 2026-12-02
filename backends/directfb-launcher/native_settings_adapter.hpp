@@ -13,6 +13,7 @@ namespace native_settings {
 struct RpcQualification {
     bool serializedWorkerReads=false;
     bool legacyScalarObservedWrites=false;
+    bool pictureSoundScalarObservedWrites=false;
 };
 inline uint64_t settingsMonotonicMs(){return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 
@@ -29,7 +30,9 @@ template<class Transport> class NativeSettingsAdapter {
     uint64_t epoch_=0,lease_=0,revision_=0,lastGeneration_=0,lastSequence_=0,operationEpoch_=0,capabilityExpires_=0,readbackDeadline_=0;
     unsigned operationSource_=0;Request request_;Snapshot before_,verified_;Completion completion_;
     int setterStatus_=0;bool hasVerified_=false;
+    bool actionPending_=false;typename Transport::Tag actionTag_;
     static bool legacy(Contract id){const auto* d=descriptor(id);return d&&d->legacy>=0;}
+    bool writableContract(Contract id)const{return (legacy(id)&&qualification_.legacyScalarObservedWrites)||(pictureSoundScalar(id)&&qualification_.pictureSoundScalarObservedWrites);}
     bool owner(uint64_t epoch){std::lock_guard<std::mutex> l(mutex_);return owned_&&epoch_==epoch&&lease_>settingsMonotonicMs();}
     void finish(Result result){std::lock_guard<std::mutex> l(mutex_);if(inFlight_||(result==Result::Succeeded&&cancel_))return;completion_.generation=request_.generation;completion_.sequence=request_.sequence;completion_.result=result;completion_.setterStatus=setterStatus_;completion_.settled=true;terminal_=true;mutated_=false;}
     void refresh(Contract id){
@@ -39,11 +42,12 @@ template<class Transport> class NativeSettingsAdapter {
         std::lock_guard<std::mutex> l(mutex_);Cache& c=cache_[unsigned(id)];
         if(!available||!sourceOk||!owned_||epoch!=epoch_||lease_<=settingsMonotonicMs()){c.snapshot=Snapshot();return;}
         const bool same=c.snapshot.available&&c.epoch==epoch&&c.source==source&&c.policy==allowed&&
-            c.snapshot.value==value.value&&c.snapshot.minimum==value.minimum&&c.snapshot.maximum==value.maximum;
+            c.snapshot.value==value.value&&c.snapshot.minimum==value.minimum&&c.snapshot.maximum==value.maximum&&
+            c.snapshot.choices==value.choices;
         if(!same&&revision_==UINT64_MAX){c.snapshot=Snapshot();return;}
         value.revision=same?c.snapshot.revision:++revision_;
         value.expires=settingsMonotonicMs()+1000;
-        value.qualified=legacy(id)&&qualification_.legacyScalarObservedWrites&&allowed&&scalarDomain(id,value,value.value);
+        value.qualified=writableContract(id)&&allowed&&scalarDomain(id,value,value.value);
         c.snapshot=value;c.epoch=epoch;c.source=source;c.policy=allowed;
     }
     void operation(){
@@ -60,10 +64,28 @@ template<class Transport> class NativeSettingsAdapter {
         if(mutated){
             // This is observed state, not proof of causation. Qualification must
             // establish readback ordering and absence of later setter effects.
+            if(actionPending_){
+                typename Transport::Observation ev;
+                while(rpc_.pollAction(actionTag_,ev)){
+                    rpc_.releaseAction();actionPending_=false;
+                    if(ev.error){
+                        {std::lock_guard<std::mutex> l(mutex_);setterStatus_=ev.code?ev.code:-1;}
+                        finish(Result::Failed);return;
+                    }
+                    break;
+                }
+            }
             const int desired=rollbackSent?prior.value:r.value;
-            // Stock bar for the nine legacy scalars: a getter after the setter
-            // must return the requested value within the bounded readback window.
-            if(fresh.value!=desired){if(legacy(r.id)&&settingsMonotonicMs()>=readbackDeadline_)finish(Result::Failed);return;}
+            // Stock bar for admitted Picture/Sound scalars: a getter after the setter
+            // or action must return the requested value within the bounded readback window.
+            if(fresh.value!=desired){
+                if(writableContract(r.id)&&settingsMonotonicMs()>=readbackDeadline_){
+                    if(actionPending_){rpc_.releaseAction();actionPending_=false;}
+                    finish(Result::Failed);
+                }
+                return;
+            }
+            if(actionPending_){rpc_.releaseAction();actionPending_=false;}
             if(!cancel||rollbackSent){
                 unsigned finalSource=0;
                 if(owner(epoch)&&rpc_.ownership(finalSource)&&finalSource==source&&rpc_.policy()){
@@ -77,12 +99,14 @@ template<class Transport> class NativeSettingsAdapter {
             // one restore, then separately observe restoration.
             r.value=prior.value;
         }else {
-            if(expires<=settingsMonotonicMs()||fresh.value!=prior.value||fresh.minimum!=prior.minimum||fresh.maximum!=prior.maximum){finish(Result::Rejected);return;}
+            if(actionPending_){rpc_.releaseAction();actionPending_=false;}
+            if(expires<=settingsMonotonicMs()||fresh.value!=prior.value||fresh.minimum!=prior.minimum||fresh.maximum!=prior.maximum||fresh.choices!=prior.choices){finish(Result::Rejected);return;}
             if(r.value==prior.value){finish(Result::Succeeded);return;}
         }
         fresh.available=true;fresh.qualified=true;fresh.revision=r.revision;fresh.expires=settingsMonotonicMs()+1000;
         std::vector<Step> plan;
         if(!validateRequest(r,fresh,settingsMonotonicMs())||!recipe(r,plan,&fresh)||plan.size()!=1){if(!mutated)finish(Result::Rejected);return;}
+        const bool isAction=plan[0].type==StepType::Action;
         {std::lock_guard<std::mutex> l(mutex_);if(!owned_||epoch_!=epoch||lease_<=settingsMonotonicMs())return;if(cancel_&&!mutated)return;}
         unsigned finalSource=0;
         if(!rpc_.ownership(finalSource)||finalSource!=source||!rpc_.policy()||!owner(epoch)){if(!mutated)finish(Result::Rejected);return;}
@@ -107,11 +131,12 @@ template<class Transport> class NativeSettingsAdapter {
         bool sent=false;int status=0;
         try {sent=rpc_.execute(r,fresh,settingsMonotonicMs(),0,tag,admit,&status);}
         catch(...) {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;throw;}
-        {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;setterStatus_=status;readbackDeadline_=settingsMonotonicMs()+1500;}
+        if(sent&&isAction){actionPending_=true;actionTag_=tag;}
+        {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;setterStatus_=status;readbackDeadline_=settingsMonotonicMs()+(isAction?2500:1500);}
         // An exception stays uncertain (worker stops, close keeps refusing).
-        // A returned non-zero numeric setter status on a legacy scalar is the
+        // A returned non-zero numeric setter status on an admitted scalar is the
         // stock failure bar: settled Failed, previous value is shown again.
-        if(!sent&&admitted&&status!=0&&legacy(r.id))finish(Result::Failed);
+        if(!sent&&admitted&&status!=0&&writableContract(r.id))finish(Result::Failed);
         else if(!sent&&!admitted&&!mutated)finish(Result::Rejected);
     }
     void run(){
@@ -163,7 +188,7 @@ public:
     bool submit(const Request& r,bool physical){
         // Reject secrets before copying ANY request fields; all secret/grant
         // workflows are unsupported until authoritative vendor contracts exist.
-        if(!physical||!legacy(r.id)||r.secretSize||!qualification_.legacyScalarObservedWrites||r.target.size()>160||
+        if(!physical||!writableContract(r.id)||r.secretSize||r.target.size()>160||
            !r.network.ssid.empty()||!r.network.bssid.empty()||!r.network.address.empty()||!r.network.mask.empty()||!r.network.gateway.empty()||!r.network.dns1.empty()||!r.network.dns2.empty())return false;
         std::lock_guard<std::mutex> l(mutex_);const uint64_t now=settingsMonotonicMs();
         if(!ready_||!owned_||lease_<=now||pending_||r.generation<lastGeneration_||(r.generation==lastGeneration_&&r.sequence<=lastSequence_))return false;
@@ -181,7 +206,7 @@ public:
         // value at once; any other terminal result forces a fresh read.
         if(completion_.result==Result::Succeeded&&hasVerified_&&owned_&&c.epoch==epoch_&&revision_!=UINT64_MAX){
             Snapshot v=verified_;v.revision=++revision_;v.expires=settingsMonotonicMs()+1000;
-            v.qualified=qualification_.legacyScalarObservedWrites&&c.policy&&scalarDomain(request_.id,v,v.value);c.snapshot=v;
+            v.qualified=writableContract(request_.id)&&c.policy&&scalarDomain(request_.id,v,v.value);c.snapshot=v;
         }else c.snapshot=Snapshot();
         hasVerified_=false;return true;
     }

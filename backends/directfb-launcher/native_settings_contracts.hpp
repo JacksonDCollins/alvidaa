@@ -20,7 +20,9 @@ enum class Contract : unsigned {
  ParentalAge, BlockUnrated, AgeRelated,
  NetworkStatus, NetworkAddress, NetworkScan, WiredDhcp, WiredStatic, WifiConnect,
  ManualTune, AutoTune, PinConfirm, ChangePin, InputLocks, ChannelEdit, Bluetooth,
- About, SoftwareUpdate, FactoryReset, WirelessMode, PictureMode, BluetoothSelect, BluetoothDelete, BluetoothEnable, BluetoothDisable, ChannelAttributeSet, Count
+ About, SoftwareUpdate, FactoryReset, WirelessMode, PictureMode, BluetoothSelect, BluetoothDelete, BluetoothEnable, BluetoothDisable, ChannelAttributeSet,
+ ColourTemperature, AspectRatio, AdaptiveContrast, NoiseReduction, DigitalNoiseReduction, LocalDimming, LowBlueLight, Overscan,
+ SurroundSound, DialogClarity, BassBoost, TruVolume, HdmiEarc, Count
 };
 enum class Kind { Scalar, ReadOnly, Workflow, Prohibited, Unqualified };
 struct Descriptor { Contract id; Category category; const char* label; Kind kind; const char* key; const char* evidence; int legacy; };
@@ -28,14 +30,30 @@ inline const std::vector<Descriptor>& descriptors() {
  static const std::vector<Descriptor> d={
 #define SC(id,cat,label,key,fn) {Contract::id,Category::cat,label,Kind::Scalar,key,fn,-1}
 #define OLD(id,cat,label,n) {Contract::id,Category::cat,label,Kind::Scalar,controls[n].key,"existing SDK scalar contract",n}
- OLD(Volume,Sound,"Volume",0),OLD(Mute,Sound,"Mute",1),OLD(Balance,Sound,"Balance",2),OLD(HeadphoneVolume,Sound,"Headphone volume",3),OLD(LipSync,Sound,"Lip sync",4),OLD(Backlight,Picture,"Backlight",5),OLD(Brightness,Picture,"Brightness",6),OLD(Contrast,Picture,"Contrast",7),OLD(Sharpness,Picture,"Sharpness",8),
- SC(Colour,Picture,"Colour intensity","kilby.sl2.i32.video.colour.intensity","setPQColor"),
- SC(Tint,Picture,"Tint","kilby.sl2.i32.video.hue","setTint"),
- SC(ColourSpace,Picture,"Colour space","kilby.sl2.i32.video.color.space","setColorSpace"),
- SC(Gamma,Picture,"HDMI gamma","kilby.sl2.i32.video.gamma","setHdmiGammaAdjustment"),
+ OLD(Volume,Sound,"Volume",0),OLD(Mute,Sound,"Mute",1),
  SC(SoundMode,Sound,"Sound mode","kilby.sl2.i32.sound.enum.adjust","setSoundMode"),
+ OLD(Balance,Sound,"Balance",2),OLD(HeadphoneVolume,Sound,"Headphone volume",3),OLD(LipSync,Sound,"Lip sync",4),
  SC(DigitalAudioOut,Sound,"Digital audio output","kilby.sl2.i32.sound.spdif.mode","setDigitalAudioOut"),
  SC(DigitalAudioDelay,Sound,"Digital audio delay","kilby.sl2.i32.sound.spdif.delay.time","setDigitalAudioDelay: 0..25"),
+ SC(SurroundSound,Sound,"Surround sound","kilby.sl2.i32.sound.dts.surround.sound","setDtsSurroundSound"),
+ SC(DialogClarity,Sound,"Dialogue clarity","kilby.sl2.i32.sound.dts.dialog.clarity","setDtsDialogClarity"),
+ SC(BassBoost,Sound,"Bass boost","kilby.sl2.i32.sound.dts.bass.boost","setDtsBassBoost"),
+ SC(TruVolume,Sound,"TruVolume","kilby.sl2.i32.sound.dts.tru.volume","setDtsTruVolume"),
+ SC(HdmiEarc,Sound,"HDMI eARC","kilby.sl2.i32.sound.earc.switch.value","setEarcSwitch"),
+ {Contract::PictureMode,Category::Picture,"Picture mode",Kind::Scalar,"kilby.sl2.i32.video.enum.picture.adjustment","setPictureMode: action.video.set.picture.adjustment [value,1,1]",-1},
+ OLD(Backlight,Picture,"Backlight",5),OLD(Brightness,Picture,"Brightness",6),OLD(Contrast,Picture,"Contrast",7),OLD(Sharpness,Picture,"Sharpness",8),
+ SC(Colour,Picture,"Colour intensity","kilby.sl2.i32.video.colour.intensity","setPQColor"),
+ SC(Tint,Picture,"Tint","kilby.sl2.i32.video.hue","setTint"),
+ SC(ColourTemperature,Picture,"Colour temperature","kilby.sl2.i32.video.enum.colour.temperature","setColorTemperature"),
+ SC(AspectRatio,Picture,"Aspect ratio","kilby.sl2.i32.video.format","setAspectRatio"),
+ SC(AdaptiveContrast,Picture,"Adaptive contrast","kilby.sl2.i32.video.dynamic.contrast","setAdaptiveContrast"),
+ SC(NoiseReduction,Picture,"Noise reduction","kilby.sl2.i32.video.enum.dnc","setNoiseReduction"),
+ SC(DigitalNoiseReduction,Picture,"MPEG noise reduction","kilby.sl2.i32.video.enum.mpeg.nc","setMpegNoiseReduction"),
+ SC(ColourSpace,Picture,"Colour space","kilby.sl2.i32.video.color.space","setColorSpace"),
+ SC(Gamma,Picture,"HDMI gamma","kilby.sl2.i32.video.gamma","setHdmiGammaAdjustment"),
+ SC(LocalDimming,Picture,"Local dimming","kilby.sl2.i32.video.autodimming.video","setLocalDimming"),
+ SC(LowBlueLight,Picture,"Low blue light","kilby.sl2.i32.video.enum.low.blue.light.level","setLowBlueLight"),
+ SC(Overscan,Picture,"Overscan","kilby.sl2.i32.video.overscan","setOverscan"),
  SC(CecControl,Inputs,"HDMI-CEC control","kilby.sl2.i32.cec.functionality","setCecControl"),
  SC(CecAutoPowerOff,Inputs,"CEC device auto power off","kilby.sl2.i32.cec.remote.standby","setCecAutoPowerOff"),
  SC(CecAutoPowerOn,Inputs,"CEC device auto power on","kilby.sl2.i32.cec.device.autoon","setCecAutoPowerOn"),
@@ -75,7 +93,6 @@ inline const std::vector<Descriptor>& descriptors() {
  {Contract::About,Category::Support,"Device information",Kind::ReadOnly,"","integration supplies non-secret device summary",-1},
  {Contract::SoftwareUpdate,Category::Support,"Software update",Kind::Prohibited,"","OTA prohibited",-1},
  {Contract::WirelessMode,Category::Network,"Enable wireless interface",Kind::Workflow,"kilby.sl2.action.network.wireless.set","setNetworkType: WIRELESS=2, ip-config=0",-1},
- {Contract::PictureMode,Category::Picture,"Picture mode",Kind::Scalar,"kilby.sl2.i32.video.enum.picture.adjustment","setPictureMode: action.video.set.picture.adjustment [value,1,1]",-1},
  {Contract::BluetoothSelect,Category::Sound,"Select Bluetooth device",Kind::Workflow,"kilby.sl2.action.bluetooth.device.select","changeBTDeviceStatus: pair/connect/disconnect",-1},
  {Contract::BluetoothDelete,Category::Sound,"Forget Bluetooth device",Kind::Workflow,"kilby.sl2.action.bluetooth.device.delete","changeBTDeviceStatus: UNPAIRE=1",-1},
  {Contract::BluetoothEnable,Category::Sound,"Enable Bluetooth",Kind::Workflow,"kilby.sl2.action.bluetooth.enable","setBTStatus ON",-1},
@@ -88,10 +105,11 @@ inline const std::vector<Descriptor>& descriptors() {
 }
 inline const Descriptor* descriptor(Contract id){for(const auto& d:descriptors())if(d.id==id)return &d;return nullptr;}
 inline const char* categoryName(Category c){static const char* names[]={"Picture","Sound","Network","Channels","Parental controls","Inputs and HDMI-CEC","Accessibility","System, time and language","Support"};unsigned i=unsigned(c);return i<9?names[i]:"Settings";}
-struct Choice { int value; std::string label; };
+struct Choice { int value; std::string label; bool operator==(const Choice& b)const{return value==b.value&&label==b.label;} };
 // Integration supplies independently qualified domains, NOT arbitrary key names.
 // revision binds all domain/policy/challenge information to submit-time revalidation.
 inline bool internalContract(Contract id){return id==Contract::BluetoothSelect||id==Contract::BluetoothDelete||id==Contract::BluetoothEnable||id==Contract::BluetoothDisable||id==Contract::ChannelAttributeSet;}
+inline bool pictureSoundScalar(Contract id){const auto* d=descriptor(id);return d&&d->kind==Kind::Scalar&&d->legacy<0&&(d->category==Category::Picture||d->category==Category::Sound);}
 struct Snapshot {
  bool available=false,qualified=false; uint64_t revision=0,expires=0;
  int value=0,minimum=0,maximum=0; std::vector<Choice> choices;
@@ -149,11 +167,13 @@ inline bool validSnapshot(const Snapshot& s,uint64_t now){return s.available&&s.
 inline bool scalarDomain(Contract id,const Snapshot& s,int value){
  const auto* d=descriptor(id);if(!d||d->kind!=Kind::Scalar||s.minimum>s.maximum||value<s.minimum||value>s.maximum)return false;
  if(d->legacy>=0){const auto& c=controls[d->legacy];if(s.minimum<c.minimum||s.maximum>c.maximum)return false;}
+ if(id==Contract::Colour&&(s.minimum<0||s.maximum>100))return false;
+ if(id==Contract::Tint&&(s.minimum<-50||s.maximum>50))return false;
  if(id==Contract::DigitalAudioDelay&&(s.minimum<0||s.maximum>25))return false;
  if(id==Contract::VoiceVolume&&(s.minimum<0||s.maximum>100))return false;
  if(!s.choices.empty()){if(s.choices.size()>256)return false;bool found=false;for(const auto& c:s.choices){if(c.label.empty()||c.label.size()>80||c.value<s.minimum||c.value>s.maximum)return false;if(c.value==value)found=true;}return found;}
  // Only controls with evidenced scalar bounds may be exposed as unlabelled sliders.
- return d->legacy>=0||id==Contract::DigitalAudioDelay||id==Contract::VoiceVolume;
+ return d->legacy>=0||id==Contract::Colour||id==Contract::Tint||id==Contract::DigitalAudioDelay||id==Contract::VoiceVolume;
 }
 inline bool ipv4(const std::string& text,uint32_t* output=nullptr){
  uint32_t value=0;size_t at=0;for(unsigned part=0;part<4;++part){unsigned n=0,digits=0;while(at<text.size()&&text[at]>='0'&&text[at]<='9'){n=n*10+unsigned(text[at++]-'0');if(++digits>3||n>255)return false;}if(!digits)return false;value=(value<<8)|n;if(part<3&&(at>=text.size()||text[at++]!='.'))return false;}if(at!=text.size())return false;if(output)*output=value;return true;
