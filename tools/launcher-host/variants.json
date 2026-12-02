@@ -35,7 +35,8 @@
       "parts": ["native-platform.js", "free-my-tv-native.js", "free-my-tv-native-75u8qtuk.js", "native-entry.js"],
       "license": "third-party/free-my-tv/LICENSE",
       "verified": [
-        { "model": "75U7KQ", "firmware": "V0000.09.09O.P0930" }
+        { "model": "75U7KQ", "firmware": "V0000.09.09O.P0930" },
+        { "model": "65A67GEVS", "firmware": "V0000.09.09O.P0930" }
       ]
     },
     {
