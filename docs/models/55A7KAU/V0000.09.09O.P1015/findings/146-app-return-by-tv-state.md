@@ -67,11 +67,11 @@ It also contains account tokens, so filter before copying anything out.
 
 ## Open
 
-- Whether a picture setting reaches the panel is unverified. The launcher
-  makes the same call as stock (`setIntValue` on
-  `kilby.sl2.i32.video.brightness`), but the owner saw no change. Picture
-  processing may simply not act on the launcher's graphics layer; Backlight,
-  or a look at an HDMI input after the change, would tell.
+- Backlight changes are visible on the panel (owner, `fmtv-20261202T045550Z`),
+  so scalar picture writes reach the hardware. Brightness makes the same call
+  as stock (`setIntValue` on `kilby.sl2.i32.video.brightness`) but was not
+  checked against video; no change was visible on the launcher's own screen,
+  which may be because picture processing does not act on the graphics layer.
 - Captures of Netflix and Prime Video are scrambled or black, so their screens
   cannot be checked unattended.
 - Fixed: a session killed from the host left its 2 MB stage directory in
