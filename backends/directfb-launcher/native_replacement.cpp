@@ -444,13 +444,17 @@ static bool settings_trial_gesture=false;
 static bool native_hotkey_volume=false;
 static bool native_settings_physical(void*,native_settings::Contract id) {
     const auto* descriptor=native_settings::descriptor(id);
-    if(!descriptor||(descriptor->legacy<0&&!native_settings::pictureSoundScalar(id)))return false;
+    if(!descriptor)return false;
+    const bool isScalar=descriptor->legacy>=0||native_settings::pictureSoundScalar(id)||native_settings::systemCecAccessibilityScalar(id);
+    const bool isWorkflow=native_settings::inputLockContract(id)||native_settings::networkWorkflowContract(id)||native_settings::bluetoothWorkflowContract(id);
+    if(!isScalar&&!isWorkflow)return false;
     native_settings_ownership();
     // The trial's single step is a supervised test input, not physical remote evidence.
     if(settings_trial)return settings_trial_gesture&&native_settings_owned&&id==native_settings::Contract::Volume;
     if(navigation_only||plex_trial)return false;
     if(native_hotkey_volume&&(id==native_settings::Contract::Volume||id==native_settings::Contract::Mute))
         return native_settings_owned;
+    if(isWorkflow)return native_settings_owned&&native_current_key==LAUNCH_SELECT;
     // Select confirms a reviewed value. Left/Right is the stock-style immediate
     // step, reachable only from an admitted scalar/choice row (Controller::step).
     return native_settings_owned&&(native_current_key==LAUNCH_SELECT||native_current_key==LAUNCH_LEFT||native_current_key==LAUNCH_RIGHT);
@@ -1451,6 +1455,10 @@ int main(int argc,char** argv) {
     settings_qualification.serializedWorkerReads=true;
     settings_qualification.legacyScalarObservedWrites=true;
     settings_qualification.pictureSoundScalarObservedWrites=true;
+    settings_qualification.systemCecAccessibilityScalarObservedWrites=true;
+    settings_qualification.inputLockWrites=true;
+    settings_qualification.networkWorkflows=true;
+    settings_qualification.bluetoothWorkflows=true;
     std::unique_ptr<NativeSettingsRpc> settings_rpc;
     std::unique_ptr<SettingsAdapter> settings_owner;
     if((!navigation_only||settings_trial)&&!plex_trial&&model_service&&settings_qualification.serializedWorkerReads){

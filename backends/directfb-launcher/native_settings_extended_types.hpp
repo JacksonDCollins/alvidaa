@@ -3,8 +3,8 @@
 #include <string>
 #include <vector>
 namespace native_settings {
-struct InputSource {std::string id,label;};
-struct BluetoothDevice {std::string address,label;int profile=0,state=0;};
+struct InputSource {std::string id,label;bool operator==(const InputSource& b)const{return id==b.id&&label==b.label;}};
+struct BluetoothDevice {std::string address,label;int profile=0,state=0;bool operator==(const BluetoothDevice& b)const{return address==b.address&&label==b.label&&profile==b.profile&&state==b.state;}};
 enum class BroadcastStandard { Unknown, DVB, ATSC, ISDB };
 enum class ChannelAttribute { Lock, Skip, Favourite };
 struct BroadcastChannel {std::string uid,label;BroadcastStandard standard=BroadcastStandard::Unknown;bool locked=false,skipped=false,favourite=false;};

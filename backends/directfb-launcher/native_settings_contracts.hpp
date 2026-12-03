@@ -22,7 +22,7 @@ enum class Contract : unsigned {
  ManualTune, AutoTune, PinConfirm, ChangePin, InputLocks, ChannelEdit, Bluetooth,
  About, SoftwareUpdate, FactoryReset, WirelessMode, PictureMode, BluetoothSelect, BluetoothDelete, BluetoothEnable, BluetoothDisable, ChannelAttributeSet,
  ColourTemperature, AspectRatio, AdaptiveContrast, NoiseReduction, DigitalNoiseReduction, LocalDimming, LowBlueLight, Overscan,
- SurroundSound, DialogClarity, BassBoost, TruVolume, HdmiEarc, Count
+ SurroundSound, DialogClarity, BassBoost, TruVolume, HdmiEarc, GameMode, InstantGameResponse, Count
 };
 enum class Kind { Scalar, ReadOnly, Workflow, Prohibited, Unqualified };
 struct Descriptor { Contract id; Category category; const char* label; Kind kind; const char* key; const char* evidence; int legacy; };
@@ -54,6 +54,8 @@ inline const std::vector<Descriptor>& descriptors() {
  SC(LocalDimming,Picture,"Local dimming","kilby.sl2.i32.video.autodimming.video","setLocalDimming"),
  SC(LowBlueLight,Picture,"Low blue light","kilby.sl2.i32.video.enum.low.blue.light.level","setLowBlueLight"),
  SC(Overscan,Picture,"Overscan","kilby.sl2.i32.video.overscan","setOverscan"),
+ SC(GameMode,Picture,"Game mode","kilby.sl2.i32.video.game.mode","setGameMode"),
+ SC(InstantGameResponse,Picture,"Instant game response","kilby.sl2.i32.video.enum.instant.game.response","setInstantGameResponse"),
  SC(CecControl,Inputs,"HDMI-CEC control","kilby.sl2.i32.cec.functionality","setCecControl"),
  SC(CecAutoPowerOff,Inputs,"CEC device auto power off","kilby.sl2.i32.cec.remote.standby","setCecAutoPowerOff"),
  SC(CecAutoPowerOn,Inputs,"CEC device auto power on","kilby.sl2.i32.cec.device.autoon","setCecAutoPowerOn"),
@@ -110,6 +112,23 @@ struct Choice { int value; std::string label; bool operator==(const Choice& b)co
 // revision binds all domain/policy/challenge information to submit-time revalidation.
 inline bool internalContract(Contract id){return id==Contract::BluetoothSelect||id==Contract::BluetoothDelete||id==Contract::BluetoothEnable||id==Contract::BluetoothDisable||id==Contract::ChannelAttributeSet;}
 inline bool pictureSoundScalar(Contract id){const auto* d=descriptor(id);return d&&d->kind==Kind::Scalar&&d->legacy<0&&(d->category==Category::Picture||d->category==Category::Sound);}
+inline bool systemCecAccessibilityScalar(Contract id){
+ switch(id){
+ case Contract::CecControl:case Contract::CecAutoPowerOff:case Contract::CecAutoPowerOn:case Contract::TvAutoPowerOn:
+ case Contract::Subtitles:case Contract::SubtitleEnabled:case Contract::AudioDescriptionMix:case Contract::AudioDescriptionVolume:
+ case Contract::HighContrast:case Contract::VoiceGuide:case Contract::VoiceRate:case Contract::VoicePitch:case Contract::VoiceVolume:
+ case Contract::TimeFormat:case Contract::DateFormat:case Contract::TimeZoneSync:case Contract::AutoSleep:
+  return true;
+ default:return false;
+ }
+}
+inline bool inputLockContract(Contract id){return id==Contract::InputLocks;}
+inline bool networkWorkflowContract(Contract id){
+ return id==Contract::NetworkScan||id==Contract::WiredDhcp||id==Contract::WiredStatic||id==Contract::WirelessMode||id==Contract::WifiConnect;
+}
+inline bool bluetoothWorkflowContract(Contract id){
+ return id==Contract::Bluetooth||id==Contract::BluetoothEnable||id==Contract::BluetoothDisable||id==Contract::BluetoothSelect||id==Contract::BluetoothDelete;
+}
 struct Snapshot {
  bool available=false,qualified=false; uint64_t revision=0,expires=0;
  int value=0,minimum=0,maximum=0; std::vector<Choice> choices;
@@ -170,10 +189,10 @@ inline bool scalarDomain(Contract id,const Snapshot& s,int value){
  if(id==Contract::Colour&&(s.minimum<0||s.maximum>100))return false;
  if(id==Contract::Tint&&(s.minimum<-50||s.maximum>50))return false;
  if(id==Contract::DigitalAudioDelay&&(s.minimum<0||s.maximum>25))return false;
- if(id==Contract::VoiceVolume&&(s.minimum<0||s.maximum>100))return false;
+ if((id==Contract::AudioDescriptionVolume||id==Contract::VoicePitch||id==Contract::VoiceVolume)&&(s.minimum<0||s.maximum>100))return false;
  if(!s.choices.empty()){if(s.choices.size()>256)return false;bool found=false;for(const auto& c:s.choices){if(c.label.empty()||c.label.size()>80||c.value<s.minimum||c.value>s.maximum)return false;if(c.value==value)found=true;}return found;}
  // Only controls with evidenced scalar bounds may be exposed as unlabelled sliders.
- return d->legacy>=0||id==Contract::Colour||id==Contract::Tint||id==Contract::DigitalAudioDelay||id==Contract::VoiceVolume;
+ return d->legacy>=0||id==Contract::Colour||id==Contract::Tint||id==Contract::DigitalAudioDelay||id==Contract::AudioDescriptionVolume||id==Contract::VoicePitch||id==Contract::VoiceVolume;
 }
 inline bool ipv4(const std::string& text,uint32_t* output=nullptr){
  uint32_t value=0;size_t at=0;for(unsigned part=0;part<4;++part){unsigned n=0,digits=0;while(at<text.size()&&text[at]>='0'&&text[at]<='9'){n=n*10+unsigned(text[at++]-'0');if(++digits>3||n>255)return false;}if(!digits)return false;value=(value<<8)|n;if(part<3&&(at>=text.size()||text[at++]!='.'))return false;}if(at!=text.size())return false;if(output)*output=value;return true;

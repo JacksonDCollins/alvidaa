@@ -16,13 +16,13 @@ struct RpcPause {
     void release(){std::lock_guard<std::mutex> l(mutex);released=true;cv.notify_all();}
 };
 struct FakeModel;
-struct Object {virtual ~Object(){}FakeModel* owner=nullptr;std::string key,text;int value=40,min=0,max=100;std::vector<std::string> vector;lomodelapi::Observer* observer=nullptr;};
+struct Object {virtual ~Object(){}FakeModel* owner=nullptr;std::string key,text;int value=40,min=0,max=100;std::vector<std::string> vector;std::vector<int> ivector;lomodelapi::Observer* observer=nullptr;};
 struct FakeModel {
     std::recursive_mutex gate;std::map<std::string,Object> objects;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
     RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0,actionError=0;
-    bool allowed=true,apply=false,applyPictureMode=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
+    bool allowed=true,apply=false,applyPictureMode=false,applyWorkflow=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
     Object& object(const std::string& key){Object& o=objects[key];o.owner=this;o.key=key;return o;}
-    static int type(void*,const std::string& key){if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
+    static int type(void*,const std::string& key){if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".vint32.")!=std::string::npos)return 3;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
     static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
     static void disconnect(void*,const std::string&,lomodelapi::Observer*,void* access){static_cast<Object*>(access)->observer=nullptr;}
     static int integer(void* p){return static_cast<Object*>(p)->value;}
@@ -31,6 +31,8 @@ struct FakeModel {
     static void text(void* p,std::string& s){s=static_cast<Object*>(p)->text;}
     static void size(void* p,int& n){n=int(static_cast<Object*>(p)->vector.size());}
     static void vector(void* p,std::vector<std::string>& v){v=static_cast<Object*>(p)->vector;}
+    static void intSize(void* p,int& n){n=int(static_cast<Object*>(p)->ivector.size());}
+    static void intVector(void* p,std::vector<int>& v){v=static_cast<Object*>(p)->ivector;}
     static int setInteger(void* p,int n){auto& o=*static_cast<Object*>(p);o.owner->setter.hit();o.owner->writes.push_back(o.key);o.owner->lastValue=n;if(o.owner->throwSetter)throw std::runtime_error("uncertain setter");if(o.owner->sendStatus)return o.owner->sendStatus;if(o.owner->apply)o.value=n;return 0;}
     static void setString(void* p,const std::string& s){auto& o=*static_cast<Object*>(p);o.owner->writes.push_back(o.key);o.text=s;}
     static void invoke(void* p,unsigned& request,const std::vector<lomodelapi::Argument>& args){
@@ -40,9 +42,25 @@ struct FakeModel {
         if(o.owner->actionError){observer->error(71,o.owner->actionError);return;}
         if(o.owner->applyPictureMode&&o.key=="kilby.sl2.action.video.set.picture.adjustment"&&!args.empty())
             o.owner->object("kilby.sl2.i32.video.enum.picture.adjustment").value=std::stoi(args[0].value);
+        if(o.owner->applyWorkflow){
+            if(o.key=="kilby.sl2.action.network.wireless.set"){
+                if(!o.owner->object("kilby.sl2.str.network.ssid").text.empty())o.owner->object("kilby.sl2.i32.network.enum.link").value=10;
+            }else if(o.key=="kilby.sl2.action.bluetooth.enable")o.owner->object("kilby.sl2.i32.bluetooth.enum.status").value=0;
+            else if(o.key=="kilby.sl2.action.bluetooth.disable")o.owner->object("kilby.sl2.i32.bluetooth.enum.status").value=1;
+            else if(o.key=="kilby.sl2.action.bluetooth.pair.choose"&&!args.empty()&&args[0].value=="1"){
+                auto& devs=o.owner->object("kilby.sl2.vstr.bluetooth.device.list").vector;
+                for(size_t i=0;i+3<devs.size();i+=4)if(devs[i+3]=="0")devs[i+3]="1";
+                o.owner->object("kilby.sl2.vstr.bluetooth.pairing.passkey").vector.clear();
+            }else if(o.key=="kilby.sl2.action.bluetooth.device.delete"&&!args.empty()){
+                auto& devs=o.owner->object("kilby.sl2.vstr.bluetooth.device.list").vector;
+                std::vector<std::string> kept;
+                for(size_t i=0;i+3<devs.size();i+=4)if(devs[i+1]!=args[0].value)kept.insert(kept.end(),devs.begin()+long(i),devs.begin()+long(i+4));
+                devs=kept;
+            }
+        }
         observer->result(71,{}); // synchronous and stale callbacks
     }
-    NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;return a;}
+    NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.intSize=intSize;a.intVector=intVector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;return a;}
     void value(int n){std::lock_guard<std::recursive_mutex> l(gate);object(controls[0].key).value=n;}
     size_t count(){std::lock_guard<std::recursive_mutex> l(gate);return writes.size();}
 };
@@ -410,6 +428,216 @@ static void pictureSoundChoicesAndActions(){
     }
     assert(ui.suspend());
 }
+static void systemCecAccessibilityAndReadOnly(){
+    FakeModel model;model.apply=true;
+    model.object("kilby.sl2.i32.cec.functionality").min=0;model.object("kilby.sl2.i32.cec.functionality").max=1;model.object("kilby.sl2.i32.cec.functionality").value=1;
+    model.object("kilby.sl2.i32.basic.settings.enum.dvb.mode.subtitle").min=0;model.object("kilby.sl2.i32.basic.settings.enum.dvb.mode.subtitle").max=2;model.object("kilby.sl2.i32.basic.settings.enum.dvb.mode.subtitle").value=0;
+    model.object("kilby.sl2.i32.tvservice.audiodescription.fader.mode").min=0;model.object("kilby.sl2.i32.tvservice.audiodescription.fader.mode").max=4;model.object("kilby.sl2.i32.tvservice.audiodescription.fader.mode").value=2;
+    model.object("kilby.sl2.i32.tvservice.audiodescription.volume").min=0;model.object("kilby.sl2.i32.tvservice.audiodescription.volume").max=100;model.object("kilby.sl2.i32.tvservice.audiodescription.volume").value=50;
+    model.object("kilby.sl2.i32.tts.rate").min=0;model.object("kilby.sl2.i32.tts.rate").max=4;model.object("kilby.sl2.i32.tts.rate").value=2;
+    model.object("kilby.sl2.i32.tts.pitch").min=0;model.object("kilby.sl2.i32.tts.pitch").max=100;model.object("kilby.sl2.i32.tts.pitch").value=30;
+    model.object("kilby.sl2.i32.datetime.format").min=0;model.object("kilby.sl2.i32.datetime.format").max=1;model.object("kilby.sl2.i32.datetime.format").value=0;
+    model.object("kilby.sl2.i32.datetime.date.pattern").min=0;model.object("kilby.sl2.i32.datetime.date.pattern").max=2;model.object("kilby.sl2.i32.datetime.date.pattern").value=1;
+    model.object("kilby.sl2.i32.timerfunctions.auto.sleep").min=0;model.object("kilby.sl2.i32.timerfunctions.auto.sleep").max=2;model.object("kilby.sl2.i32.timerfunctions.auto.sleep").value=0;
+    model.object("kilby.sl2.i32.video.game.mode").min=0;model.object("kilby.sl2.i32.video.game.mode").max=1;model.object("kilby.sl2.i32.video.game.mode").value=0;
+    model.object("kilby.sl2.i32.video.enum.instant.game.response").min=0;model.object("kilby.sl2.i32.video.enum.instant.game.response").max=2;model.object("kilby.sl2.i32.video.enum.instant.game.response").value=0;
+    model.object("kilby.sl2.i32.video.instant.game.response.supported").value=0;
+    model.object("kilby.sl2.i32.language.osd").min=0;model.object("kilby.sl2.i32.language.osd").max=76;model.object("kilby.sl2.i32.language.osd").value=1;
+    model.object("kilby.sl2.i32.network.enum.link").value=10;
+    model.object("kilby.sl2.i32.network.enum.networking").value=2;
+    model.object("kilby.sl2.str.network.ssid").text="HomeNet";
+    model.object("kilby.sl2.str.hisfactory.show.production.type").text="55U66GAVT";
+    model.object("kilby.sl2.str.hisfactory.chip.type").text="MTK9602";
+    model.object("kilby.sl2.str.hisfactory.software.show.version").text="V0000.09.09O.P1015";
+    Transport rpc(model);
+    Snapshot s;
+    // InstantGameResponse fails closed when unsupported, exposes min..max choices when supported.
+    assert(!rpc.read(Contract::InstantGameResponse,s));
+    model.object("kilby.sl2.i32.video.instant.game.response.supported").value=1;
+    assert(rpc.read(Contract::InstantGameResponse,s)&&s.choices.size()==3&&s.choices[2].label=="Medium");
+    // NetworkStatus and About produce bounded human-readable summaries.
+    assert(rpc.read(Contract::NetworkStatus,s)&&s.display=="Wi-Fi (HomeNet): Connected (DHCP)");
+    assert(rpc.read(Contract::About,s)&&s.display=="55U66GAVT | MTK9602 | V0000.09.09O.P1015");
+
+    RpcQualification q;
+    q.serializedWorkerReads=true;
+    q.pictureSoundScalarObservedWrites=true;
+    q.systemCecAccessibilityScalarObservedWrites=true;
+    Service service(rpc,q);
+    assert(awaitRead(service,Contract::CecControl).qualified);
+    assert(awaitRead(service,Contract::Subtitles).qualified);
+    assert(awaitRead(service,Contract::AudioDescriptionMix).qualified);
+    assert(awaitRead(service,Contract::AudioDescriptionVolume).qualified);
+    assert(awaitRead(service,Contract::VoiceRate).qualified);
+    assert(awaitRead(service,Contract::VoicePitch).qualified);
+    assert(awaitRead(service,Contract::TimeFormat).qualified);
+    assert(awaitRead(service,Contract::DateFormat).qualified);
+    assert(awaitRead(service,Contract::AutoSleep).qualified);
+    assert(awaitRead(service,Contract::GameMode).qualified);
+    assert(awaitRead(service,Contract::InstantGameResponse).qualified);
+    // Unmapped regional language / timezone scalars stay fail-closed.
+    assert(!awaitRead(service,Contract::OsdLanguage).qualified);
+
+    // Step HDMI-CEC control and AutoSleep through Controller.
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Inputs));
+    auto inRows=ui.rows();
+    assert(!inRows.empty()&&inRows[0].label=="HDMI-CEC control"&&inRows[0].value=="On");
+    assert(ui.step(0,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="HDMI-CEC control Off"&&ui.rows()[0].value=="Off");
+    ui.back();
+    ui.activate(unsigned(Category::System));
+    auto sysRows=ui.rows();size_t sleepRow=sysRows.size();
+    for(size_t i=0;i<sysRows.size();++i)if(sysRows[i].label=="Automatic sleep"){sleepRow=i;break;}
+    assert(sleepRow<sysRows.size()&&sysRows[sleepRow].value=="Off");
+    assert(ui.step(sleepRow,1)&&ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.takeNotice()=="Automatic sleep 3 hours"&&ui.rows()[sleepRow].value=="3 hours");
+    assert(ui.suspend());
+}
+static void workflowAdapterTests(){
+    FakeModel model;model.apply=true;model.applyWorkflow=true;
+    model.object("kilby.sl2.str.parental.lock.inputSource").text="";
+    model.object("kilby.sl2.vstr.source.input.name").vector={"HDMI1","0","HDMI 1","Original","HDMI2","0","HDMI 2","Original"};
+    model.object("kilby.sl2.i32.network.enum.networking").value=2;
+    model.object("kilby.sl2.i32.network.enum.ip-config").value=0;
+    model.object("kilby.sl2.i32.network.enum.link").value=5;
+    model.object("kilby.sl2.str.network.ip-address").text="192.0.2.10";
+    model.object("kilby.sl2.i32.network.enum.access-points.search").value=2;
+    model.object("kilby.sl2.vstr.network.access-points.ssid").vector={"HomeNet","GuestOpen"};
+    model.object("kilby.sl2.vstr.network.access-points.bssid").vector={"aa:bb:cc:dd:ee:01","aa:bb:cc:dd:ee:02"};
+    model.object("kilby.sl2.vint32.network.access-points.encrypted").ivector={3,0};
+    model.object("kilby.sl2.vint32.network.access-points.signal").ivector={85,60};
+    model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","1"};
+    model.object("kilby.sl2.i32.bluetooth.enum.status").value=1;
+    model.object("kilby.sl2.vstr.bluetooth.device.list").vector={"BT Speaker","00:11:22:33:44:55","5","0","Remote","66:77:88:99:AA:BB","6","1"};
+    model.object("kilby.sl2.vstr.bluetooth.pairing.passkey").vector={};
+    Transport rpc(model);
+    RpcQualification q;
+    q.serializedWorkerReads=true;
+    q.inputLockWrites=true;
+    q.networkWorkflows=true;
+    q.bluetoothWorkflows=true;
+    q.bluetoothDiscoveryMs=60;
+    Service service(rpc,q);
+
+    // 1. InputLocks: lock HDMI1, verify readback, then unlock HDMI1.
+    awaitRead(service,Contract::InputLocks);
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Inputs));
+    auto rows=ui.rows();size_t lockRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Input locks"){lockRow=i;break;}
+    assert(lockRow<rows.size());
+    ui.activate(lockRow);assert(ui.screen()==Controller::Screen::ManagedList);
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&model.object("kilby.sl2.str.parental.lock.inputSource").text=="HDMI1");
+    ui.back();ui.back();ui.back();
+
+    // 2. Successful NetworkScan -> Controller::Screen::Networks -> WifiConnect with password.
+    awaitRead(service,Contract::NetworkScan);awaitRead(service,Contract::WifiConnect);
+    ui.activate(unsigned(Category::Network));
+    rows=ui.rows();size_t scanRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Find wireless networks"){scanRow=i;break;}
+    assert(scanRow<rows.size());
+    ui.activate(scanRow);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<100&&model.object("kilby.sl2.i32.network.enum.access-points.search").value!=1;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.network.enum.access-points.search").value=2;}
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::Networks&&ui.rows().size()==2&&ui.rows()[0].label=="HomeNet");
+    ui.activate(0);assert(ui.screen()==Controller::Screen::NetworkForm);
+    // Enter 8-char password "abcdefgh" via Controller keyboard.
+    ui.activate(2);assert(ui.screen()==Controller::Screen::Editor);
+    for(size_t k=0;k<8;++k)ui.activate(k);
+    ui.activate(ui.keyboardSize()-1);assert(ui.screen()==Controller::Screen::NetworkForm);
+    awaitRead(service,Contract::WifiConnect);
+    ui.activate(4);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<200&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::Message&&ui.rows()[0].label=="Device confirmed the operation.");
+    assert(model.object("kilby.sl2.str.network.ssid").text=="HomeNet");
+    assert(model.object("kilby.sl2.str.network.encryption.passphrase").text=="abcdefgh");
+    assert(model.object("kilby.sl2.str.network.bssid").text=="aa:bb:cc:dd:ee:01");
+
+    // 3. Bluetooth: Enable -> Discover -> Pair with 6-digit PairDialog -> Forget through Controller.
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Sound));
+    rows=ui.rows();size_t btRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Bluetooth audio devices"){btRow=i;break;}
+    assert(btRow<rows.size());
+    awaitRead(service,Contract::Bluetooth);awaitRead(service,Contract::BluetoothEnable);
+    ui.activate(btRow);assert(ui.screen()==Controller::Screen::ManagedList);
+    // Enable Bluetooth (index 1).
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&model.object("kilby.sl2.i32.bluetooth.enum.status").value==0);
+    // Re-enter Bluetooth ManagedList -> Discover devices (index 0) runs search.start -> bounded window -> search.stop.
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Sound));
+    awaitRead(service,Contract::Bluetooth);
+    ui.activate(btRow);assert(ui.screen()==Controller::Screen::ManagedList);
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<200&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::ManagedList);
+    assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.bluetooth.search.stop")!=model.writes.end());
+    // Select BT Speaker (index 3 -> Pair), inject 6-digit passkey -> PairDialog -> Codes match -> Paired!
+    awaitRead(service,Contract::BluetoothSelect);
+    ui.activate(3);assert(ui.screen()==Controller::Screen::ManagedActions);
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<100&&std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.bluetooth.device.select")==model.writes.end();++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.vstr.bluetooth.pairing.passkey").vector={"482910"};}
+    for(int i=0;i<150&&ui.screen()!=Controller::Screen::PairDialog;++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(ui.screen()==Controller::Screen::PairDialog&&ui.rows()[0].value=="482910");
+    ui.activate(1); // "Codes match" -> pairChoice(..., true) -> action.bluetooth.pair.choose ["1"]
+    for(int i=0;i<150&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(10));}
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::Message&&ui.rows()[0].label=="Device confirmed the operation.");
+    assert(model.object("kilby.sl2.vstr.bluetooth.device.list").vector[3]=="1");
+    assert(ui.suspend());
+
+    // 4. Direct adapter checks (monotonic generation >= 100): NetworkScan cancel, WiredDhcp/WiredStatic/WirelessMode, BluetoothDelete.
+    Snapshot scanSnap=awaitRead(service,Contract::NetworkScan);assert(scanSnap.qualified);
+    Request scanCancel=request(Contract::NetworkScan,10);scanCancel.generation=100;scanCancel.revision=scanSnap.revision;
+    assert(service.submit(scanCancel,true));
+    for(int i=0;i<100&&model.object("kilby.sl2.i32.network.enum.access-points.search").value!=1;++i)std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(model.object("kilby.sl2.i32.network.enum.access-points.search").value==1);
+    assert(!service.cancel(scanCancel.generation,scanCancel.sequence));
+    Completion c=awaitCompletion(service,scanCancel);
+    assert(c.result==Result::Cancelled&&c.settled&&model.object("kilby.sl2.i32.network.enum.access-points.search").value==0);
+
+    Snapshot netSnap=awaitRead(service,Contract::WiredDhcp);
+    Request wired=request(Contract::WiredDhcp,20);wired.generation=101;wired.revision=netSnap.revision;
+    assert(service.submit(wired,true));
+    c=awaitCompletion(service,wired);assert(c.result==Result::Succeeded&&model.object("kilby.sl2.i32.network.enum.networking").value==1);
+    netSnap=awaitRead(service,Contract::WiredStatic);
+    Request statReq=request(Contract::WiredStatic,21);statReq.generation=102;statReq.revision=netSnap.revision;
+    statReq.network.address="192.0.2.50";statReq.network.mask="255.255.255.0";statReq.network.gateway="192.0.2.1";statReq.network.dns1="1.1.1.1";statReq.network.dns2="8.8.8.8";
+    assert(service.submit(statReq,true));
+    c=awaitCompletion(service,statReq);assert(c.result==Result::Succeeded&&model.object("kilby.sl2.i32.network.enum.ip-config").value==1&&model.object("kilby.sl2.str.network.ip-address").text=="192.0.2.50");
+    netSnap=awaitRead(service,Contract::WirelessMode);
+    Request wless=request(Contract::WirelessMode,22);wless.generation=103;wless.revision=netSnap.revision;
+    assert(service.submit(wless,true));
+    c=awaitCompletion(service,wless);assert(c.result==Result::Succeeded&&model.object("kilby.sl2.i32.network.enum.networking").value==2);
+
+    Snapshot btSnap=awaitRead(service,Contract::BluetoothDelete);
+    Request forget=request(Contract::BluetoothDelete,40);forget.generation=104;forget.revision=btSnap.revision;forget.target="00:11:22:33:44:55";forget.expectedState=1;
+    assert(service.submit(forget,true));
+    c=awaitCompletion(service,forget);assert(c.result==Result::Succeeded&&model.object("kilby.sl2.vstr.bluetooth.device.list").vector.size()==4);
+
+    // 5. PIN, Tuning, ChannelEdit, SoftwareUpdate, FactoryReset remain strictly refused.
+    for(auto blocked:{Contract::PinConfirm,Contract::ChangePin,Contract::ManualTune,Contract::AutoTune,Contract::ChannelEdit,Contract::ChannelAttributeSet,Contract::SoftwareUpdate,Contract::FactoryReset}){
+        Request denied=request(blocked,500+unsigned(blocked));denied.generation=200;
+        assert(!service.submit(denied,true));
+    }
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
@@ -417,5 +645,7 @@ int main(){
     admittedRevocation();uncertainSetter();rollbackAdmissionRevoked();
     reviewedScalarSurvivesSlowReview();
     pictureSoundChoicesAndActions();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter and Picture/Sound choices passed\n";
+    systemCecAccessibilityAndReadOnly();
+    workflowAdapterTests();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars and native workflows passed\n";
 }

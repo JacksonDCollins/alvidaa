@@ -116,11 +116,35 @@ Target: factor build/model constants into a `models.json`-style profile and
 validate whether DirectFB/Fusion/Mali contracts transfer to MTK9618 or MTK9655
 before promoting Lane 4 as the default rooted launcher.
 
+## Native TV settings parity (2026-12-03)
+
+Expanded `native_settings_contracts.hpp`, `native_settings_rpc.hpp`, `native_settings_adapter.hpp`,
+`native_settings_controller.hpp`, and `native_replacement.cpp` so everyday TV settings run natively
+without launching stock `hisenseUI`:
+
+- **Single-step & reviewed scalars:** Picture & Sound (including `GameMode` and capability-gated
+  `InstantGameResponse`), all four HDMI-CEC toggles, Accessibility (`Subtitles`, `SubtitleEnable`,
+  `AudioDescriptionMix`, `AudioDescriptionVolume`, `HighContrast`, `VoiceGuide`, `VoiceRate`,
+  `VoicePitch`, `VoiceVolume`), and System (`TimeFormat`, `DateFormat`, `TimeZoneSync`, `AutoSleep`).
+- **Read-only summaries:** `NetworkStatus` (`Wi-Fi (<SSID>)` / `Ethernet` + link state) and `About`
+  (`production.type | chip.type | software.show.version`).
+- **Multi-step workflows:** `InputLocks` (with cancel rollback), `NetworkScan` (with `vint32`
+  encrypted/signal vector reads and active-scan cancel stop), `WiredDhcp`, `WiredStatic`,
+  `WirelessMode`, `WifiConnect` (masked passphrase with RAII wipe), and `Bluetooth`
+  (`Enable`/`Disable`, bounded discovery + `search.stop`, `Select` with live 6-digit `PairDialog`
+  + `pairChoice`, and `Delete`).
+- **Fail-closed boundaries preserved:** Parental PIN (`PinConfirm`/`ChangePin`), Broadcast tuning,
+  Channel editing, Software Update, and Factory Reset remain strictly refused.
+- Verified via host unit tests (`test_native_settings*.py`, 97/97 launcher tests), ARMv7 cross-build
+  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), and a read-only live RPC verification on
+  55A7KAU (`V0000.09.09O.P1015`). Live mutating writes for Wi-Fi connect, Ethernet switching, and
+  Bluetooth pairing remain to be verified in person.
+
 ## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 
-Because `hisenseUI` is stopped, Network/Wi-Fi, Bluetooth, Channel tuning,
-Parental/PIN, System/Language, Dolby Atmos, and `hisenseUI`-hosted apps are
-unavailable or read-only natively.
+Retained as an optional fallback for remaining manufacturer-only or unqualified items (Channel
+tuning, Parental PIN, Dolby Atmos, advanced calibration, `hisenseUI`-hosted apps) while most
+everyday settings are now handled natively above.
 
 Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
 `supervisor/supervisor_main.cpp`:
