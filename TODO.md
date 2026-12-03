@@ -157,12 +157,17 @@ without a device observation stays labelled as a claim.
         - Non-Australian broadcast tuning profiles (DVB-C, DVB-S, ATSC, ISDB).
         - Niche / pro sub-menus: 5-band audio EQ, 2/20-point white balance / CMS,
           and custom input renaming.
-      - [ ] Extract 55A7KAU P1015 constants (`secure_exec`/JS hashes, UIDs/GIDs,
-        paths, hotkey table) into a model profile and validate on a second SoC
-        family (MTK9618 or MTK9655 `SystemUI`), including multi-model runtime
-        settings capability probing.
-      - [ ] Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
-        Lane 3 (`tools/launcher-host/native-alvidaa.js`).
+      - [x] Extract 55A7KAU P1015 constants (`secure_exec`/JS hashes, UIDs/GIDs,
+        paths, hotkey table) into a model-profile registry (`models.json`,
+        `supervisor/model_profile.hpp`, `install-standalone.py --model-profile`)
+        and add dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` runtime ABI +
+        dynamic graphics device group discovery (`native_model_abi.hpp`).
+      - [ ] Live second-SoC hardware validation (MTK9655 / MTK9618 `SystemUI`):
+        confirm provisional `kmq`/`kimodelrpc` mangled symbols via `nm -D` on
+        live libraries and verify `/APPS/alvidaa/directfb` staging, `SystemUI`
+        takeover, and runtime settings capability probing on hardware.
+      - [x] Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
+        Lane 3 (`tools/launcher-host/native-alvidaa.js` + `native-alvidaa.test.cjs`).
       - [ ] Retire legacy on-TV Node (`phoenix`) supervisor scripts once Group 3
         (`alvidaa-supervisor`) is live-verified on 55A7KAU.
 

@@ -65,7 +65,9 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Physical-input "No signal" card & Picture/Sound choice settings | Verified on 55A7KAU ([finding 147](../models/55A7KAU/V0000.09.09O.P1015/findings/147-group2-no-signal-and-settings.md)) |
 | Remote hot keys & CEC volume toast | Implemented & host-tested ([finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)); live 55A7KAU verification pending |
 | Standalone C++ supervisor & reversible boot-time install | Implemented, ARMv7 cross-compiled & offline-tested ([finding 149](../models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)); live 55A7KAU staging & cold-boot verification pending |
-| `alvidaa_clock_12h` toggle & OLED drifting idle clock | Implemented & host-tested (`test_native_parity.py`); live TV check pending |
+| Native TV settings parity, runtime capability probing & stock Settings escape hatch | Implemented, ARMv7 cross-compiled, host-tested & read-only RPC-verified on 55A7KAU; live mutating writes & physical Home-key return pending |
+| Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
+| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` / `mtk9618-systemui` provisional pending live `nm -D` & hardware validation) |
 
 Related research included in this PR:
 
@@ -83,11 +85,15 @@ The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-run
 python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
   --output firmware/55a7kau-09.09o/arm-runtime
 
-# Cross-build the ARMv7 binary (writes to gitignored firmware/directfb-launcher/):
+# Cross-build the ARMv7 binaries (writes to gitignored firmware/directfb-launcher/):
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --native-ui \
   --arm-runtime firmware/55a7kau-09.09o/arm-runtime \
   --vendor-headers /path/to/private-vendor-directfb-headers
+
+python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
+  --supervisor \
+  --arm-runtime firmware/55a7kau-09.09o/arm-runtime
 
 # Run an interactive physical-remote session (restores stock hisenseUI when stopped):
 python3 backends/directfb-launcher/tv-runner/run-fmtv.py \
@@ -103,35 +109,36 @@ no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
 ## Path to becoming the rooted default (graduation criteria)
 
 Lanes 1 (unrooted external server) and 3 (multi-model rooted Native Home in
-`tools/launcher-host/`) remain the recommended defaults today. Before promoting
-Lane 4 to the default for rooted TVs, five concrete milestones need to land:
+`tools/launcher-host/`) remain the recommended defaults today. Offline
+engineering for Lane 4 graduation is complete; remaining blockers are
+hardware-only validation:
 
-1. **Live 55A7KAU hardware verification** of Group 2 hotkeys/CEC toast and
-   Group 3 C++ supervisor + reversible boot-time install (including a forced
-   fallback drill and cold boot; see [TODO.md](../../TODO.md)).
-2. **Compressed on-disk assets:** `install-standalone.py plan` currently stages
-   ~47.4 MiB on `/var/local` (dominated by uncompressed `.rgba` wallpaper/icons).
-   Storing PNG/JPEG on flash and decoding on load or into `/dev/shm` should drop
-   persistent storage below ~8 MiB.
-3. **Model-profile abstraction & second SoC/engine validation:** Move 55A7KAU
-   P1015 constants (`secure_exec` SHA-256, stock JS SHA-256s, UIDs/GIDs,
-   paths, hotkey map) into a `models.json`-style profile and validate on a
-   second SoC family — specifically **MTK9618 or MTK9655 (`SystemUI`)**, which
-   covers the majority of rooted models in [inventory.json](../research/inventory.json).
-4. **Stock TV Settings escape hatch:** Add a one-click *"Open stock TV Settings
-   (temporary)"* handoff (or native workflows) so daily-driver users can change
-   Wi-Fi, Bluetooth, Channels, or PIN settings without SSH.
-5. **Lane 3 ↔ Lane 4 UX parity:**
-   - **Port from Lane 3 (`native-alvidaa.js`) → Lane 4:** curated gallery
-     backdrops (`Nordic Fjord`, `Obsidian Waves`, `Minimal Dark`) +
-     `alvidaa_wallpaper` switcher, 16 studio hardware/door PNGs
-     (`tools/launcher-host/input-art/png/`), input hiding (`alvidaa_hidden_inputs`),
-     input reordering (`alvidaa_input_order`), and explicit default boot input
-     (`alvidaa_boot_input`). (`alvidaa_clock_12h` and OLED drifting idle clock
-     are included in this pass.)
-   - **Port from Lane 4 → Lane 3 (`native-alvidaa.js`):** the in-UI App Groups
-     editor (`alvidaa_groups` create/rename/membership/delete), which already
-     shares the same preference schema.
+1. **Done offline — Compressed on-disk assets (`FRA2`):** zlib-compressed
+   `.rgba` rasters drop the standard `install-standalone.py plan` footprint
+   from ~47.4 MiB to **5.97 MiB** on flash.
+2. **Done offline — Native TV settings + stock Settings escape hatch:**
+   Everyday Picture/Sound/HDMI-CEC/Accessibility/System/Parental controls,
+   Wi-Fi/Ethernet, Bluetooth, picture/sound resets, and Australian DVB-T tuning
+   run natively with runtime capability probing (`native_settings_capabilities.hpp`),
+   backed by *"Open stock TV Settings (temporary)"* with physical Home-key return.
+3. **Done offline — Lane 3 ↔ Lane 4 UX parity:** Gallery backdrops, 16 studio
+   hardware/door PNGs, input hiding/reordering, explicit boot input, 12h clock,
+   and OLED drifting idle clock are in `alvidaa/shell.cpp`, and Lane 4's in-UI
+   App Groups CRUD editor (`alvidaa_groups`) is backported to `native-alvidaa.js`.
+4. **Done offline — Model-profile registry & dual IPC/RPC ABI:**
+   `backends/directfb-launcher/models.json`, `supervisor/model_profile.hpp`,
+   `native_model_abi.hpp` (runtime `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc`
+   selection + dynamic graphics device group discovery), and
+   `install-standalone.py --model-profile` remove 55A7KAU hardcoding.
+5. **Remaining (hardware-only):**
+   - **Live 55A7KAU verification:** Group 2 remote hotkeys/CEC toast, Group 3
+     `alvidaa-supervisor` + reversible boot-time install (including forced
+     fallback drill and cold boot), mutating native settings writes, and
+     physical Home-key return from stock Settings (see [TODO.md](../../TODO.md)).
+   - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** Confirm
+     provisional `kmq`/`kimodelrpc` mangled symbols via `nm -D` on live
+     MTK9655/MTK9618 libraries and verify `/APPS/alvidaa/directfb` staging +
+     `SystemUI` takeover on hardware.
    - **Retire legacy on-TV Node (`phoenix`) supervisor scripts** once Group 3
      is hardware-verified and trials migrate to `alvidaa-supervisor`.
 

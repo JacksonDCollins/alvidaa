@@ -102,19 +102,34 @@ LRU image cache on load without unpacking everything into `/dev/shm`.
 - Standard `install-standalone.py plan` footprint (excluding the optional 16.4 MiB CJK
   font) drops to **5.97 MiB** total on `/var/local`.
 
-## Model-profile abstraction & second SoC/engine validation (MTK9618 / MTK9655) (2026-12-02)
+## Model-profile abstraction & second SoC/engine validation (MTK9618 / MTK9655) (2026-12-02; abstraction implemented offline 2026-12-03)
 
-`backends/directfb-launcher/` currently pins 55A7KAU (`V0000.09.09O.P1015`,
-MTK9602 / `hisenseUI`) constants directly in C++ (`secure_exec` SHA-256, stock
-JS SHA-256s, UIDs `311`/`313`, GIDs `3010`/`3013`/`3016`, `/opt/hisenseUI/*`,
-`application-config-eu-au.ini` hotkeys). Most rooted units in
-`docs/research/inventory.json` run MTK9618 or MTK9655 with `SystemUI`
-(`/APPS/pkgs/tv.vidaa.app.operationui/...`, UID/GID `305:909`, mixed armhf and
-aarch64 userlands).
+Implemented offline across `native_model_abi.hpp`, `models.json`, `supervisor/model_profile.hpp`,
+`supervisor/process_guard.hpp`, `supervisor/app_profile.hpp`, `supervisor/supervisor_main.cpp`,
+`tv-runner/alvidaa-directfb-boot.sh`, and `tv-runner/install-standalone.py`:
 
-Target: factor build/model constants into a `models.json`-style profile and
-validate whether DirectFB/Fusion/Mali contracts transfer to MTK9618 or MTK9655
-before promoting Lane 4 as the default rooted launcher.
+- **Dual IPC/RPC runtime ABI (`native_model_abi.hpp`):** Dynamically resolves either
+  `liblmq.so` / `liblomodelrpc.so` (`MTK9602` / `hisenseUI`) or `libkmq.so` /
+  `libkimodelrpc.so` (`MTK9655` / `SystemUI`, per live 100U7SAU `V02.09.50U.Q0311`
+  findings in Discussion #103), selectable via `ALVIDAA_IPC_QUEUE` / `ALVIDAA_MODEL_RPC`
+  (`auto`, `lmq`/`kmq`, `lomodelrpc`/`kimodelrpc`). Also discovers supplementary graphics
+  device GIDs dynamically from `/dev/mali*`, `/dev/dri/*`, `/dev/fb*`, `/dev/fusion*`,
+  and `/dev/ump` instead of hardcoding `3010`/`3013`/`3016`.
+- **Multi-model registry (`models.json`):** Stores per-profile `installDir`,
+  `ipcQueue`, `modelRpc`, `procName`, `stockUiExes`, `lowerExes`, UIDs/GIDs,
+  `secure_exec` SHA-256 pinning, browser firmware pins, hotkey config path, and app
+  paths. Ships `mtk9602-hisenseui` (verified) plus provisional `mtk9655-systemui`
+  (`/APPS/alvidaa/directfb`, `SystemUI`, `kmq`/`kimodelrpc`) and `mtk9618-systemui`
+  (`auto`/`auto`).
+- **Supervisor & installer wiring:** `alvidaa-supervisor --profile` loads and validates
+  a staged `model-profile.json` (or `models.json --profile-id`), propagates
+  `ALVIDAA_IPC_QUEUE`/`ALVIDAA_MODEL_RPC`/`ALVIDAA_PROC_NAME` to the UID-311 UI child,
+  and `install-standalone.py --model-profile` defaults `--install-dir` from the profile,
+  stages `model-profile.json`, renders the boot hook fragment for the chosen `installDir`,
+  and enforces `/APPS` recursive-delete guards.
+- **Remaining (hardware-only):** Confirm provisional `kmq`/`kimodelrpc` mangled symbol
+  names against a live `nm -D` dump from MTK9655 (`libkmq.so` / `libkimodelrpc.so`) and
+  validate on MTK9655 or MTK9618 hardware before promoting Lane 4 as the rooted default.
 
 ## Native TV settings parity (2026-12-03)
 
@@ -217,6 +232,11 @@ Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
   guard), `alvidaa_input_order` (with `SettingsInputOrder` reorder subpage),
   and explicit default boot input (`alvidaa_boot_input`, with `BOOT` badge and
   3s cancellable boot auto-switch).
+- Backported Lane 4's in-UI **App groups** (`alvidaa_groups`) CRUD editor
+  (create/rename via OSK with 80-byte UTF-8 cap, add/remove members with
+  32-group / 128-member caps and stale-entry cleanup, delete confirmation, and
+  live dock/row projection) into Lane 3 (`tools/launcher-host/native-alvidaa.js`),
+  covered by `tools/launcher-host/native-alvidaa.test.cjs`.
 
 Remaining:
 
