@@ -441,6 +441,10 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
     if model_profile is not None:
         staged_profile = dict(model_profile)
         staged_profile['installDir'] = install_dir
+        if staged_profile.get('runtimeDir'):
+            if install_dir != model_profile.get('installDir'):
+                staged_profile['runtimeDir'] = f'{install_dir}/runtime'
+            staged_profile['runtimeDir'] = guard.assert_allowed(staged_profile['runtimeDir'])
         profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
         planned_files.append({
             'tvPath': guard.assert_allowed(f'{install_dir}/model-profile.json'),
@@ -457,6 +461,8 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
             'ipcQueue': staged_profile.get('ipcQueue'),
             'modelRpc': staged_profile.get('modelRpc'),
         }
+        if staged_profile.get('runtimeDir'):
+            profile_meta['runtimeDir'] = staged_profile['runtimeDir']
 
     for a in assets:
         planned_files.append({
@@ -472,7 +478,7 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         {'tvPath': guard.assert_allowed(f'{install_dir}/bin'), 'mode': 0o755, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/assets'), 'mode': 0o755, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/state'), 'mode': 0o700, 'owner': f'{ui_uid}:{ui_uid}'},
-        {'tvPath': guard.assert_allowed(f'{install_dir}/runtime'), 'mode': 0o700, 'owner': '0:0'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/runtime'), 'mode': 0o711, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/backup'), 'mode': 0o700, 'owner': '0:0'},
     ]
     # Pre-check flag and manifest paths too.

@@ -63,6 +63,9 @@ The cross-build and supervised TV trial scripts live in `tv-runner/`:
   C ABI header (override with `--vendor-headers <dir>` if needed) and runs the
   `runtime_compat/check_cxx_abi.py` ABI gate (pass `--tv-libstdcxx <path>` on
   non-55A7KAU models). Outputs land under gitignored `firmware/directfb-launcher/`.
+- `tv-runner/prepare-assets.py --output <dir>`:
+  Node-free Python asset builder (requires `rsvg-convert` plus `go` or
+  `python3-pil`; works on Linux and WSL1 hosts where Linux `node` cannot run).
 - `tv-runner/run-fmtv.py --execute --interactive --candidate <dir> --host <tv-ip> --port <ssh-port>`:
   stages the binary into TV tmpfs, temporarily stops stock `hisenseUI`, runs
   the DirectFB launcher, and restores stock `hisenseUI` on the same boot when

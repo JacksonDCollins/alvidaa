@@ -307,8 +307,18 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertEqual(plan['modelProfile']['id'], 'mtk9655-systemui')
         self.assertEqual(plan['modelProfile']['ipcQueue'], 'kmq')
         self.assertEqual(plan['modelProfile']['modelRpc'], 'kimodelrpc')
+        self.assertEqual(plan['modelProfile']['runtimeDir'], '/APPS/alvidaa/directfb/runtime')
         planned_paths = {f['tvPath'] for f in plan['files']}
         self.assertIn('/APPS/alvidaa/directfb/model-profile.json', planned_paths)
+
+        # Overriding --install-dir remaps runtimeDir to keep override staging under the chosen dir.
+        p_custom = subprocess.run(
+            common + ['plan', '--install-dir', '/APPS/custom-alvidaa'],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(json.loads(p_custom.stdout)['modelProfile']['runtimeDir'], '/APPS/custom-alvidaa/runtime')
 
         inst = subprocess.run(common + ['install', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
         inst_res = json.loads(inst.stdout)
@@ -321,6 +331,7 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertEqual(staged_prof['id'], 'mtk9655-systemui')
         self.assertEqual(staged_prof['ipcQueue'], 'kmq')
         self.assertEqual(staged_prof['modelRpc'], 'kimodelrpc')
+        self.assertEqual(staged_prof['runtimeDir'], '/APPS/alvidaa/directfb/runtime')
 
         st = subprocess.run(common + ['status'], check=True, capture_output=True, text=True)
         st_res = json.loads(st.stdout)

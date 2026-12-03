@@ -23,6 +23,7 @@ struct ModelProfile {
     std::string status;
     std::string soc;
     std::string install_dir;
+    std::string runtime_dir;
     std::string ipc_queue;
     std::string model_rpc;
     std::string proc_name;
@@ -167,6 +168,18 @@ inline bool parse_model_profile_object(const picojson::object& o, ModelProfile& 
     if (!p.install_dir.empty() && !is_safe_abs_path(p.install_dir)) {
         err = "invalid installDir";
         return false;
+    }
+    picojson::object::const_iterator rd_it = o.find("runtimeDir");
+    if (rd_it != o.end()) {
+        if (!rd_it->second.is<std::string>()) {
+            err = "runtimeDir must be a string";
+            return false;
+        }
+        p.runtime_dir = rd_it->second.get<std::string>();
+        if (!p.runtime_dir.empty() && !is_safe_abs_path(p.runtime_dir)) {
+            err = "invalid runtimeDir";
+            return false;
+        }
     }
 
     if (!json_string(o, "ipcQueue", p.ipc_queue)) p.ipc_queue = "auto";
@@ -398,6 +411,7 @@ inline void apply_model_profile(const ModelProfile& p,
                                 CatalogPaths& catalog_paths) {
     if (!p.valid) return;
     guard.startgui_path = p.startgui_path;
+    if (!p.runtime_dir.empty()) guard.runtime_dir = p.runtime_dir;
     guard.stock_ui_exes = p.stock_ui_exes;
     if (!p.stock_ui_exes.empty()) guard.hisense_ui_exe = p.stock_ui_exes[0];
     guard.lower_exes = p.lower_exes;

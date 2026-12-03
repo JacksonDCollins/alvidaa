@@ -80,8 +80,9 @@ Related research included in this PR:
 The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-runner/`:
 
 ```sh
-# One-time: download the Bootlin ARMv7 toolchain (GCC 8.4, glibc 2.30) and build
-# static zlib/FreeType plus HarfBuzz and Boost 1.68 headers (about 500 MB, gitignored):
+# One-time: install host tools (Debian/Ubuntu/WSL: build-essential librsvg2-bin
+# plus golang or python3-pil), then download the Bootlin ARMv7 toolchain
+# (GCC 8.4, glibc 2.30) and build static zlib/FreeType + HarfBuzz + Boost 1.68:
 python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
   --output firmware/55a7kau-09.09o/arm-runtime
 
@@ -95,12 +96,24 @@ python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --supervisor \
   --arm-runtime firmware/55a7kau-09.09o/arm-runtime
 
+# Prepare standalone assets (Node-free Python script; works on Linux and WSL1):
+python3 backends/directfb-launcher/tv-runner/prepare-assets.py \
+  --output firmware/directfb-launcher/assets
+
 # Run an interactive physical-remote session (restores stock hisenseUI when stopped):
 python3 backends/directfb-launcher/tv-runner/run-fmtv.py \
   --execute --interactive \
   --candidate firmware/directfb-launcher/alvidaa-candidate \
   --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519
 ```
+
+On SELinux-enforcing MTK9655 models (e.g. 100U7SAU `V02.09.50U.Q0311`), execution
+from `/dev/shm` (`shm_device`) and `/var/local` (`hs_varlocal_file`) is denied;
+binaries and the bind-mounted `startgui.sh` override must live under `/APPS`
+(`hs_apps_file`). The `mtk9655-systemui` profile in `models.json` configures
+both `installDir` (`/APPS/alvidaa/directfb`) and `runtimeDir`
+(`/APPS/alvidaa/directfb/runtime`) automatically (overrideable via
+`--runtime-dir` for ephemeral `/APPS` tests).
 
 No vendor binaries, vendor headers, keys, or firmware dumps are included in the
 repository (`dfb_abi/include/directfb.h` is a clean-room MIT C ABI declaration).

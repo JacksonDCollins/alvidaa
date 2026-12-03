@@ -590,10 +590,10 @@ class SupervisorLifecycleTests(unittest.TestCase):
     def test_07_model_profile_loading_validation_and_systemui_handoff(self) -> None:
         models_json = HERE / 'models.json'
         # 1) All checked-in profiles load cleanly via --status.
-        for pid, expected_q, expected_r in (
-            ('mtk9602-hisenseui', 'lmq', 'lomodelrpc'),
-            ('mtk9655-systemui', 'kmq', 'kimodelrpc'),
-            ('mtk9618-systemui', 'auto', 'auto'),
+        for pid, expected_q, expected_r, expected_rt in (
+            ('mtk9602-hisenseui', 'lmq', 'lomodelrpc', '/dev/shm'),
+            ('mtk9655-systemui', 'kmq', 'kimodelrpc', '/APPS/alvidaa/directfb/runtime'),
+            ('mtk9618-systemui', 'auto', 'auto', '/dev/shm'),
         ):
             r = subprocess.run(
                 [str(self.supervisor), '--status', '--profile', str(models_json), '--profile-id', pid],
@@ -605,6 +605,17 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertEqual(st['profileId'], pid)
             self.assertEqual(st['ipcQueue'], expected_q)
             self.assertEqual(st['modelRpc'], expected_r)
+            self.assertEqual(st['runtimeDir'], expected_rt)
+
+        # Explicit --runtime-dir overrides profile runtimeDir.
+        r_override = subprocess.run(
+            [str(self.supervisor), '--status', '--profile', str(models_json),
+             '--profile-id', 'mtk9655-systemui', '--runtime-dir', '/APPS/.alvidaa-test/runtime'],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(json.loads(r_override.stdout.strip())['runtimeDir'], '/APPS/.alvidaa-test/runtime')
 
         # 2) Invalid profiles are rejected cleanly with preparation-error.
         bad_dir = self.root / 'bad_profiles'
@@ -631,6 +642,8 @@ class SupervisorLifecycleTests(unittest.TestCase):
             ('bad_env_preload.json', dict(valid_base, id='bad7', extraEnv=['LD_PRELOAD=/tmp/evil.so'])),
             ('bad_env_alvidaa.json', dict(valid_base, id='bad8', extraEnv=['ALVIDAA_IPC_QUEUE=lmq'])),
             ('bad_env_dup.json', dict(valid_base, id='bad9', extraEnv=['UI_IGNORE_DFB_WAIT=true', 'UI_IGNORE_DFB_WAIT=false'])),
+            ('bad_rt_rel.json', dict(valid_base, id='bad10', runtimeDir='relative/runtime')),
+            ('bad_rt_type.json', dict(valid_base, id='bad11', runtimeDir=123)),
         ):
             p = bad_dir / name
             p.write_text(json.dumps(payload), encoding='utf-8')
@@ -650,20 +663,26 @@ class SupervisorLifecycleTests(unittest.TestCase):
         self.assertEqual(r_missing.returncode, 1)
         self.assertIn('preparation-error', r_missing.stdout)
 
-        # 3) End-to-end takeover using a staged MTK9655-like SystemUI profile (no --test-hisense-exe override).
+        # 3) End-to-end takeover using a staged MTK9655-like SystemUI profile (no --test-hisense-exe or --runtime-dir override).
         env = self._make_env('t07')
         (env['state'] / 'mock_mode').write_text('happy\n', encoding='utf-8')
+        # Simulate a non-55A7KAU model without 42_config.json when skipFirmwarePins is true.
+        cfg42 = env['app_root'] / 'webengine_configs/42_config.json'
+        if cfg42.exists():
+            cfg42.unlink()
         fake_sysui = env['dir'] / 'fake_SystemUI'
         fake_sysui.write_bytes(self.fake_stock.read_bytes())
         fake_sysui.chmod(0o755)
         env['startgui'].write_text('#!/bin/sh\nexec ' + str(fake_sysui) + '\n', encoding='utf-8')
         env['startgui'].chmod(0o755)
 
+        profile_runtime = env['dir'] / 'profile_runtime_auto'
         custom_ld = '/usr/local/lib:/opt/hisenseUI/lib:/vendor/lib/directfb'
         staged_profile = env['dir'] / 'model-profile.json'
         staged_profile.write_text(json.dumps({
             'id': 'mtk9655-systemui',
             'status': 'provisional',
+            'runtimeDir': str(profile_runtime),
             'ipcQueue': 'kmq',
             'modelRpc': 'kimodelrpc',
             'procName': 'SystemUI',
@@ -695,7 +714,6 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 '--assets', str(env['assets']),
                 '--state', str(env['state']),
                 '--boot-state', str(env['boot_state']),
-                '--runtime-dir', str(env['runtime']),
                 '--stop-file', str(env['stop_file']),
                 '--pid-file', str(env['pid_file']),
                 '--test-boot-id', str(env['boot_id']),

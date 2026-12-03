@@ -210,6 +210,20 @@ static_assert(DIKS_SOUND == 0x0000f0be, "DIKS_SOUND");
 
 
 class SetupArmRuntimeTests(unittest.TestCase):
+    def test_host_available_mem_kib_prefers_memavailable_and_falls_back_to_memfree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'meminfo'
+            p.write_text('MemTotal:       16000000 kB\nMemFree:         2000000 kB\nMemAvailable:    9000000 kB\n')
+            self.assertEqual(BUILD_MOD['host_available_mem_kib'](p), 9000000)
+
+            # WSL1 /proc/meminfo omits MemAvailable.
+            p.write_text('MemTotal:       16000000 kB\nMemFree:         8500000 kB\nBuffers:            1024 kB\n')
+            self.assertEqual(BUILD_MOD['host_available_mem_kib'](p), 8500000)
+
+            p.write_text('MemTotal:       16000000 kB\n')
+            with self.assertRaises(SystemExit):
+                BUILD_MOD['host_available_mem_kib'](p)
+
     def test_idempotent_when_runtime_json_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
@@ -221,6 +235,19 @@ class SetupArmRuntimeTests(unittest.TestCase):
     def test_rejects_invalid_jobs(self):
         with self.assertRaises(SystemExit):
             SETUP_MOD['main'](['--jobs', '0'])
+
+    def test_check_host_build_tools_reports_missing_gcc(self):
+        with patch('shutil.which', side_effect=lambda t: None if t == 'gcc' else f'/usr/bin/{t}'):
+            with self.assertRaisesRegex(SystemExit, 'build-essential'):
+                SETUP_MOD['check_host_build_tools']()
+
+    def test_check_host_build_tools_reports_missing_libc_headers(self):
+        import subprocess
+        fake = subprocess.CompletedProcess(['gcc'], 1, stdout='', stderr='fatal error: stdio.h: No such file or directory')
+        with patch('shutil.which', side_effect=lambda t: f'/usr/bin/{t}'), \
+             patch('subprocess.run', return_value=fake):
+            with self.assertRaisesRegex(SystemExit, 'libc6-dev'):
+                SETUP_MOD['check_host_build_tools']()
 
 
 if __name__ == '__main__':

@@ -1273,6 +1273,8 @@ template<class T> static T graphics_symbol(void* library,const char* name) {
 static DFBResult create_graphics(IDirectFB** dfb) {
     *dfb=nullptr;
     void* library=dlopen("/mslib/libdirectfb-1.4.so.0.2.0",RTLD_NOW|RTLD_GLOBAL);
+    if(!library)library=dlopen("/vendor/lib/directfb/libdirectfb-1.4.so.0.2.0",RTLD_NOW|RTLD_GLOBAL);
+    if(!library)library=dlopen("libdirectfb-1.4.so.0",RTLD_NOW|RTLD_GLOBAL);
     if(!library){report("graphics-load-failed");return DFB_FAILURE;}
     auto version=graphics_symbol<const char*(*)(unsigned,unsigned,unsigned)>(library,"DirectFBCheckVersion");
     auto init=graphics_symbol<DFBResult(*)(int*,char***)>(library,"DirectFBInit");

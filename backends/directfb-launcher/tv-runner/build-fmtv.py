@@ -148,6 +148,22 @@ def check_needed_libraries(binary: Path, allowed: set[str]) -> list[str]:
     return needed
 
 
+def host_available_mem_kib(meminfo_path: Path = Path('/proc/meminfo')) -> int:
+    mem: dict[str, int] = {}
+    for line in meminfo_path.read_text(encoding='utf-8').splitlines():
+        if ':' not in line:
+            continue
+        key, value = line.split(':', 1)
+        parts = value.split()
+        if parts and parts[0].isdigit():
+            mem[key.strip()] = int(parts[0])
+    if 'MemAvailable' in mem:
+        return mem['MemAvailable']
+    if 'MemFree' in mem:
+        return mem['MemFree']
+    raise SystemExit(f'Cannot determine host free memory from {meminfo_path}')
+
+
 def main(argv: list[str] | None = None) -> int:
     default_egl = ROOT / 'firmware/55a7kau-09.09o/linux-gui-recon/vendor-egl/include'
     env_egl = os.environ.get('ALVIDAA_VENDOR_EGL_HEADERS', '')
@@ -191,8 +207,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if shutil.disk_usage(HERE).free < 8 * 1024**3:
         raise SystemExit('Host disk reserve not met')
-    mem = dict(line.split(':', 1) for line in Path('/proc/meminfo').read_text().splitlines())
-    if int(mem['MemAvailable'].split()[0]) < 4 * 1024**2:
+    if host_available_mem_kib() < 4 * 1024**2:
         raise SystemExit('Host memory reserve not met')
 
     build_dir.mkdir(parents=True, exist_ok=True)

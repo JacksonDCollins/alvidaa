@@ -34,7 +34,7 @@ PID_FILE="$RUNTIME_DIR/supervisor.pid"
 [ -d "$STATE_DIR" ] || exit 0
 
 mkdir -p "$RUNTIME_DIR" 2>/dev/null || exit 0
-chmod 700 "$RUNTIME_DIR" 2>/dev/null || true
+chmod 711 "$RUNTIME_DIR" 2>/dev/null || true
 
 has_exe() {
     target=$1

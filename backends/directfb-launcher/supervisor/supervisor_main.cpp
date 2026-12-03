@@ -418,6 +418,7 @@ int run_status(const CliOptions& opt) {
     if (!opt.profile_id.empty()) o["profileId"] = picojson::value(opt.profile_id);
     if (!opt.ipc_queue.empty()) o["ipcQueue"] = picojson::value(opt.ipc_queue);
     if (!opt.model_rpc.empty()) o["modelRpc"] = picojson::value(opt.model_rpc);
+    o["runtimeDir"] = picojson::value(opt.guard.runtime_dir);
     o["bootId"] = picojson::value(boot_id);
     o["stockRunning"] = picojson::value(!guis.empty());
     o["stockCount"] = picojson::value(double(guis.size()));
@@ -458,6 +459,7 @@ int run_restore(const CliOptions& opt) {
         }
     }
 
+    mkdir(opt.guard.runtime_dir.c_str(), 0711);
     RestorePlan plan;
     plan.boot_id = read_boot_id(opt.guard.boot_id_path);
     plan.restart_claim_path = opt.guard.runtime_dir + "/alvidaa-restore-claim-" +
@@ -637,9 +639,10 @@ int run_supervisor(const CliOptions& opt) {
     }
 
     // Prepare ephemeral stage directory for bind-mount override and claim lock.
+    mkdir(opt.guard.runtime_dir.c_str(), 0711);
     std::string stage_dir = opt.guard.runtime_dir + "/alvidaa-supervisor-" + std::to_string(static_cast<long>(getpid()));
     if (mkdir(stage_dir.c_str(), 0711) != 0) {
-        emit_stage("preparation-error", "cannot create ephemeral stage dir");
+        emit_stage("preparation-error", "cannot create ephemeral stage dir: " + stage_dir);
         return 1;
     }
     std::string override_path = stage_dir + "/startgui.sh";
@@ -781,6 +784,9 @@ int run_supervisor(const CliOptions& opt) {
         int p1[2] = {-1, -1}, p2[2] = {-1, -1}, p3[2] = {-1, -1};
         int p4[2] = {-1, -1}, p6[2] = {-1, -1}, p8[2] = {-1, -1};
         int profile_fd = open(opt.app_paths.config_path("42").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (profile_fd < 0 && opt.app_paths.skip_firmware_pins) {
+            profile_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        }
         if (profile_fd < 0) {
             is_failure = true;
             failure_reason = "cannot open 42_config.json";

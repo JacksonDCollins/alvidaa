@@ -71,9 +71,10 @@
     {
       "id": "mtk9655-systemui",
       "status": "provisional",
-      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311: all 24 kmq/kimodelrpc symbols + startgui.sh/env/groups confirmed; live run pending)",
+      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311: 24/24 kmq/kimodelrpc symbols, SELinux enforcing on /dev/shm & /var/local, /APPS hs_apps_file exec + override staging, APM restore_time_when_crash=10 confirmed; live takeover pending)",
       "soc": "MTK9655",
       "installDir": "/APPS/alvidaa/directfb",
+      "runtimeDir": "/APPS/alvidaa/directfb/runtime",
       "ipcQueue": "kmq",
       "modelRpc": "kimodelrpc",
       "procName": "SystemUI",
