@@ -53,19 +53,23 @@ without a device observation stays labelled as a claim.
       pristine copy lives. Reversibility is the design law — write the path
       (or state that the original was captured and where) into
       `docs/models/43Q60SEVS/V0000.09.60W.Q0612/README.md`.
-- [ ] **Fix the double-region render.** `09.60W.Q0612 (EU_A)` renders as
+- [x] **Fix the double-region render.** `09.60W.Q0612 (EU_A)` renders as
       `… (EU_A) (EU_A (DEU))` in `EXPLOITS.md` because the id already carries
-      the region. Rename the id to `09.60W.Q0612` and update the one
-      `firmware_ref` that points at it. (Better: see *Keys, not labels* below.)
+      the region. Rename the id to `09.60W.Q0612` and update the
+      `firmware_ref` entries that point at it. *(done — renamed id to
+      `09.60W.Q0612`, folded trailing non-region parentheticals and short
+      country codes in `scripts/gen-exploits.py`, and enforced
+      `_assert_no_double_paren`)*
 - [ ] **`install.html` success check.** `sw2ok = r.indexOf("true") !== -1`
       matches "true" anywhere, including inside a failure string. Have
       `writeFile` resolve `{ok: r.ret, text: …}` and test `ok`.
-- [ ] **Name the two write primitives.** `TESTED-MODELS.md` describes
+- [x] **Name the two write primitives.** `TESTED-MODELS.md` describes
       `file_bridge_traversal` / `file_bridge_write` as *the* browser bridge.
       The FaaS fetcher (`basic/fetcher` `fetchFile`) is a different surface
       with different gating — PR #8 mislabelled it and would have advertised
       "traversal open" on a build where traversal was measured closed. Add the
-      distinction before the next reporter hits it.
+      distinction before the next reporter hits it. *(done — documented in
+      `docs/research/TESTED-MODELS.md` and `docs/research/inventory.json`)*
 
 ## Next — the launcher
 
@@ -182,10 +186,12 @@ first**, which is the strongest signal in the list.
 
 ## Next — research structure
 
-- [ ] **Generate the contributors table** in `README.md` from `tested_by`, the
+- [x] **Generate the contributors table** in `README.md` from `tested_by`, the
       same way the matrix is generated. It is currently hand-maintained in two
       places (`README.md`, `docs/models/README.md`) plus the JSON — three copies
-      that will drift.
+      that will drift. *(done — `scripts/gen-inventory.py` now generates and
+      checks `<!-- CONTRIBUTORS:START -->` in `README.md` from `tested_by` +
+      `contributors` metadata in `inventory.json`)*
 - [ ] **Exploit catalogue refactor.** `EXPLOITS.md` is one 190-line page and
       every PR regenerates all of it, which is why #7 and #8 both conflicted in
       the same place. Proposed shape, cheapest first:

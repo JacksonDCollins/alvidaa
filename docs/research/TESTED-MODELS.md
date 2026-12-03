@@ -29,7 +29,7 @@ builds.
 | HE40E5600FFWTS | ? (EU, German-language docs) | MT53xx / MT5863 class (armv7 Cortex-A53) | pre-9 (Linux 3.18.25, glibc 2.18, BusyBox 1.18.5, sysvinit) | V0100.01.00A.N0410 | untested (vector did not use MQTT) | hisenseUI (Chromium 59.0.3071.115, opera4x) + hisense_browser (separate process, DevTools 9224, --disable-web-security) | untested | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
 | 100U7Q (100U70QEVS) | EU_A | MT9655 (32-bit ARM userland) | U09.60 | V0000.09.60I.Q0813 | untested | untested | untested | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
 | 75UR9S | EU (Czech Republic) | MT9655 (32-bit ARM userland) | U09.0 | V0000.09.60W.Q0624 | untested | untested | untested | achieved | [@EvzenP](https://github.com/EvzenP) |
-| 43E7DS (43Q60SEVS_02, serial type 43E7SE) | EU_A (DEU) | MTK9603 | U09.60 | 09.60W.Q0612 (EU_A) | ? | Chromium 111 "odin" (multi-shell UAs: WebExplorer/1.2.8, SurfMaster/7.0.0, Weblayer, NetSurfer) | working | achieved | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab) |
+| 43E7DS (43Q60SEVS_02, serial type 43E7SE) | EU_A (DEU) | MTK9603 | U09.60 | 09.60W.Q0612 | ? | Chromium 111 "odin" (multi-shell UAs: WebExplorer/1.2.8, SurfMaster/7.0.0, Weblayer, NetSurfer) | working | achieved | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab) |
 | 50A6Q (50A60QXVT) | UAE / intl (SSDP region 4) | NT72690 (Novatek; aarch64 kernel, armhf ELF32 userland) | U09.61 | V0000.09.61B.Q0721 | 3290 | Odin Chromium 111.5563.5.1 (aarch64) | untested | achieved | [@aadnaane](https://github.com/aadnaane) |
 | 55A7KAU (internal 55U66GAVT) | AU (AUS; GetCountryCode AUS, SSDP region 6) | MTK9602 | U09.09 | V0000.09.09O.P1015 | 3290 | Chromium 111 "odin" | working | achieved | [@JacksonDCollins](https://github.com/JacksonDCollins) |
 | 75U8QTUK | UK (GBR; internal region EU_A) | MTK9655 (aarch64 kernel; 32-bit ARM userland confirmed on-device: phoenix worker process.arch=arm, 2026-11-06) | U09.60 | V0000.09.60I.Q0813 (UK) | not-exposed-over-SSDP (dd.xml stub on :3366; SSDP modelName reports 75U8QE; pairing handled by Sidee, profile 'modern') | Chromium 111 "WebViewer/1.2.1" (odin, aarch64 UA) | working | achieved | [@kingpandacc](https://github.com/kingpandacc) |
@@ -107,7 +107,7 @@ never hand-edit between the markers.
 **75UR9S — V0000.09.60W.Q0624**
 - `root` **achieved** — Root + key-only SSH on 8008 verified 2026-11-04; boot persistence verified 2026-11-06 — the re_sshd serviceList autostart re-arms dropbear at every cold boot.
 
-**43E7DS (43Q60SEVS_02, serial type 43E7SE) — 09.60W.Q0612 (EU_A)**
+**43E7DS (43Q60SEVS_02, serial type 43E7SE) — 09.60W.Q0612**
 - `identity_gate` **working** — The gate blocks the websdk self-install (fileWrite on websdk/Appinfo.json -> 503); the FaaS fetcher write route is not gated.
 - `root` **achieved** — The IPK postinst runs as uid 0 (13 installs observed). No Dropbear ships on this build, so persistence comes from the vendor service manager: a two-file service in an already-rw vendor package plus one serviceList.json entry, run at every boot as uid 314 and proven across a power-cycle.
 
@@ -282,11 +282,33 @@ never hand-edit between the markers.
 | Browser | UA string from any page the TV browser opens | rendering constraints (Chrome 77 vs Chromium 111) |
 | Launcher ✅/❌ | pairing → install → watcher | generation-dependent only |
 | Root chain ✅/❌ | recon → hook → SSH | SoC-specific |
+| Tested by / Source | Platform handle in `tested_by` | provenance and attribution without ghost-mentions |
 
 `Launcher` and `Root chain` (and every other capability) hold exactly one
 vocabulary token in `inventory.json`; the prose goes in that row's
 `capability_detail`, which the section above renders.
-| Tested by / Source | Platform handle in `tested_by` | provenance and attribution without ghost-mentions |
+
+### Two different write primitives
+
+Do not conflate the two write surfaces when filling in `capabilities`:
+
+1. **Browser file bridge (`file_bridge_traversal` / `file_bridge_write`)** —
+   `HiUtils_createRequest` or `WebSDK_createFileRequest` calling
+   `POST localhost:9009/file/fileRead` and `fileWrite`. On `09.60`+ builds this
+   surface is commonly restricted by path validation (`fileRead` rejecting bare
+   `../` strings or confining reads to `/APPS/`) and the per-app identity gate
+   (`503 client request permission check error, please check appconfig`).
+2. **FaaS fetcher (`basic/fetcher` `fetchFile`, `uid 314`)** —
+   invoked through the `vowOS` / `phoenix` service bus. This is a **different
+   surface with different gating** and frequently stays writable even when the
+   browser file bridge is `closed` or `gated` (for example on 43Q60SEVS,
+   50U7DSE, and 65A85QEVS).
+
+Record `file_bridge_traversal` and `file_bridge_write` strictly for the browser
+file bridge (`closed` / `gated` / `open` / `untested`). If browser `fileWrite`
+was blocked or untested and the working write surface was `basic/fetcher`
+`fetchFile`, say so explicitly in `capability_detail` (and in `exploits.json`)
+rather than advertising the browser bridge as open.
 
 ## Getting the numbers
 

@@ -12,7 +12,7 @@ rendered into TESTED-MODELS.md. Single source of truth is the JSON — never
 hand-edit the rendered tables.
 Usage: scripts/gen-inventory.py [--check]  (--check fails if output would change)
 """
-import json, pathlib, re, sys, os
+import html, json, pathlib, re, sys, os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -23,9 +23,27 @@ TESTED = os.path.join(ROOT, "docs", "research", "TESTED-MODELS.md")
 
 MARK = ("<!-- INVENTORY:START -->", "<!-- INVENTORY:END -->")
 MARK_DETAIL = ("<!-- INVENTORY_DETAIL:START -->", "<!-- INVENTORY_DETAIL:END -->")
+MARK_CONTRIB = ("<!-- CONTRIBUTORS:START -->", "<!-- CONTRIBUTORS:END -->")
 
 def esc(s):
     return str(s).replace("|", "\\|")
+
+def parse_contributor(u):
+    """Return (kind, handle) where kind is 'github', 'reddit', or None."""
+    if isinstance(u, dict):
+        if "github" in u:
+            return ("github", str(u["github"]).strip())
+        if "reddit" in u:
+            return ("reddit", str(u["reddit"]).strip())
+        return (None, "")
+    s = str(u).strip()
+    if s.startswith(("gh:", "github:")):
+        return ("github", s.split(":", 1)[1].strip())
+    if s.startswith(("reddit:", "u/")):
+        return ("reddit", s.split(":", 1)[1].strip() if ":" in s else s[2:].strip())
+    if s.startswith("@"):
+        return ("github", s[1:].strip())
+    return (None, "")
 
 def format_contributor(u):
     if isinstance(u, dict):
@@ -59,6 +77,82 @@ def format_contributor(u):
 def attribution(f):
     names = f.get("tested_by", [])
     return ", ".join(format_contributor(u) for u in names) if names else "community report (name pending)"
+
+def readme_contributors(fw, meta):
+    """Render the README Contributors avatar wall + community credit line from inventory.json."""
+    meta = meta or {}
+    titles_raw = meta.get("titles", {})
+    titles = {k.lower(): v for k, v in titles_raw.items()}
+    omit_avatar = {h.lower() for h in meta.get("omit_avatar", [])}
+
+    gh_entries = []      # [(handle, note)]
+    gh_seen = {}         # lower -> index in gh_entries
+    gh_omitted = []      # handles omitted from avatar wall, credited in text
+    gh_omitted_seen = set()
+    reddit_handles = []
+    reddit_seen = set()
+
+    for f in fw:
+        label = f"{short_model(f['model'])} / {f['id']}"
+        for u in f.get("tested_by", []):
+            kind, handle = parse_contributor(u)
+            if not handle:
+                continue
+            key = handle.lower()
+            if kind == "github":
+                if key in omit_avatar:
+                    if key not in gh_omitted_seen:
+                        gh_omitted_seen.add(key)
+                        gh_omitted.append(handle)
+                    continue
+                if key not in gh_seen:
+                    note = titles.get(key, label)
+                    gh_seen[key] = len(gh_entries)
+                    gh_entries.append((handle, note))
+            elif kind == "reddit":
+                if key not in reddit_seen:
+                    reddit_seen.add(key)
+                    reddit_handles.append(handle)
+
+    for extra in meta.get("extra_github", []):
+        handle = str(extra.get("github", "")).strip()
+        note = str(extra.get("note", "")).strip()
+        if not handle:
+            continue
+        key = handle.lower()
+        if key not in gh_seen and key not in omit_avatar:
+            gh_seen[key] = len(gh_entries)
+            gh_entries.append((handle, titles.get(key, note or "contributor")))
+
+    for rh in meta.get("extra_reddit", []):
+        handle = str(rh).strip()
+        if handle and handle.lower() not in reddit_seen:
+            reddit_seen.add(handle.lower())
+            reddit_handles.append(handle)
+
+    avatar_lines = ['<p class="contrib">']
+    for handle, note in gh_entries:
+        h_esc = html.escape(handle, quote=True)
+        title_esc = html.escape(f"{handle} — {note}", quote=True)
+        avatar_lines.append(
+            f'<a href="https://github.com/{h_esc}" title="{title_esc}">'
+            f'<img src="https://github.com/{h_esc}.png?size=96" width="48" height="48" alt="{h_esc}"></a>'
+        )
+    avatar_lines.append("</p>")
+
+    community_parts = [f"[u/{esc(h)}](https://reddit.com/user/{h})" for h in reddit_handles]
+    if gh_omitted:
+        omitted_links = ", ".join(f"[@{esc(h)}](https://github.com/{h})" for h in gh_omitted)
+        community_str = ", ".join(community_parts) + f", and anonymous contributor {omitted_links}"
+    else:
+        community_str = ", ".join(community_parts)
+
+    credit_line = (
+        "See the full live list on [GitHub Contributors](https://github.com/carteakey/alvidaa/graphs/contributors). "
+        "Native Home architecture is thanks to **JacksonDCollins** and **Kingpandacc**; "
+        f"community reports from {community_str}."
+    )
+    return "\n".join(avatar_lines) + "\n\n" + credit_line
 
 def readme_table(fw):
     """Compact matrix for the README.
@@ -180,6 +274,7 @@ def main():
 
     rd = open(README).read()
     rd_new = sync_counts(replace_between(rd, *MARK, readme_table(fw)), len(fw), guide_count)
+    rd_new = replace_between(rd_new, *MARK_CONTRIB, readme_contributors(fw, inv.get("contributors")))
     pb = open(PLAYBOOK).read()
     pb_new = replace_between(pb, *MARK, playbook_table(fw))
     tm = open(TESTED).read()

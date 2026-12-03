@@ -4,8 +4,8 @@
     "pairing": "RemoteNow MQTT pairing (cert + dynamic credentials)",
     "launcher": "launcher install + home watcher end-to-end",
     "native_home": "native Home build (lane 3) rendering in place of the vendor Home",
-    "file_bridge_traversal": "fileRead/fileWrite escape beyond the mode base ('..' handling)",
-    "file_bridge_write": "fileWrite usable by an unprivileged page (mode-list bases count)",
+    "file_bridge_traversal": "browser file bridge (HiUtils/WebSDK fileRead/fileWrite) escape beyond mode base ('..' handling)",
+    "file_bridge_write": "browser file bridge (HiUtils/WebSDK fileWrite) usable by an unprivileged page — distinct from FaaS basic/fetcher fetchFile",
     "identity_gate": "per-app {appid,md5,permissions} write gate present",
     "euladpp_untar": "root untar condition armed (current/versionInfo.json missing)",
     "devtools_forge": "checkAccessCode forge accepted (security level settable)",
@@ -290,7 +290,7 @@
       }
     },
     {
-      "id": "09.60W.Q0612 (EU_A)",
+      "id": "09.60W.Q0612",
       "model": "43E7DS (43Q60SEVS_02, serial type 43E7SE)",
       "region": "EU_A (DEU)",
       "soc": "MTK9603",
@@ -1187,5 +1187,38 @@
         "native_home": "Free My TV (75U8QTUK port) component swap into the CHB operation-ui app.js (byte-identical to 65A85QEVS / 09.60A); rendering + cold-boot survival verified."
       }
     }
-  ]
+  ],
+  "contributors": {
+    "titles": {
+      "carteakey": "the project, 50A51HUV / MTK9602",
+      "oOHiyoriOo": "HE40 and 100U7Q guides and tooling",
+      "ryjr2ddznn-lab": "43E7DS / 43Q60SEVS, MTK9603",
+      "MewX": "65U8HAU / V0000.06.29X.P0813, MTK9900 (VIDAA U6)",
+      "damiennnnn": "55E7QTUK / V0000.09.09D.P1001, MTK9603",
+      "JacksonDCollins": "Lane 3 scaffold, Free My TV native Home, and Lane 4 DirectFB C++ launcher (55A7KAU)",
+      "kingpandacc": "75U8QTUK native DOM Home",
+      "aadnaane": "50A6Q / V0000.09.61B.Q0721 (Novatek aarch64)",
+      "aleskxyz": "75U7KQ / free-my-tv-09o",
+      "rtype-cpu": "100U7SAU OperationUI 9.05.00 native Home & bridge",
+      "TioLen": "reversible external-server Alvidaa Home workflow (55A6NV)",
+      "jasimancas": "65U70QEVS aarch64 MT9655",
+      "gwerneckp": "55U65QEVS / V0000.09.60A.Q0602 & HamService ACR analysis",
+      "AlexBsrd": "43E7HQ / V0000.09.09G.P0930 & switch-home script",
+      "FloGerber": "65A67GEVS / V0000.09.09O.P0930 report & model profile"
+    },
+    "omit_avatar": [
+      "gitgost-sa2"
+    ],
+    "extra_github": [
+      {"github": "vrunk11", "note": "65UR9S / V0000.09.60V.Q0618"},
+      {"github": "guyiyu", "note": "native-alvidaa input hiding and dock reordering"},
+      {"github": "MaxonT", "note": "native-alvidaa saved favorites first-frame hold"},
+      {"github": "sinimiini", "note": "43A5FE local-launcher checks"},
+      {"github": "lobobg8-hub", "note": "50C350LS / V0000.09.09M.P1124"}
+    ],
+    "extra_reddit": [
+      "LulzTigre",
+      "uzueta"
+    ]
+  }
 }
