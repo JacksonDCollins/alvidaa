@@ -163,11 +163,17 @@ def main(argv: list[str] | None = None) -> int:
                         help='Private vendor DirectFB headers directory (or set ALVIDAA_VENDOR_HEADERS)')
     parser.add_argument('--vendor-egl-headers', type=Path, default=egl_default,
                         help='Optional vendor EGL/GLES2 headers directory (or set ALVIDAA_VENDOR_EGL_HEADERS)')
+    parser.add_argument('--tv-libstdcxx', type=Path,
+                        help='Target TV libstdc++.so.6 to verify C++ ABI against (for non-55A7KAU models)')
+    parser.add_argument('--tv-libstdcxx-sha256',
+                        help='Optional expected SHA-256 hex digest for --tv-libstdcxx')
     args = parser.parse_args(argv)
     if not str(args.arm_runtime):
         raise SystemExit('Specify --arm-runtime or set ALVIDAA_ARM_RUNTIME to your ARMv7 sysroot/toolchain directory')
     if args.supervisor and args.native_ui:
         raise SystemExit('Specify either --supervisor or --native-ui, not both')
+    if args.tv_libstdcxx_sha256 and args.tv_libstdcxx is None:
+        raise SystemExit('--tv-libstdcxx-sha256 requires --tv-libstdcxx')
 
     default_name = 'alvidaa-supervisor-candidate' if args.supervisor else ('alvidaa-candidate' if args.native_ui else 'fmtv-candidate')
     build_dir = (args.output or ROOT / 'firmware/directfb-launcher' / default_name).resolve()
@@ -176,6 +182,11 @@ def main(argv: list[str] | None = None) -> int:
     vendor_egl = args.vendor_egl_headers.resolve() if args.vendor_egl_headers else None
     rt = resolve_runtime(archive, vendor, vendor_egl)
     check_abi = runpy.run_path(str(COMPAT / 'check_cxx_abi.py'))['check_abi']
+
+    def run_check_abi(binary: Path) -> dict:
+        if args.tv_libstdcxx is not None:
+            return check_abi(binary, library=args.tv_libstdcxx.resolve(), expected_sha256=args.tv_libstdcxx_sha256)
+        return check_abi(binary)
 
     if shutil.disk_usage(HERE).free < 8 * 1024**3:
         raise SystemExit('Host disk reserve not met')
@@ -221,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
             timeout=60,
         )
 
-        abi_receipt = check_abi(binary)
+        abi_receipt = run_check_abi(binary)
         glibc_versions = check_glibc_versions(binary)
         needed_libs = check_needed_libraries(
             binary,
@@ -285,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
         timeout=60,
     )
 
-    abi_receipt = check_abi(binary)  # Mandatory: no success manifest on ABI failure.
+    abi_receipt = run_check_abi(binary)  # Mandatory: no success manifest on ABI failure.
     glibc_versions = check_glibc_versions(binary)  # Mandatory: TV targets GLIBC_2.30 max.
 
     compat_inputs = [COMPAT / 'cxa_call_terminate.cpp', COMPAT / 'local.map', COMPAT / 'check_cxx_abi.py']

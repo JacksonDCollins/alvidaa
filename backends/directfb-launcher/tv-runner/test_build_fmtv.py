@@ -76,6 +76,10 @@ class BuildFmtvTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     BUILD_MOD['check_glibc_versions'](Path('/unused/bin'))
 
+    def test_rejects_tv_libstdcxx_sha256_without_library(self):
+        with self.assertRaisesRegex(SystemExit, '--tv-libstdcxx-sha256 requires --tv-libstdcxx'):
+            BUILD_MOD['main'](['--supervisor', '--arm-runtime', '/tmp/unused', '--tv-libstdcxx-sha256', '0' * 64])
+
 
 class SetupArmRuntimeTests(unittest.TestCase):
     def test_idempotent_when_runtime_json_exists(self):
