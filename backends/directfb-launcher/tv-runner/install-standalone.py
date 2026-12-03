@@ -25,13 +25,38 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 NEVER_TOUCH_PATH = ROOT / 'tools/launcher-host/never-touch.json'
+MODELS_JSON_PATH = HERE.parent / 'models.json'
 BOOT_SCRIPT_SRC = HERE / 'alvidaa-directfb-boot.sh'
 HOOK_FRAGMENT_SRC = HERE / 'alvidaa-directfb-hook.sh'
 
+DEFAULT_MODEL_PROFILE = 'mtk9602-hisenseui'
 DEFAULT_INSTALL_DIR = '/var/local/alvidaa/directfb'
 HOOK_BEGIN = '# BEGIN ALVIDAA_DIRECTFB_LAUNCHER_V1'
 HOOK_END = '# END ALVIDAA_DIRECTFB_LAUNCHER_V1'
 IPK_ANCHOR = b'echo "--- native Home: no extra launcher server ---"\n  '
+
+
+def load_model_profile(models_path: Path, profile_id: str | None) -> dict:
+    if not models_path.is_file():
+        raise SystemExit(f'Model registry not found: {models_path}')
+    raw = json.loads(models_path.read_text(encoding='utf-8'))
+    if raw.get('schema') != 1 or not isinstance(raw.get('profiles'), list):
+        raise SystemExit(f'Unsupported model registry schema in {models_path}')
+    wanted = profile_id or raw.get('defaultProfile') or DEFAULT_MODEL_PROFILE
+    for entry in raw['profiles']:
+        if isinstance(entry, dict) and entry.get('id') == wanted:
+            if not isinstance(entry.get('installDir'), str) or not entry['installDir'].startswith('/'):
+                raise SystemExit(f'Model profile {wanted!r} has invalid installDir')
+            return entry
+    available = [e.get('id') for e in raw['profiles'] if isinstance(e, dict) and e.get('id')]
+    raise SystemExit(f'Unknown model profile {wanted!r}; available: {", ".join(available)}')
+
+
+def render_hook_fragment(install_dir: str) -> bytes:
+    raw = HOOK_FRAGMENT_SRC.read_text(encoding='utf-8')
+    rendered = raw.replace(DEFAULT_INSTALL_DIR, install_dir).encode('utf-8')
+    subprocess.run(['sh', '-n'], input=rendered, check=True, capture_output=True)
+    return rendered
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -371,7 +396,7 @@ class SshBackend:
 
     def remove_tree(self, tv_path: str) -> None:
         norm = self.guard.assert_allowed(tv_path)
-        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa'):
+        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa', '/APPS', '/APPS/alvidaa'):
             raise NeverTouchError(f'Refusing broad recursive delete of {norm}')
         self._run(f'rm -rf {shlex.quote(norm)}')
 
@@ -389,7 +414,8 @@ class SshBackend:
 # --- Core operations ---
 
 def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
-                       hook_script: str | None, ipk_path: str | None, guard: NeverTouchGuard) -> dict:
+                       hook_script: str | None, ipk_path: str | None, guard: NeverTouchGuard,
+                       model_profile: dict | None = None) -> dict:
     install_dir = guard.assert_allowed(install_dir)
     if hook_script and ipk_path:
         raise SystemExit('Specify at most one of --hook-script or --ipk-path')
@@ -409,6 +435,29 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         {'tvPath': guard.assert_allowed(f'{install_dir}/bin/alvidaa-supervisor'), 'src': sup['binary'], 'mode': 0o755, 'bytes': sup['bytes'], 'sha256': sup['sha256']},
         {'tvPath': guard.assert_allowed(f'{install_dir}/boot.sh'), 'src': BOOT_SCRIPT_SRC, 'mode': 0o755, 'bytes': len(boot_bytes), 'sha256': sha256_bytes(boot_bytes)},
     ]
+
+    profile_meta = None
+    ui_uid = 311
+    if model_profile is not None:
+        staged_profile = dict(model_profile)
+        staged_profile['installDir'] = install_dir
+        profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
+        planned_files.append({
+            'tvPath': guard.assert_allowed(f'{install_dir}/model-profile.json'),
+            'data': profile_bytes,
+            'mode': 0o644,
+            'bytes': len(profile_bytes),
+            'sha256': sha256_bytes(profile_bytes),
+        })
+        ui_uid = int(staged_profile.get('uiUid', 311))
+        profile_meta = {
+            'id': staged_profile.get('id'),
+            'status': staged_profile.get('status'),
+            'soc': staged_profile.get('soc'),
+            'ipcQueue': staged_profile.get('ipcQueue'),
+            'modelRpc': staged_profile.get('modelRpc'),
+        }
+
     for a in assets:
         planned_files.append({
             'tvPath': guard.assert_allowed(f'{install_dir}/assets/{a["rel"]}'),
@@ -422,7 +471,7 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         {'tvPath': guard.assert_allowed(install_dir), 'mode': 0o755, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/bin'), 'mode': 0o755, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/assets'), 'mode': 0o755, 'owner': '0:0'},
-        {'tvPath': guard.assert_allowed(f'{install_dir}/state'), 'mode': 0o700, 'owner': '311:311'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/state'), 'mode': 0o700, 'owner': f'{ui_uid}:{ui_uid}'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/runtime'), 'mode': 0o700, 'owner': '0:0'},
         {'tvPath': guard.assert_allowed(f'{install_dir}/backup'), 'mode': 0o700, 'owner': '0:0'},
     ]
@@ -431,9 +480,11 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         guard.assert_allowed(f'{install_dir}/{extra}')
 
     total_bytes = sum(f['bytes'] for f in planned_files)
+    profile_flag = f' --profile {install_dir}/model-profile.json' if model_profile is not None else ''
     return {
         'schema': 1,
         'installDir': install_dir,
+        'modelProfile': profile_meta,
         'neverTouchVerified': True,
         'totalBytes': total_bytes,
         'hookType': 'shell' if hook_script else ('ipk' if ipk_path else 'none'),
@@ -443,7 +494,7 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         'uiSha256': ui['sha256'],
         'supervisorSha256': sup['sha256'],
         'rollback': {
-            'disable': f'touch {install_dir}/disabled && rm -f {install_dir}/enabled && {install_dir}/bin/alvidaa-supervisor --restore --boot-state {install_dir}/runtime --pid-file {install_dir}/runtime/supervisor.pid',
+            'disable': f'touch {install_dir}/disabled && rm -f {install_dir}/enabled && {install_dir}/bin/alvidaa-supervisor --restore --boot-state {install_dir}/runtime --pid-file {install_dir}/runtime/supervisor.pid{profile_flag}',
             'uninstall': f'install-standalone.py uninstall --install-dir {install_dir}',
         },
     }
@@ -454,9 +505,12 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
     for d in plan['dirs']:
         backend.mkdir(d['tvPath'], d['mode'], d['owner'])
     for f in plan['files']:
-        data = Path(f['src']).read_bytes()
+        if 'data' in f:
+            data = f['data']
+        else:
+            data = Path(f['src']).read_bytes()
         if sha256_bytes(data) != f['sha256']:
-            raise RuntimeError(f'Source file changed during install: {f["src"]}')
+            raise RuntimeError(f'Source file changed during install: {f.get("src", f["tvPath"])}')
         backend.write_bytes(f['tvPath'], data, f['mode'])
 
     hook_record = None
@@ -471,7 +525,7 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
             orig_sha = sha256_bytes(orig_bytes)
         else:
             orig_sha = sha256_bytes(backend.read_bytes(backup_path))
-        fragment = HOOK_FRAGMENT_SRC.read_bytes()
+        fragment = render_hook_fragment(install_dir)
         if plan['hookType'] == 'shell':
             patched = patch_shell_hook(orig_bytes, fragment, remove=False)
             backend.write_bytes(target, patched, 0o755)
@@ -490,6 +544,7 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
         'schema': 1,
         'installedAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
         'installDir': install_dir,
+        'modelProfile': plan.get('modelProfile'),
         'files': [{'tvPath': f['tvPath'], 'bytes': f['bytes'], 'sha256': f['sha256']} for f in plan['files']],
         'hook': hook_record,
     }
@@ -502,12 +557,20 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
     return {'action': 'install', 'ok': True, 'enabled': enable, 'manifest': manifest}
 
 
+def _profile_args(install_dir: str, backend) -> list[str]:
+    profile_path = f'{install_dir}/model-profile.json'
+    if backend.exists(profile_path):
+        return ['--profile', profile_path]
+    return []
+
+
 def do_disable(install_dir: str, backend) -> dict:
     backend.remove_file(f'{install_dir}/enabled')
     backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
     restore = backend.run_supervisor_cmd(
         f'{install_dir}/bin/alvidaa-supervisor',
-        ['--restore', '--boot-state', f'{install_dir}/runtime', '--pid-file', f'{install_dir}/runtime/supervisor.pid'],
+        ['--restore', '--boot-state', f'{install_dir}/runtime', '--pid-file', f'{install_dir}/runtime/supervisor.pid']
+        + _profile_args(install_dir, backend),
     )
     return {'action': 'disable', 'ok': True, 'restore': restore}
 
@@ -574,6 +637,8 @@ def do_status(install_dir: str, backend) -> dict:
     }
     if installed:
         manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
+        if manifest.get('modelProfile'):
+            out['modelProfile'] = manifest['modelProfile']
         mismatches = []
         for entry in manifest.get('files', []):
             p = entry['tvPath']
@@ -590,7 +655,7 @@ def do_status(install_dir: str, backend) -> dict:
         out['supervisor'] = backend.run_supervisor_cmd(
             f'{install_dir}/bin/alvidaa-supervisor',
             ['--status', '--boot-state', f'{install_dir}/runtime', '--stop-file', f'{install_dir}/disabled',
-             '--pid-file', f'{install_dir}/runtime/supervisor.pid'],
+             '--pid-file', f'{install_dir}/runtime/supervisor.pid'] + _profile_args(install_dir, backend),
         )
     return out
 
@@ -611,7 +676,12 @@ def main(argv: list[str] | None = None) -> int:
     guard = NeverTouchGuard()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['plan', 'install', 'disable', 'enable', 'uninstall', 'status'])
-    parser.add_argument('--install-dir', default=DEFAULT_INSTALL_DIR, help='Persistent install directory on TV')
+    parser.add_argument('--model-profile', default=DEFAULT_MODEL_PROFILE,
+                        help='Model profile ID from models.json (default: mtk9602-hisenseui)')
+    parser.add_argument('--models-json', type=Path, default=MODELS_JSON_PATH,
+                        help='Path to models.json registry')
+    parser.add_argument('--install-dir', default=None,
+                        help='Persistent install directory on TV (defaults to model profile installDir)')
     parser.add_argument('--ui-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7',
                         help='Build directory containing native-replacement-fmtv + build.json')
     parser.add_argument('--supervisor-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7',
@@ -631,20 +701,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--execute', action='store_true', help='Required to execute live SSH changes on a TV')
     args = parser.parse_args(argv)
 
-    install_dir = guard.assert_allowed(args.install_dir)
+    profile = load_model_profile(args.models_json, args.model_profile)
+    install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
 
     if args.action == 'plan':
         plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-                                  args.hook_script, args.ipk_path, guard)
+                                  args.hook_script, args.ipk_path, guard, model_profile=profile)
         printable = {k: v for k, v in plan.items() if k != 'files'}
-        printable['files'] = [{k: str(v) if isinstance(v, Path) else v for k, v in f.items()} for f in plan['files']]
+        printable['files'] = [
+            {k: str(v) if isinstance(v, Path) else v for k, v in f.items() if k != 'data'}
+            for f in plan['files']
+        ]
         print(json.dumps(printable, indent=2))
         return 0
 
     backend = make_backend(args, guard)
     if args.action == 'install':
         plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-                                  args.hook_script, args.ipk_path, guard)
+                                  args.hook_script, args.ipk_path, guard, model_profile=profile)
         res = do_install(plan, backend, enable=not args.no_enable)
     elif args.action == 'disable':
         res = do_disable(install_dir, backend)

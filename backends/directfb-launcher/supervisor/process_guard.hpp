@@ -141,6 +141,31 @@ inline std::vector<ProcIdentity> scan_processes_by_exe(const std::string& proc_r
     return out;
 }
 
+inline std::vector<ProcIdentity> scan_processes_by_exes(const std::string& proc_root,
+                                                        const std::vector<std::string>& target_exes) {
+    std::vector<ProcIdentity> out;
+    if (target_exes.empty()) return out;
+    DIR* dir = opendir(proc_root.c_str());
+    if (!dir) return out;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name(ent->d_name);
+        if (!is_decimal_digits(name, 1, 10, false)) continue;
+        uint64_t p = 0;
+        if (!parse_u64_strict(name, p) || p == 0) continue;
+        ProcIdentity id = read_proc_identity(proc_root, static_cast<pid_t>(p));
+        if (!id.valid) continue;
+        for (size_t i = 0; i < target_exes.size(); ++i) {
+            if (id.exe == target_exes[i]) {
+                out.push_back(id);
+                break;
+            }
+        }
+    }
+    closedir(dir);
+    return out;
+}
+
 inline bool owned_kill(const std::string& proc_root, const ProcIdentity& expected, int sig) {
     if (!expected.valid) return false;
     ProcIdentity cur = read_proc_identity(proc_root, expected.pid);
@@ -237,9 +262,12 @@ struct GuardConfig {
     std::string meminfo_path;
     std::string startgui_path;
     std::string secure_exec_path;
+    std::string secure_exec_arg;
     std::string secure_exec_sha256;
     std::string hisense_ui_exe;
+    std::vector<std::string> stock_ui_exes;
     std::vector<std::string> lower_exes;
+    uid_t ui_uid;
     std::string runtime_dir;
     std::string boot_state_dir;
     std::string stop_file;
@@ -266,8 +294,10 @@ struct GuardConfig {
           meminfo_path("/proc/meminfo"),
           startgui_path("/opt/hisenseUI/startgui.sh"),
           secure_exec_path("/usr/local/bin/secure_exec"),
+          secure_exec_arg("hisenseUI"),
           secure_exec_sha256("56d583ec6362d1c601d9da91d684fd30ca492c229d3e710fb36931506e63d06f"),
           hisense_ui_exe("/opt/hisenseUI/bin/hisenseUI"),
+          ui_uid(311),
           runtime_dir("/dev/shm"),
           boot_state_dir("/var/local/alvidaa/directfb/runtime"),
           require_lower_baseline(true),
@@ -285,6 +315,13 @@ struct GuardConfig {
         lower_exes.push_back("/usr/local/bin/systemserver");
         lower_exes.push_back("/usr/local/bin/tvmain");
         lower_exes.push_back("/basic/app_man");
+    }
+
+    std::vector<std::string> effective_stock_ui_exes() const {
+        if (!stock_ui_exes.empty()) return stock_ui_exes;
+        std::vector<std::string> one;
+        if (!hisense_ui_exe.empty()) one.push_back(hisense_ui_exe);
+        return one;
     }
 };
 
@@ -494,13 +531,13 @@ inline RestoreResult restore_stock_gui(const GuardConfig& cfg, const RestorePlan
     uint64_t deadline = start_ms + cfg.stock_wait_total_ms;
 
     for (;;) {
-        std::vector<ProcIdentity> guis = scan_processes_by_exe(cfg.proc_root, cfg.hisense_ui_exe);
+        std::vector<ProcIdentity> guis = scan_processes_by_exes(cfg.proc_root, cfg.effective_stock_ui_exes());
         if (guis.size() > 1) {
             res.error = "multiple stock GUI processes";
             return res;
         }
         if (guis.size() == 1) {
-            if (cfg.require_stock_uid311 && !guis[0].all_uids_equal(311)) {
+            if (cfg.require_stock_uid311 && !guis[0].all_uids_equal(cfg.ui_uid)) {
                 res.error = "unexpected stock GUI credentials";
                 return res;
             }
@@ -557,9 +594,10 @@ inline RestoreResult restore_stock_gui(const GuardConfig& cfg, const RestorePlan
                         int rc = chdir(dir.c_str());
                         (void)rc;
                     }
+                    const std::string& arg1 = cfg.secure_exec_arg.empty() ? std::string("hisenseUI") : cfg.secure_exec_arg;
                     char* const argv[] = {
                         const_cast<char*>(cfg.secure_exec_path.c_str()),
-                        const_cast<char*>("hisenseUI"),
+                        const_cast<char*>(arg1.c_str()),
                         const_cast<char*>(cfg.startgui_path.c_str()),
                         nullptr
                     };

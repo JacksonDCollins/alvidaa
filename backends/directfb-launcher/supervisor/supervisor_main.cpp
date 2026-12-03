@@ -8,6 +8,7 @@
 #include "broker.hpp"
 #include "catalog.hpp"
 #include "hex_json.hpp"
+#include "model_profile.hpp"
 #include "process_guard.hpp"
 #include "sha256.hpp"
 
@@ -111,6 +112,12 @@ struct CliOptions {
     std::string return_file;
     std::string test_input_event;
     std::string gpu_swap_interval;
+    std::string profile_path;
+    std::string profile_id;
+    std::string profile_error;
+    std::string ipc_queue;
+    std::string model_rpc;
+    std::string proc_name;
     uint64_t stock_return_grace_ms;
     bool gpu_finish;
     GuardConfig guard;
@@ -224,6 +231,8 @@ void print_usage() {
         "  --status       Print JSON health status without changing TV state\n"
         "  --self-check   Verify SHA-256 and JSON primitives and exit 0\n"
         "Options:\n"
+        "  --profile <path>             Model profile JSON (staged model-profile.json or models.json)\n"
+        "  --profile-id <id>            Profile ID to select when --profile points to models.json\n"
         "  --ui <path>                  UID-311 launcher binary\n"
         "  --assets <dir>               Read-only root-owned assets directory\n"
         "  --state <dir>                UID-311 state directory (catalog.json, alvidaa-prefs.json)\n"
@@ -240,6 +249,33 @@ void print_usage() {
 }
 
 bool parse_args(int argc, char** argv, CliOptions& opt) {
+    // Pre-pass: load --profile / --profile-id first so explicit CLI flags always override it.
+    std::string pre_profile, pre_profile_id;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--profile") {
+            if (i + 1 >= argc) return false;
+            pre_profile = argv[++i];
+        } else if (a == "--profile-id") {
+            if (i + 1 >= argc) return false;
+            pre_profile_id = argv[++i];
+        }
+    }
+    if (!pre_profile.empty()) {
+        ModelProfile prof;
+        std::string perr;
+        if (!load_model_profile_file(pre_profile, pre_profile_id, prof, perr)) {
+            opt.profile_error = perr;
+            return false;
+        }
+        apply_model_profile(prof, opt.guard, opt.app_paths, opt.catalog_paths);
+        opt.profile_path = pre_profile;
+        opt.profile_id = prof.id;
+        opt.ipc_queue = prof.ipc_queue;
+        opt.model_rpc = prof.model_rpc;
+        opt.proc_name = prof.proc_name;
+    }
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto need_val = [&](std::string& out) -> bool {
@@ -251,6 +287,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--restore") opt.mode = "restore";
         else if (a == "--status") opt.mode = "status";
         else if (a == "--self-check") opt.mode = "self-check";
+        else if (a == "--profile") { std::string unused; if (!need_val(unused)) return false; }
+        else if (a == "--profile-id") { std::string unused; if (!need_val(unused)) return false; }
         else if (a == "--ui") { if (!need_val(opt.ui_binary)) return false; }
         else if (a == "--assets") { if (!need_val(opt.assets_dir)) return false; }
         else if (a == "--state") { if (!need_val(opt.state_dir)) return false; }
@@ -287,7 +325,10 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--test-meminfo") { if (!need_val(opt.guard.meminfo_path)) return false; }
         else if (a == "--test-startgui") { if (!need_val(opt.guard.startgui_path)) return false; }
         else if (a == "--test-secure-exec") { if (!need_val(opt.guard.secure_exec_path)) return false; }
-        else if (a == "--test-hisense-exe") { if (!need_val(opt.guard.hisense_ui_exe)) return false; }
+        else if (a == "--test-hisense-exe") {
+            if (!need_val(opt.guard.hisense_ui_exe)) return false;
+            opt.guard.stock_ui_exes.clear();
+        }
         else if (a == "--test-sim-mount") { if (!need_val(opt.guard.sim_mount_file)) return false; }
         else if (a == "--test-input-event") { if (!need_val(opt.test_input_event)) return false; }
         else if (a == "--test-app-root") {
@@ -339,7 +380,7 @@ int run_self_check() {
 
 int run_status(const CliOptions& opt) {
     std::string boot_id = read_boot_id(opt.guard.boot_id_path);
-    std::vector<ProcIdentity> guis = scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe);
+    std::vector<ProcIdentity> guis = scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes());
     FallbackMarker marker = read_fallback_marker(opt.guard);
     bool fallback_active = marker.valid && !boot_id.empty() && marker.boot_id == boot_id;
     bool override_mounted = is_override_mounted(opt.guard);
@@ -370,6 +411,9 @@ int run_status(const CliOptions& opt) {
 
     picojson::object o;
     o["stage"] = picojson::value(std::string("status"));
+    if (!opt.profile_id.empty()) o["profileId"] = picojson::value(opt.profile_id);
+    if (!opt.ipc_queue.empty()) o["ipcQueue"] = picojson::value(opt.ipc_queue);
+    if (!opt.model_rpc.empty()) o["modelRpc"] = picojson::value(opt.model_rpc);
     o["bootId"] = picojson::value(boot_id);
     o["stockRunning"] = picojson::value(!guis.empty());
     o["stockCount"] = picojson::value(double(guis.size()));
@@ -544,14 +588,14 @@ int run_supervisor(const CliOptions& opt) {
         }
     }
 
-    std::vector<ProcIdentity> stock_guis = scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe);
+    std::vector<ProcIdentity> stock_guis = scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes());
     if (stock_guis.size() != 1) {
-        emit_stage("preparation-error", "unexpected stock hisenseUI count");
+        emit_stage("preparation-error", "unexpected stock GUI count");
         return 1;
     }
     ProcIdentity stock_gui = stock_guis[0];
-    if (opt.guard.require_stock_uid311 && !stock_gui.all_uids_equal(311)) {
-        emit_stage("preparation-error", "stock hisenseUI credentials not uid 311");
+    if (opt.guard.require_stock_uid311 && !stock_gui.all_uids_equal(opt.guard.ui_uid)) {
+        emit_stage("preparation-error", "stock GUI credentials mismatch");
         return 1;
     }
 
@@ -713,9 +757,9 @@ int run_supervisor(const CliOptions& opt) {
             break;
         }
         if (!stop_owned_process(opt.guard.proc_root, stock_gui, 3000, 2000) ||
-            !scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe).empty()) {
+            !scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
             is_failure = true;
-            failure_reason = "stock hisenseUI failed to stop";
+            failure_reason = "stock GUI failed to stop";
             break;
         }
         emit_stage("stock-owner-stopped");
@@ -740,8 +784,9 @@ int run_supervisor(const CliOptions& opt) {
         }
         if (!opt.app_paths.skip_firmware_pins) {
             std::string p_hash;
-            if (!sha256_fd(profile_fd, p_hash, 1024u * 1024u) ||
-                p_hash != "b8eaf4c0b434efd188f35fec8ab9c743b6a3c2f9ea9bc7a45901e0e41452b085" ||
+            if (opt.app_paths.plex_profile_sha256.empty() ||
+                !sha256_fd(profile_fd, p_hash, 1024u * 1024u) ||
+                p_hash != opt.app_paths.plex_profile_sha256 ||
                 lseek(profile_fd, 0, SEEK_SET) != 0) {
                 close(profile_fd);
                 is_failure = true;
@@ -802,6 +847,15 @@ int run_supervisor(const CliOptions& opt) {
             env_strs.push_back("PATH=/usr/local/bin:/usr/sbin:/usr/bin:/basic/bin:/sbin:/bin");
             env_strs.push_back("LD_LIBRARY_PATH=/lib:/usr/local/lib:/basic/lib:/vendor/lib/directfb:/mslib:/vendor/lib");
             env_strs.push_back("DB_HOME=/var/tvservice");
+            if (!opt.ipc_queue.empty() && opt.ipc_queue != "auto") {
+                env_strs.push_back("ALVIDAA_IPC_QUEUE=" + opt.ipc_queue);
+            }
+            if (!opt.model_rpc.empty() && opt.model_rpc != "auto") {
+                env_strs.push_back("ALVIDAA_MODEL_RPC=" + opt.model_rpc);
+            }
+            if (!opt.proc_name.empty()) {
+                env_strs.push_back("ALVIDAA_PROC_NAME=" + opt.proc_name);
+            }
             if (!opt.gpu_swap_interval.empty()) {
                 env_strs.push_back("ALVIDAA_GPU_SWAP_INTERVAL=" + opt.gpu_swap_interval);
             }
@@ -866,7 +920,7 @@ int run_supervisor(const CliOptions& opt) {
                 read_mem_available_kib(opt.guard.meminfo_path) < opt.guard.runtime_mem_kib) {
                 return false;
             }
-            if (!scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe).empty()) {
+            if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
                 return false;
             }
             ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
@@ -944,7 +998,7 @@ int run_supervisor(const CliOptions& opt) {
                 failure_reason = "broker-failed";
                 break;
             }
-            if (!scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe).empty()) {
+            if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
                 is_failure = true;
                 failure_reason = "competing-stock-gui";
                 break;
@@ -1007,9 +1061,9 @@ int run_supervisor(const CliOptions& opt) {
                         json_string(obj, "stage", stage);
                         if (stage == "replacement-ready") {
                             ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
-                            bool uid_ok = !opt.guard.require_ui_uid311 || cur.all_uids_equal(311);
+                            bool uid_ok = !opt.guard.require_ui_uid311 || cur.all_uids_equal(opt.guard.ui_uid);
                             if (ready || !same_identity(cur, ui_id) || !uid_ok ||
-                                !scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe).empty()) {
+                                !scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
                                 is_failure = true;
                                 failure_reason = "invalid-ui-identity-on-ready";
                                 break;
@@ -1141,10 +1195,11 @@ int run_supervisor(const CliOptions& opt) {
         ret_ev["trigger"] = picojson::value(trigger);
         emit_json(ret_ev);
 
-        // Re-discover the current stock hisenseUI identity before re-takeover.
+        // Re-discover the current stock UI identity before re-takeover.
         std::vector<ProcIdentity> found;
+        const std::vector<std::string> return_exes = opt.guard.effective_stock_ui_exes();
         for (int i = 0; i < 50; ++i) {
-            found = scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe);
+            found = scan_processes_by_exes(opt.guard.proc_root, return_exes);
             if (found.size() == 1) break;
             sleep_ms(100);
         }
@@ -1153,7 +1208,7 @@ int run_supervisor(const CliOptions& opt) {
             failure_reason = found.empty() ? "stock-missing-on-return" : "stock-ambiguous-on-return";
             break;
         }
-        if (opt.guard.require_stock_uid311 && !found[0].all_uids_equal(311)) {
+        if (opt.guard.require_stock_uid311 && !found[0].all_uids_equal(opt.guard.ui_uid)) {
             is_failure = true;
             failure_reason = "stock-uid-mismatch-on-return";
             break;
@@ -1196,6 +1251,10 @@ int run_supervisor(const CliOptions& opt) {
 int main(int argc, char** argv) {
     CliOptions opt;
     if (!parse_args(argc, argv, opt)) {
+        if (!opt.profile_error.empty()) {
+            emit_stage("preparation-error", opt.profile_error);
+            return 1;
+        }
         print_usage();
         return 2;
     }

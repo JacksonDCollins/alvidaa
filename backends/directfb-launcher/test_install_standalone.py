@@ -270,6 +270,69 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertIn('--run', args_str)
         self.assertIn('--stop-file ' + str(d / 'disabled'), args_str)
         self.assertIn('--boot-state ' + str(d / 'runtime'), args_str)
+        self.assertNotIn('--profile ', args_str)
+
+        # Staging model-profile.json + running copied boot.sh without ALVIDAA_DIRECTFB_ROOT auto-detects ROOT and passes --profile.
+        called.unlink()
+        (d / 'model-profile.json').write_text('{"id":"mtk9655-systemui"}\n', encoding='utf-8')
+        staged_boot = d / 'boot.sh'
+        staged_boot.write_bytes(BOOT_SCRIPT.read_bytes())
+        staged_boot.chmod(0o755)
+        env_no_root = {k: v for k, v in env.items() if k != 'ALVIDAA_DIRECTFB_ROOT'}
+        subprocess.run(['sh', str(staged_boot)], env=env_no_root, check=True)
+        self.assertTrue(called.exists())
+        args_str2 = called.read_text(encoding='utf-8')
+        self.assertIn('--profile ' + str(d / 'model-profile.json'), args_str2)
+
+    def test_model_profile_mtk9655_install_status_and_rollback(self) -> None:
+        hook_rel = 'APPS/boot-hook.sh'
+        hook_host = self.local_tv / hook_rel
+        hook_host.parent.mkdir(parents=True, exist_ok=True)
+        orig_hook = b'#!/bin/sh\necho "mtk9655 hook"\n'
+        hook_host.write_bytes(orig_hook)
+        hook_host.chmod(0o755)
+
+        common = [
+            'python3', str(INSTALLER_PATH),
+            '--model-profile', 'mtk9655-systemui',
+            '--ui-dir', str(self.ui_dir),
+            '--supervisor-dir', str(self.sup_dir),
+            '--assets-dir', str(self.assets_dir),
+            '--local-root', str(self.local_tv),
+        ]
+
+        p = subprocess.run(common + ['plan', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
+        plan = json.loads(p.stdout)
+        self.assertEqual(plan['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(plan['modelProfile']['id'], 'mtk9655-systemui')
+        self.assertEqual(plan['modelProfile']['ipcQueue'], 'kmq')
+        self.assertEqual(plan['modelProfile']['modelRpc'], 'kimodelrpc')
+        planned_paths = {f['tvPath'] for f in plan['files']}
+        self.assertIn('/APPS/alvidaa/directfb/model-profile.json', planned_paths)
+
+        inst = subprocess.run(common + ['install', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
+        inst_res = json.loads(inst.stdout)
+        self.assertTrue(inst_res['ok'])
+        patched_hook = hook_host.read_text(encoding='utf-8')
+        self.assertIn('/APPS/alvidaa/directfb/boot.sh', patched_hook)
+        self.assertNotIn('/var/local/alvidaa/directfb', patched_hook)
+
+        staged_prof = json.loads((self.local_tv / 'APPS/alvidaa/directfb/model-profile.json').read_text(encoding='utf-8'))
+        self.assertEqual(staged_prof['id'], 'mtk9655-systemui')
+        self.assertEqual(staged_prof['ipcQueue'], 'kmq')
+        self.assertEqual(staged_prof['modelRpc'], 'kimodelrpc')
+
+        st = subprocess.run(common + ['status'], check=True, capture_output=True, text=True)
+        st_res = json.loads(st.stdout)
+        self.assertTrue(st_res['installed'])
+        self.assertTrue(st_res['filesIntact'])
+        self.assertTrue(st_res['hookIntact'])
+        self.assertEqual(st_res['modelProfile']['id'], 'mtk9655-systemui')
+
+        un = subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True)
+        self.assertTrue(json.loads(un.stdout)['hookRestored'])
+        self.assertEqual(hook_host.read_bytes(), orig_hook)
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb').exists())
 
 
 if __name__ == '__main__':

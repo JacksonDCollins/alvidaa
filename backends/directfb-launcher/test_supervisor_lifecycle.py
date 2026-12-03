@@ -171,6 +171,18 @@ int main(int argc, char** argv) {
     char hb = 0;
     if (read(4, &hb, 1) != 1 || hb != 'H') return 109;
 
+    int envf = openat(10, "ui_env", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (envf >= 0) {
+        const char* q = getenv("ALVIDAA_IPC_QUEUE");
+        const char* r = getenv("ALVIDAA_MODEL_RPC");
+        const char* p = getenv("ALVIDAA_PROC_NAME");
+        char ebuf[256];
+        snprintf(ebuf, sizeof(ebuf), "q=%s\nr=%s\np=%s\n",
+                 q ? q : "", r ? r : "", p ? p : "");
+        write_str(envf, ebuf);
+        close(envf);
+    }
+
     int marker = openat(10, "ui_verified", O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (marker >= 0) {
         write_str(marker, "OK\n");
@@ -570,6 +582,143 @@ class SupervisorLifecycleTests(unittest.TestCase):
         finally:
             stock.poll()
             self._kill_all_stock()
+
+    def test_07_model_profile_loading_validation_and_systemui_handoff(self) -> None:
+        models_json = HERE / 'models.json'
+        # 1) All checked-in profiles load cleanly via --status.
+        for pid, expected_q, expected_r in (
+            ('mtk9602-hisenseui', 'lmq', 'lomodelrpc'),
+            ('mtk9655-systemui', 'kmq', 'kimodelrpc'),
+            ('mtk9618-systemui', 'auto', 'auto'),
+        ):
+            r = subprocess.run(
+                [str(self.supervisor), '--status', '--profile', str(models_json), '--profile-id', pid],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            st = json.loads(r.stdout.strip())
+            self.assertEqual(st['profileId'], pid)
+            self.assertEqual(st['ipcQueue'], expected_q)
+            self.assertEqual(st['modelRpc'], expected_r)
+
+        # 2) Invalid profiles are rejected cleanly with preparation-error.
+        bad_dir = self.root / 'bad_profiles'
+        bad_dir.mkdir(exist_ok=True)
+        for name, payload in (
+            ('bad_ipc.json', {'id': 'bad1', 'ipcQueue': 'bogus'}),
+            ('bad_sha.json', {'id': 'bad2', 'secureExecSha256': 'not-a-sha'}),
+            ('bad_path.json', {'id': 'bad3', 'startguiPath': 'relative/startgui.sh'}),
+            ('bad_exes.json', {'id': 'bad4', 'stockUiExes': []}),
+        ):
+            p = bad_dir / name
+            p.write_text(json.dumps(payload), encoding='utf-8')
+            r = subprocess.run(
+                [str(self.supervisor), '--status', '--profile', str(p)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 1, f'{name} should fail: {r.stdout} {r.stderr}')
+            self.assertIn('preparation-error', r.stdout)
+
+        r_missing = subprocess.run(
+            [str(self.supervisor), '--status', '--profile', str(models_json), '--profile-id', 'no-such-profile'],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r_missing.returncode, 1)
+        self.assertIn('preparation-error', r_missing.stdout)
+
+        # 3) End-to-end takeover using a staged MTK9655-like SystemUI profile (no --test-hisense-exe override).
+        env = self._make_env('t07')
+        (env['state'] / 'mock_mode').write_text('happy\n', encoding='utf-8')
+        fake_sysui = env['dir'] / 'fake_SystemUI'
+        fake_sysui.write_bytes(self.fake_stock.read_bytes())
+        fake_sysui.chmod(0o755)
+        env['startgui'].write_text('#!/bin/sh\nexec ' + str(fake_sysui) + '\n', encoding='utf-8')
+        env['startgui'].chmod(0o755)
+
+        staged_profile = env['dir'] / 'model-profile.json'
+        staged_profile.write_text(json.dumps({
+            'id': 'mtk9655-systemui',
+            'status': 'provisional',
+            'ipcQueue': 'kmq',
+            'modelRpc': 'kimodelrpc',
+            'procName': 'SystemUI',
+            'startguiPath': str(env['startgui']),
+            'stockUiExes': ['/opt/hisenseUI/bin/SystemUI', str(fake_sysui)],
+            'lowerExes': ['/usr/local/bin/systemserver'],
+            'uiUid': os.getuid(),
+            'secureExecPath': str(env['secure_exec']),
+            'secureExecArg': 'hisenseUI',
+            'pinSecureExec': False,
+            'skipFirmwarePins': True,
+            'plexProfileSha256': '',
+            'browserFirmwarePins': [],
+        }), encoding='utf-8')
+
+        sysui_proc = subprocess.Popen([str(fake_sysui)])
+        for _ in range(40):
+            if find_pids_for_exe(fake_sysui):
+                break
+            time.sleep(0.05)
+        sup = None
+        try:
+            args = [
+                str(self.supervisor),
+                '--profile', str(staged_profile),
+                '--ui', str(self.mock_ui),
+                '--assets', str(env['assets']),
+                '--state', str(env['state']),
+                '--boot-state', str(env['boot_state']),
+                '--runtime-dir', str(env['runtime']),
+                '--stop-file', str(env['stop_file']),
+                '--pid-file', str(env['pid_file']),
+                '--test-boot-id', str(env['boot_id']),
+                '--test-sim-mount', str(env['sim_mount']),
+                '--test-app-root', str(env['app_root']),
+                '--test-relaxed',
+                '--heartbeat-ms', '150',
+                '--stock-wait-explicit-ms', '200',
+                '--stock-wait-total-ms', '5000',
+                '--run',
+                '--first-frame-timeout-ms', '5000',
+            ]
+            sup = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            verified = env['state'] / 'ui_verified'
+            for _ in range(80):
+                if verified.exists() or sup.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if not verified.exists():
+                out, err = sup.communicate(timeout=5)
+                self.fail(f'SystemUI profile takeover did not reach ui_verified: rc={sup.returncode} out={out} err={err}')
+            self.assertEqual(find_pids_for_exe(fake_sysui), [], 'fake_SystemUI should be stopped during takeover')
+
+            ui_env = (env['state'] / 'ui_env').read_text(encoding='utf-8')
+            self.assertIn('q=kmq\n', ui_env)
+            self.assertIn('r=kimodelrpc\n', ui_env)
+            self.assertIn('p=SystemUI\n', ui_env)
+
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'SystemUI clean stop failed: out={out} err={err}')
+            self.assertEqual(len(find_pids_for_exe(fake_sysui)), 1, 'fake_SystemUI must be restored on clean stop')
+        finally:
+            if sup is not None:
+                if sup.poll() is None:
+                    sup.kill()
+                    sup.wait(timeout=5)
+                if sup.stdout:
+                    sup.stdout.close()
+                if sup.stderr:
+                    sup.stderr.close()
+            sysui_proc.poll()
+            for pid in find_pids_for_exe(fake_sysui):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
 
 
 if __name__ == '__main__':

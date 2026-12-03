@@ -6,7 +6,8 @@
 
 set -u
 
-ROOT=${ALVIDAA_DIRECTFB_ROOT:-/var/local/alvidaa/directfb}
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
+ROOT=${ALVIDAA_DIRECTFB_ROOT:-${SCRIPT_DIR:-/var/local/alvidaa/directfb}}
 PROC=${ALVIDAA_PROC_ROOT:-/proc}
 MAX_WAIT=${ALVIDAA_BOOT_WAIT_SEC:-90}
 MIN_UPTIME=${ALVIDAA_MIN_UPTIME_SEC:-15}
@@ -17,6 +18,7 @@ UI_BIN="$ROOT/bin/alvidaa-ui"
 ASSETS_DIR="$ROOT/assets"
 STATE_DIR="$ROOT/state"
 RUNTIME_DIR="$ROOT/runtime"
+PROFILE_FILE="$ROOT/model-profile.json"
 ENABLED_FLAG="$ROOT/enabled"
 DISABLED_FLAG="$ROOT/disabled"
 PID_FILE="$RUNTIME_DIR/supervisor.pid"
@@ -63,7 +65,9 @@ baseline_ready() {
     has_exe "/usr/local/bin/systemserver" || return 1
     has_exe "/usr/local/bin/tvmain" || return 1
     has_exe "/basic/app_man" || return 1
-    has_exe "/opt/hisenseUI/bin/hisenseUI" || return 1
+    has_exe "/opt/hisenseUI/bin/hisenseUI" || \
+        has_exe "/opt/hisenseUI/bin/SystemUI" || \
+        has_exe "/mnt/tvroot/opt/hisenseUI/bin/SystemUI" || return 1
     return 0
 }
 
@@ -81,12 +85,15 @@ done
 baseline_ready || exit 0
 
 # Supervisor itself enforces the per-boot fallback marker, startup first-frame
-# timeout, independent watchdog restore, and stock hisenseUI fallback.
-exec "$SUPERVISOR" --run \
+# timeout, independent watchdog restore, and stock UI fallback.
+set -- --run \
     --ui "$UI_BIN" \
     --assets "$ASSETS_DIR" \
     --state "$STATE_DIR" \
     --boot-state "$RUNTIME_DIR" \
     --stop-file "$DISABLED_FLAG" \
-    --pid-file "$PID_FILE" \
-    >>"$LOG_FILE" 2>&1
+    --pid-file "$PID_FILE"
+if [ -f "$PROFILE_FILE" ]; then
+    set -- "$@" --profile "$PROFILE_FILE"
+fi
+exec "$SUPERVISOR" "$@" >>"$LOG_FILE" 2>&1

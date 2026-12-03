@@ -241,6 +241,11 @@ inline ResolvedApp resolve_native_launch_fields(const picojson::value& catalogue
     return out;
 }
 
+struct FirmwarePin {
+    std::string rel_path;
+    std::string sha256;
+};
+
 struct AppPaths {
     std::string catalog_path;
     std::string config_index_path;
@@ -250,6 +255,11 @@ struct AppPaths {
     std::string shadow_dir_2;
     std::string ads_cache_path;
     std::string channel_a_root;
+    uid_t webengine_config_uid;
+    uid_t ads_uid;
+    gid_t ads_gid;
+    std::string plex_profile_sha256;
+    std::vector<FirmwarePin> browser_firmware_pins;
     bool enforce_ownership;
     bool skip_firmware_pins;
 
@@ -262,8 +272,30 @@ struct AppPaths {
           shadow_dir_2("/APPS/phoenix_common/configs"),
           ads_cache_path("/APPS/hisenseUI_applications/UI/vidaaAdsClientID"),
           channel_a_root("/APPS/channelA"),
+          webengine_config_uid(313),
+          ads_uid(311),
+          ads_gid(311),
+          plex_profile_sha256("b8eaf4c0b434efd188f35fec8ab9c743b6a3c2f9ea9bc7a45901e0e41452b085"),
           enforce_ownership(true),
-          skip_firmware_pins(false) {}
+          skip_firmware_pins(false) {
+        static const struct DefaultPin {
+            const char* rel_path;
+            const char* sha256;
+        } kDefaultPins[] = {
+            {"/hisenseUI/static/js/537.js", "a32da977444d521a7b4c81ea1fac0a5c859468d6db059d26f755d4c5549e1e48"},
+            {"/hisenseUI/static/js/sdk.js", "7d4ffed168b771ef7c9705825e5c9ad9ae2278907a36b2d52e75ad80f8f348a7"},
+            {"/system-ui/apps/apc-service/js/app.js", "b05166c3dc8a5b86e53963bd6767b3ffa083179c0c1fbe0fde30211c518e72ae"},
+            {"/system-ui/apps/coretv-service/js/app.js", "a3b07d542745a80d362f1880ca8182a86c0945ea4fc7a2004d10b68ed4b1f862"},
+            {"/operation-ui/apps/app-service/js/app.js", "30ea3242fef4fe087a3c09cf20646279ac2755a5f06004d34e43f6a1b071d5f6"},
+            {"/operation-ui/apps/ads/js/app.js", "4f8657d78a13958c75504bafc69a707738ca2ba89278b0da7f4b7bb0a9851cce"},
+        };
+        for (size_t i = 0; i < sizeof(kDefaultPins) / sizeof(kDefaultPins[0]); ++i) {
+            FirmwarePin pin;
+            pin.rel_path = kDefaultPins[i].rel_path;
+            pin.sha256 = kDefaultPins[i].sha256;
+            browser_firmware_pins.push_back(pin);
+        }
+    }
 
     std::string config_path(const std::string& app_id) const {
         return webengine_config_dir + "/" + app_id + "_config.json";
@@ -338,7 +370,7 @@ public:
         FileReadPolicy policy;
         policy.max_bytes = 10240;
         policy.check_uid = paths_.enforce_ownership;
-        policy.uid = 313;
+        policy.uid = paths_.webengine_config_uid;
         policy.allow_uid_zero_or_uid = true;
         policy.forbidden_mode_bits = 0022;
         policy.require_utf8 = true;
@@ -364,21 +396,14 @@ public:
 
     bool check_browser_firmware() const {
         if (paths_.skip_firmware_pins) return true;
-        static const struct Pin {
-            const char* rel_path;
-            const char* sha256;
-        } kPins[] = {
-            {"/hisenseUI/static/js/537.js", "a32da977444d521a7b4c81ea1fac0a5c859468d6db059d26f755d4c5549e1e48"},
-            {"/hisenseUI/static/js/sdk.js", "7d4ffed168b771ef7c9705825e5c9ad9ae2278907a36b2d52e75ad80f8f348a7"},
-            {"/system-ui/apps/apc-service/js/app.js", "b05166c3dc8a5b86e53963bd6767b3ffa083179c0c1fbe0fde30211c518e72ae"},
-            {"/system-ui/apps/coretv-service/js/app.js", "a3b07d542745a80d362f1880ca8182a86c0945ea4fc7a2004d10b68ed4b1f862"},
-            {"/operation-ui/apps/app-service/js/app.js", "30ea3242fef4fe087a3c09cf20646279ac2755a5f06004d34e43f6a1b071d5f6"},
-            {"/operation-ui/apps/ads/js/app.js", "4f8657d78a13958c75504bafc69a707738ca2ba89278b0da7f4b7bb0a9851cce"},
-        };
-        for (size_t i = 0; i < sizeof(kPins) / sizeof(kPins[0]); ++i) {
+        if (paths_.browser_firmware_pins.empty()) return false;
+        for (size_t i = 0; i < paths_.browser_firmware_pins.size(); ++i) {
             std::string digest;
-            if (!sha256_file(paths_.channel_a_root + kPins[i].rel_path, digest, 2u * 1024u * 1024u)) return false;
-            if (digest != kPins[i].sha256) return false;
+            if (!sha256_file(paths_.channel_a_root + paths_.browser_firmware_pins[i].rel_path,
+                             digest, 2u * 1024u * 1024u)) {
+                return false;
+            }
+            if (digest != paths_.browser_firmware_pins[i].sha256) return false;
         }
         return true;
     }
@@ -386,17 +411,18 @@ public:
     bool check_plex_profile() const {
         if (paths_.skip_firmware_pins) return true;
         if (!check_browser_firmware()) return false;
+        if (paths_.plex_profile_sha256.empty()) return false;
         const std::string profile_path = paths_.config_path("42");
         FileReadPolicy p;
         p.max_bytes = 2u * 1024u * 1024u;
         p.check_uid = paths_.enforce_ownership;
-        p.uid = 313;
+        p.uid = paths_.webengine_config_uid;
         p.allow_uid_zero_or_uid = false;
         p.forbidden_mode_bits = 0222;
         p.require_utf8 = false;
         std::string profile_bytes;
         if (!read_file_checked(profile_path, p, profile_bytes)) return false;
-        if (sha256_hex(profile_bytes) != "b8eaf4c0b434efd188f35fec8ab9c743b6a3c2f9ea9bc7a45901e0e41452b085") {
+        if (sha256_hex(profile_bytes) != paths_.plex_profile_sha256) {
             return false;
         }
         if (!shadows_absent("42")) return false;
@@ -488,7 +514,7 @@ private:
         struct stat st = {};
         if (lstat(paths_.config_path(app_id).c_str(), &st) != 0) return false;
         if (!S_ISREG(st.st_mode)) return false;
-        if (paths_.enforce_ownership && st.st_uid != 0 && st.st_uid != 313) return false;
+        if (paths_.enforce_ownership && st.st_uid != 0 && st.st_uid != paths_.webengine_config_uid) return false;
         if ((st.st_mode & 0022) != 0) return false;
         return st.st_size > 0 && st.st_size <= 10240;
     }
@@ -577,9 +603,9 @@ inline bool read_ads_cache(const AppPaths& paths, picojson::array& out_records) 
     FileReadPolicy p;
     p.max_bytes = 65536;
     p.check_uid = paths.enforce_ownership;
-    p.uid = 311;
+    p.uid = paths.ads_uid;
     p.check_gid = paths.enforce_ownership;
-    p.gid = 311;
+    p.gid = paths.ads_gid;
     p.check_exact_mode = paths.enforce_ownership;
     p.exact_mode = 0640;
     p.forbidden_mode_bits = 0002;
