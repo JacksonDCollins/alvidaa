@@ -22,8 +22,9 @@ The fingerprint was read from probe pages on 2026-11-28; the root run was on
 | Browser | Chromium 111, `Chrome/111.0.0.0 Odin/111.5563.5.1`, aarch64 user agent | TV browser, 2026-11-28 |
 | `transport_protocol` | not read on this unit | — |
 
-The retail name is the owner's. Everything else in the table the TV reported
-itself.
+The retail name is the owner's. The binaries row records what the owner
+built and ran. `transport_protocol` was not read. The remaining rows are
+values the TV reported.
 
 ## Fetcher write (verified)
 

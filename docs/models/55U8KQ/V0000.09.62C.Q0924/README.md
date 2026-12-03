@@ -51,8 +51,8 @@ timings and the notes in the findings.
 
 ## What was measured
 
-Every row was observed on the owner's unit. "Verified" means the observation
-is recorded in the linked finding.
+Every row marked verified was observed on the owner's unit. "Verified" means
+the observation is recorded in the linked finding.
 
 | Claim | Evidence | Source |
 | --- | --- | --- |
@@ -83,7 +83,7 @@ is recorded in the linked finding.
 | --- | --- |
 | the fingerprint and firmware constants | the installer package, its `postinst`, and the binaries in it |
 | the chain at the architecture level | the pages, the FaaS helper, and the persistence service source |
-| the evidence for each claim, with log lines and reply bytes | key material, host names, addresses, device identifiers |
+| the evidence for each claim, with the supporting observation and any raw lines that were published | key material, host names, addresses, device identifiers |
 | the teardown path | vendor binaries |
 
 The line falls where the 55U61KEVS guide draws it. This is a replay of a
@@ -95,7 +95,7 @@ The ordered steps, with the tool locations that differ from the sibling
 guide, are in [MODDING.md](MODDING.md#teardown). In short: restore the
 pristine `serviceList.json` and remove the service directory, uninstall the
 package through superwatch (83), delete the files the install placed under
-`/APPS`, delete the one `ACCEPT` for port 8008 from `FIREWALL_IN_EULAON`,
+`/APPS`, delete the install's `ACCEPT` for tcp/8008 from `FIREWALL_IN_EULAON`,
 restore the `ptmx` modes, and reboot. The read-only root filesystem and
 `/OAD` staging were never written.
 

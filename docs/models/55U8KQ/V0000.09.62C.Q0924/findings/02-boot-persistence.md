@@ -47,7 +47,7 @@ Root SSH worked afterwards. The first attempt had used BusyBox's own
 
 A later boot the same day. The marker shows the same sequence (date dropped):
 the uninstall reply came about 23 s after the service start here, slower than
-on boot 1, because the package manager was still starting.
+the 17 s interval on boot 1. The cause of that difference was not identified.
 
 ```
 06:55:47  module loaded
@@ -77,10 +77,10 @@ about a mains cycle.
 ## The marker's clock is wrong early in boot (verified)
 
 The first two lines of boot 2 are stamped `06:55:47`, yet `/proc` places that
-start at 07:20:49Z. The wall clock was about 25 minutes behind when the
-service started, and correct by the time the third line was written: it
-jumped forward once network time arrived, within the first half minute. The
-65U6KE report describes the same jump.
+start at 07:20:49Z. The marker clock jumped forward about 25 minutes within the first half
+minute of boot 2, and was correct by the time the third line was written.
+The source of that step was not identified. The 65U6KE report describes the
+same jump.
 
 Two consequences:
 
@@ -102,9 +102,11 @@ Two consequences:
 The package and the FaaS helper both live in the app area and survive a
 reboot, so uninstall then install can be sent again from a page in the TV
 browser at any time. The `postinst` stops the old daemon and starts a new
-one, and removes its own firewall rule before adding it, so repeated re-arms
-do not accumulate rules. After two boots and one manual install the chain
-held exactly one `ACCEPT` for port 8008.
+one, and removes its own firewall rule before adding it. That
+delete-before-add is installer behavior. After two boots and one manual
+install, one IPv4 `ACCEPT` for tcp/8008 was at the top of the captured
+`FIREWALL_IN_EULAON` prefix. The listing was cut off before the chain
+policy, so it does not show whether a later rule for 8008 exists.
 
 ## Residual state
 

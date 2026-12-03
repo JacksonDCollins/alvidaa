@@ -2,8 +2,8 @@
 
 Labels follow [the publication policy](https://github.com/carteakey/alvidaa/blob/main/docs/DISCLOSURE.md#verification-labels).
 Every **verified** row was observed on the owner's own unit, and the finding
-in the last column holds the raw lines. Nothing here rests on another
-owner's report.
+in the last column links to that observation, including raw lines where they
+were published. Nothing here rests on another owner's report.
 
 ## Fingerprint
 
@@ -40,7 +40,7 @@ owner's report.
 | Re-armed after boot 2 | verified — service `starttime` 635 ticks and dropbear `starttime` 1,230 ticks after boot; marker `ARMED` about 35 s after boot | [02](findings/02-boot-persistence.md) |
 | Wall clock about 25 minutes stale early in boot 2 | verified — marker `06:55:47Z` against `/proc` `07:20:49Z` | [02](findings/02-boot-persistence.md) |
 | BusyBox `reboot` does nothing; `/sbin/reboot` reboots | verified — run record: the applet returned and uptime continued; the vendor path rebooted | [02](findings/02-boot-persistence.md) |
-| No duplicate firewall rules after three `postinst` runs | verified — one `ACCEPT` for port 8008 in the chain | [02](findings/02-boot-persistence.md) |
+| One IPv4 `ACCEPT` for tcp/8008 at the top of the captured `FIREWALL_IN_EULAON` prefix | verified as the install's rule; the listing was cut off before the chain policy, so a later rule for 8008 was not recorded | [02](findings/02-boot-persistence.md) |
 | Persistence across a mains cycle | untested — how boot 2 was started was not recorded | [02](findings/02-boot-persistence.md) |
 
 ## Pages
