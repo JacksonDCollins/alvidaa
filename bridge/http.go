@@ -18,13 +18,21 @@ import (
 )
 
 type Handler struct {
-	b       *Bridge
-	assets  string
-	iconDir string
+	b          *Bridge
+	assets     string
+	iconDir    string
+	sshAddr    string
+	hostsPath  string
+	resolvPath string
 }
 
 func NewHandler(b *Bridge, assets, iconDir string) *Handler {
-	return &Handler{b: b, assets: assets, iconDir: iconDir}
+	return &Handler{
+		b:       b,
+		assets:  assets,
+		iconDir: iconDir,
+		sshAddr: "127.0.0.1:8008",
+	}
 }
 
 func (h *Handler) cors(w http.ResponseWriter) {
@@ -60,9 +68,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.b.stateMu.RUnlock()
 		h.json(w, map[string]any{"ok": true, "state": st})
 		return
-	case r.URL.Path == "/api/health":
-		connected := h.b.mc != nil && h.b.mc.Connected()
-		h.json(w, map[string]any{"ok": true, "version": version, "mqtt": connected, "clients": h.b.hub.Count()})
+	case r.URL.Path == "/health" || r.URL.Path == "/api/health":
+		h.serveHealth(w, r)
+		return
+	case r.URL.Path == "/api/status":
+		h.serveStatus(w, r)
 		return
 	case r.URL.Path == "/api/launch":
 		h.json(w, h.b.launch(r.URL.Query().Get("name")))
@@ -458,4 +468,243 @@ func tvUptimeSec() float64 {
 	}
 	f, _ := strconv.ParseFloat(strings.Fields(string(b))[0], 64)
 	return f
+}
+
+func (h *Handler) dropbearAddr() string {
+	if h.sshAddr != "" {
+		return h.sshAddr
+	}
+	return "127.0.0.1:8008"
+}
+
+func probeTCP(addr string, timeout time.Duration) bool {
+	if addr == "" {
+		return false
+	}
+	c, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+func (h *Handler) tokenLoaded() bool {
+	if h.b == nil || h.b.tokens == "" {
+		return false
+	}
+	b, err := os.ReadFile(h.b.tokens)
+	if err != nil {
+		return false
+	}
+	var t struct {
+		AccessToken string `json:"accessToken"`
+	}
+	return json.Unmarshal(b, &t) == nil && t.AccessToken != ""
+}
+
+func portFromAddr(addr string) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 8008
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil {
+		return 8008
+	}
+	return n
+}
+
+func (h *Handler) serveHealth(w http.ResponseWriter, r *http.Request) {
+	connected := h.b != nil && h.b.mc != nil && h.b.mc.Connected()
+	clients := 0
+	uptimeSec := 0
+	if h.b != nil {
+		if h.b.hub != nil {
+			clients = h.b.hub.Count()
+		}
+		if !h.b.started.IsZero() {
+			uptimeSec = int(time.Since(h.b.started).Seconds())
+		}
+	}
+	addr := h.dropbearAddr()
+	listening := probeTCP(addr, 250*time.Millisecond)
+	h.json(w, map[string]any{
+		"ok":        true,
+		"version":   version,
+		"uptimeSec": uptimeSec,
+		"mqtt":      connected,
+		"paired":    h.tokenLoaded(),
+		"clients":   clients,
+		"dropbear": map[string]any{
+			"addr":      addr,
+			"port":      portFromAddr(addr),
+			"listening": listening,
+		},
+	})
+}
+
+func isPrivateOrLoopbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate()
+}
+
+func readOTAState(hostsPath, resolvPath string) (blocked *bool, dnsSinkhole *bool, detail string) {
+	if hostsPath == "" {
+		hostsPath = "/etc/hosts"
+	}
+	if b, err := os.ReadFile(hostsPath); err == nil {
+		found := false
+		for _, line := range strings.Split(string(b), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			if fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1" {
+				for _, host := range fields[1:] {
+					lh := strings.ToLower(host)
+					if strings.Contains(lh, "ota") || strings.Contains(lh, "upgrade") || strings.Contains(lh, "hisense") || strings.Contains(lh, "vidaa") {
+						found = true
+						break
+					}
+				}
+			}
+			if found {
+				break
+			}
+		}
+		blocked = &found
+	}
+
+	rpaths := []string{}
+	if resolvPath != "" {
+		rpaths = append(rpaths, resolvPath)
+	} else {
+		rpaths = append(rpaths, "/var/local/etc/resolv.conf", "/etc/resolv.conf")
+	}
+	for _, rp := range rpaths {
+		b, err := os.ReadFile(rp)
+		if err != nil {
+			continue
+		}
+		var nameservers []string
+		hasPrivate := false
+		for _, line := range strings.Split(string(b), "\n") {
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) >= 2 && fields[0] == "nameserver" {
+				ns := fields[1]
+				nameservers = append(nameservers, ns)
+				if isPrivateOrLoopbackIP(net.ParseIP(ns)) {
+					hasPrivate = true
+				}
+			}
+		}
+		if len(nameservers) > 0 {
+			dnsSinkhole = &hasPrivate
+			detail = "nameservers: " + strings.Join(nameservers, ", ")
+		}
+		break
+	}
+	return
+}
+
+func primaryLANIP() string {
+	list, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, ifc := range list {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok {
+				if v4 := ipnet.IP.To4(); v4 != nil {
+					return v4.String()
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// serveStatus exposes a single read-only status document for launcher/status.html.
+// Never includes tokens, private keys, certificates, or device MACs.
+func (h *Handler) serveStatus(w http.ResponseWriter, r *http.Request) {
+	var cfg Config
+	connected := false
+	clients := 0
+	uptimeSec := 0
+	stateType := ""
+	if h.b != nil {
+		cfg = h.b.config()
+		connected = h.b.mc != nil && h.b.mc.Connected()
+		if h.b.hub != nil {
+			clients = h.b.hub.Count()
+		}
+		if !h.b.started.IsZero() {
+			uptimeSec = int(time.Since(h.b.started).Seconds())
+		}
+		h.b.stateMu.RLock()
+		stateType, _ = h.b.state["statetype"].(string)
+		h.b.stateMu.RUnlock()
+	}
+
+	addr := h.dropbearAddr()
+	listening := probeTCP(addr, 250*time.Millisecond)
+	hookVersion, killSwitch, watchdogAlive := hookState()
+	otaBlocked, dnsSinkhole, dnsDetail := readOTAState(h.hostsPath, h.resolvPath)
+
+	h.json(w, map[string]any{
+		"ok":     true,
+		"source": "bridge",
+		"bridge": map[string]any{
+			"up":        true,
+			"mode":      "on-tv-bridge",
+			"version":   version,
+			"uptimeSec": uptimeSec,
+			"clients":   clients,
+		},
+		"mqtt": map[string]any{
+			"connected":   connected,
+			"paired":      h.tokenLoaded(),
+			"tokenLoaded": h.tokenLoaded(),
+			"state":       stateType,
+		},
+		"dropbear": map[string]any{
+			"port":      portFromAddr(addr),
+			"listening": listening,
+		},
+		"hook": map[string]any{
+			"version":       hookVersion,
+			"killSwitch":    killSwitch,
+			"watchdogAlive": watchdogAlive,
+		},
+		"ota": map[string]any{
+			"blocked":     otaBlocked,
+			"dnsSinkhole": dnsSinkhole,
+			"detail":      dnsDetail,
+		},
+		"tv": map[string]any{
+			"ip":       primaryLANIP(),
+			"model":    cfg.Tv["model"],
+			"firmware": cfg.Tv["firmware"],
+			"soc":      cfg.Tv["soc"],
+		},
+		"launcher": map[string]any{
+			"version":        version,
+			"mode":           "on-tv-bridge",
+			"watcherEnabled": cfg.Watcher.Enabled,
+		},
+	})
 }

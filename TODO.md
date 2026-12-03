@@ -85,18 +85,19 @@ without a device observation stays labelled as a claim.
       such: audio played **in the TV browser** — odin declares
       `--alsa-output-device=default;hw:0,0;...`, so a web page might open
       a PCM a native app does not.
-- [ ] **Status app.** Replace the recon tile's everyday job with
+- [x] **Status app.** Replace the recon tile's everyday job with
       `launcher/status.html`: bridge up, MQTT paired, Dropbear on 8008, hook
       version, OTA blocked, DNS sinkhole, TV IP/model/firmware, launcher
       version — one dot and one "what to do" per row. Keep `recon.html` as the
       full-dump tab behind `?debug` (it is still step 1 of onboarding a new
       model, and `TESTED-MODELS.md` points at it). Read-only: no writes from
-      the status page.
-- [ ] **`/api/status` on the server, `/health` on the bridge.** The page cannot
+      the status page. *(done — `launcher/status.html`)*
+- [x] **`/api/status` on the server, `/health` on the bridge.** The page cannot
       open a raw TCP connection, so "is Dropbear listening" has to be answered
       server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
       aggregates MQTT/pairing/hook state so the app still renders when the
       bridge is down. No key material, and remember the Pi port is LAN-reachable.
+      *(done — `bridge/http.go` `/health` + `/api/status`, `server/vidaa_server.py` `/api/status`, tested in `bridge/status_test.go` and `server/test_status.py`)*
 - [ ] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
       Remote hotkeys (`native_hotkeys.hpp`, `Shell::hotkey`, `source_overlay_key`,
       `CECVolKey` toast) are implemented, host-tested (`test_native_hotkeys.py`),

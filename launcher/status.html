@@ -1,0 +1,489 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="user-scalable=no,width=device-width"/>
+<title>alvidaa status</title>
+<style>
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #07080c;
+  color: #cbd5e1;
+  font: 500 15px/1.45 -apple-system, 'Segoe UI', Roboto, sans-serif;
+  min-height: 100%;
+}
+.wrap {
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 24px 20px 44px;
+}
+.top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+h1 {
+  font: 300 28px -apple-system, 'SF Pro Display', 'Segoe UI', sans-serif;
+  color: #fff;
+  margin: 0 0 4px;
+  letter-spacing: .02em;
+}
+.sub {
+  color: #64748b;
+  font-size: 13px;
+}
+.tabs {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.tab {
+  display: inline-block;
+  padding: 8px 14px;
+  border-radius: 9px;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(255,255,255,.04);
+  color: #cbd5e1;
+  text-decoration: none;
+  font-size: 13px;
+  cursor: pointer;
+}
+.tab:focus, .tab:hover {
+  outline: 2px solid #38bdf8;
+  color: #fff;
+  background: rgba(56,189,248,.14);
+}
+.tab.active {
+  border-color: rgba(56,189,248,.55);
+  background: rgba(56,189,248,.16);
+  color: #fff;
+}
+.card {
+  background: rgba(255,255,255,.03);
+  border: 1px solid rgba(255,255,255,.08);
+  border-radius: 14px;
+  padding: 12px 18px;
+  margin-bottom: 14px;
+}
+.card h2 {
+  font: 600 11px -apple-system, sans-serif;
+  color: #8e9ab0;
+  text-transform: uppercase;
+  letter-spacing: .12em;
+  margin: 2px 0 8px;
+}
+.row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+  border-bottom: 1px solid rgba(255,255,255,.05);
+}
+.row:last-child { border-bottom: 0; }
+.left {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 170px;
+}
+.dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  margin-top: 6px;
+  flex-shrink: 0;
+}
+.dot.ok { background: #10b981; box-shadow: 0 0 8px rgba(16,185,129,.6); }
+.dot.warn { background: #f59e0b; box-shadow: 0 0 8px rgba(245,158,11,.55); }
+.dot.bad { background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,.6); }
+.dot.unknown { background: #64748b; }
+.label {
+  color: #f1f5f9;
+  font-weight: 600;
+}
+.right {
+  flex: 1;
+  text-align: right;
+}
+.val {
+  color: #e2e8f0;
+  word-break: break-word;
+}
+.todo {
+  color: #94a3b8;
+  font-size: 12px;
+  margin-top: 2px;
+}
+.mono {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+#err {
+  display: none;
+  background: rgba(239,68,68,.12);
+  border: 1px solid rgba(239,68,68,.35);
+  color: #fecaca;
+  border-radius: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 13px;
+}
+#debug-panel {
+  display: none;
+}
+#debug-frame {
+  width: 100%;
+  height: 70vh;
+  border: 1px solid rgba(255,255,255,.12);
+  border-radius: 12px;
+  background: #000;
+}
+.debug-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 13px;
+  color: #94a3b8;
+}
+.debug-bar a {
+  color: #38bdf8;
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>alvidaa &middot; status</h1>
+      <div class="sub">read-only diagnostics &middot; refreshes every 10s &middot; <span id="stamp">loading&hellip;</span></div>
+    </div>
+    <div class="tabs">
+      <a id="tab-status" class="tab" href="status.html">Status</a>
+      <a id="tab-debug" class="tab" href="status.html?debug">Full dump (?debug)</a>
+      <a id="tab-refresh" class="tab" href="#refresh">Refresh</a>
+    </div>
+  </div>
+
+  <div id="err"></div>
+
+  <div id="status-panel">
+    <div class="card">
+      <h2>Services &amp; access</h2>
+      <div id="rows-core"></div>
+    </div>
+    <div class="card">
+      <h2>Safety &amp; persistence</h2>
+      <div id="rows-safety"></div>
+    </div>
+    <div class="card">
+      <h2>TV &amp; launcher</h2>
+      <div id="rows-device"></div>
+    </div>
+  </div>
+
+  <div id="debug-panel">
+    <div class="card">
+      <div class="debug-bar">
+        <span>Full onboarding dump (<span class="mono">recon.html</span>)</span>
+        <a href="recon.html">Open recon.html directly</a>
+      </div>
+      <iframe id="debug-frame" title="recon full dump"></iframe>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var isDebug = /(?:^\?|&)debug(?:=|&|$)/.test(location.search || "");
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function hms(sec) {
+    sec = Math.floor(sec || 0);
+    if (sec < 60) return sec + "s";
+    var d = Math.floor(sec / 86400);
+    var h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    return (d ? d + "d " : "") + (h ? h + "h " : "") + m + "m";
+  }
+
+  function rowHtml(level, label, valueHtml, todoText) {
+    return '<div class="row">' +
+      '<div class="left"><span class="dot ' + level + '"></span><span class="label">' + esc(label) + '</span></div>' +
+      '<div class="right"><div class="val">' + valueHtml + '</div>' +
+      '<div class="todo">' + esc(todoText) + '</div></div>' +
+      '</div>';
+  }
+
+  function setHtml(id, html) {
+    var el = document.getElementById(id);
+    if (el) el.innerHTML = html;
+  }
+
+  function showError(msg) {
+    var el = document.getElementById("err");
+    if (!msg) {
+      el.style.display = "none";
+      el.textContent = "";
+      return;
+    }
+    el.style.display = "block";
+    el.textContent = msg;
+  }
+
+  function normalizeHealth(h) {
+    return {
+      ok: !!h.ok,
+      source: "bridge",
+      bridge: {
+        up: !!h.ok,
+        configured: true,
+        mode: "on-tv-bridge",
+        version: h.version || "",
+        uptimeSec: h.uptimeSec || 0,
+        clients: h.clients || 0
+      },
+      mqtt: {
+        connected: !!h.mqtt,
+        paired: !!h.paired,
+        tokenLoaded: !!h.paired,
+        state: ""
+      },
+      dropbear: h.dropbear || { port: 8008, listening: null },
+      hook: {},
+      ota: {},
+      tv: {},
+      launcher: { version: h.version || "", mode: "on-tv-bridge" }
+    };
+  }
+
+  function render(d) {
+    var br = d.bridge || {};
+    var mq = d.mqtt || {};
+    var db = d.dropbear || {};
+    var hk = d.hook || {};
+    var ota = d.ota || {};
+    var tv = d.tv || {};
+    var ln = d.launcher || {};
+
+    // 1. Bridge
+    var brLevel = "unknown";
+    var brVal = "not configured";
+    var brTodo = "Running via server only; set bridgeHealthUrl if using the on-TV Go bridge.";
+    if (br.up === true) {
+      brLevel = "ok";
+      brVal = 'up &middot; <span class="mono">' + esc(br.version || "?") + '</span>' +
+        (br.uptimeSec ? " (" + hms(br.uptimeSec) + ")" : "");
+      brTodo = "Healthy (" + esc(br.clients || 0) + " WS client" + ((br.clients || 0) === 1 ? "" : "s") + ").";
+    } else if (br.up === false) {
+      brLevel = "bad";
+      brVal = "DOWN";
+      brTodo = "On-TV bridge did not answer /health; check /var/local/bridge or reboot TV.";
+    } else if (d.source === "server") {
+      brLevel = "ok";
+      brVal = 'server mode &middot; <span class="mono">' + esc(br.version || ln.version || "1.x") + "</span>";
+      brTodo = "Python server is answering; no on-TV bridgeHealthUrl configured.";
+    }
+
+    // 2. MQTT / Pairing
+    var mqLevel = "bad";
+    var mqVal = "disconnected";
+    var mqTodo = "Run server/pair.py on the host and ensure only one MQTT server talks to this TV.";
+    if (mq.connected && mq.paired) {
+      mqLevel = "ok";
+      mqVal = "connected &middot; paired" + (mq.state ? ' (<span class="mono">' + esc(mq.state) + "</span>)" : "");
+      mqTodo = "Live MQTT session active.";
+    } else if (mq.connected) {
+      mqLevel = "warn";
+      mqVal = "connected (legacy auth)";
+      mqTodo = "Paired tokens not loaded; run server/pair.py for 2024+ firmware.";
+    } else if (mq.paired) {
+      mqLevel = "warn";
+      mqVal = "paired &middot; disconnected";
+      mqTodo = "TV may be asleep/offline, or another MQTT server kicked this session off.";
+    } else {
+      mqLevel = "bad";
+      mqVal = "not paired &middot; disconnected";
+      mqTodo = "Run server/pair.py to pair and populate server/keys/tokens.json.";
+    }
+
+    // 3. Dropbear on 8008
+    var dbPort = db.port || 8008;
+    var dbLevel = "unknown";
+    var dbVal = "port " + esc(dbPort) + " &middot; unknown";
+    var dbTodo = "No TV IP configured or probe unavailable.";
+    if (db.listening === true) {
+      dbLevel = "ok";
+      dbVal = 'listening on <span class="mono">:' + esc(dbPort) + "</span>";
+      dbTodo = "Root SSH lane reachable (connect with ./server/tv).";
+    } else if (db.listening === false) {
+      dbLevel = "warn";
+      dbVal = 'not listening on <span class="mono">:' + esc(dbPort) + "</span>";
+      dbTodo = "Normal on unrooted TVs; on rooted TVs check the boot hook and dropbear.";
+    }
+
+    setHtml("rows-core",
+      rowHtml(brLevel, "Bridge", brVal, brTodo) +
+      rowHtml(mqLevel, "MQTT / Pairing", mqVal, mqTodo) +
+      rowHtml(dbLevel, "Dropbear", dbVal, dbTodo)
+    );
+
+    // 4. Hook version
+    var hkLevel = "unknown";
+    var hkVal = "unknown";
+    var hkTodo = "Not reported by server mode; open on-TV bridge /api/status or check hookcheck.html.";
+    if (hk.killSwitch === true) {
+      hkLevel = "warn";
+      hkVal = (hk.version ? '<span class="mono">' + esc(hk.version) + "</span> &middot; " : "") + "kill-switch present";
+      hkTodo = "Remove /var/local/NO_HOOK to re-arm the boot hook.";
+    } else if (hk.version) {
+      hkLevel = hk.watchdogAlive === false ? "warn" : "ok";
+      hkVal = '<span class="mono">' + esc(hk.version) + "</span>" +
+        (hk.watchdogAlive === true ? " &middot; watchdog alive" :
+          (hk.watchdogAlive === false ? " &middot; watchdog stopped" : ""));
+      hkTodo = hk.watchdogAlive === false
+        ? "Boot hook present, but watchdog is not running."
+        : "Boot hook armed and healthy.";
+    }
+
+    // 5. OTA blocked
+    var otaLevel = "unknown";
+    var otaVal = "unknown";
+    var otaTodo = "Verify router/Pi-hole or /etc/hosts blocks Hisense OTA endpoints before UI edits.";
+    if (ota.blocked === true) {
+      otaLevel = "ok";
+      otaVal = "blocked";
+      otaTodo = "OTA host entries are sinkholed.";
+    } else if (ota.blocked === false) {
+      otaLevel = "bad";
+      otaVal = "NOT blocked in /etc/hosts";
+      otaTodo = "Freeze OTA endpoints in /etc/hosts or router DNS before making changes.";
+    }
+
+    // 6. DNS sinkhole
+    var dnsLevel = "unknown";
+    var dnsVal = ota.detail ? '<span class="mono">' + esc(ota.detail) + "</span>" : "unknown";
+    var dnsTodo = "Point TV DNS at a LAN sinkhole (Pi-hole/AdGuard) so the TV browser stays off the open web.";
+    if (ota.dnsSinkhole === true) {
+      dnsLevel = "ok";
+      dnsVal = "LAN resolver" + (ota.detail ? ' &middot; <span class="mono">' + esc(ota.detail) + "</span>" : "");
+      dnsTodo = "TV uses a private/loopback DNS resolver.";
+    } else if (ota.dnsSinkhole === false) {
+      dnsLevel = "warn";
+      dnsVal = "public DNS" + (ota.detail ? ' &middot; <span class="mono">' + esc(ota.detail) + "</span>" : "");
+      dnsTodo = "Switch TV DNS to your LAN sinkhole to keep the browser off the open web.";
+    }
+
+    setHtml("rows-safety",
+      rowHtml(hkLevel, "Hook version", hkVal, hkTodo) +
+      rowHtml(otaLevel, "OTA blocked", otaVal, otaTodo) +
+      rowHtml(dnsLevel, "DNS sinkhole", dnsVal, dnsTodo)
+    );
+
+    // 7. TV IP / model / firmware
+    var tvParts = [];
+    if (tv.ip) tvParts.push('<span class="mono">' + esc(tv.ip) + "</span>");
+    if (tv.model) tvParts.push(esc(tv.model));
+    if (tv.firmware) tvParts.push('<span class="mono">' + esc(tv.firmware) + "</span>");
+    if (tv.soc) tvParts.push(esc(tv.soc));
+    var tvLevel = tvParts.length ? "ok" : "unknown";
+    var tvVal = tvParts.length ? tvParts.join(" &middot; ") : "not recorded yet";
+    var tvTodo = tvParts.length
+      ? "Device identity loaded."
+      : "Open ?debug (recon.html) once on the TV or set tv metadata in config.json.";
+
+    // 8. Launcher version & watcher
+    var lnLevel = "ok";
+    var watcherText = "watcher off";
+    if (ln.watcherEnabled === false) {
+      lnLevel = "warn";
+      watcherText = "watcher disabled";
+    } else if (ln.watcherPaused === true) {
+      lnLevel = "warn";
+      watcherText = "watcher paused";
+    } else if (ln.watcherEnabled === true) {
+      watcherText = "watcher active" + (ln.homeDelay ? " (" + ln.homeDelay + "s delay)" : "");
+    }
+    var lnVal = '<span class="mono">' + esc(ln.version || "1.x") + "</span> &middot; " +
+      esc(ln.mode || d.source || "server") + " &middot; " + esc(watcherText);
+    var lnTodo = ln.watcherPaused
+      ? "Home watcher is paused; resume in settings.html when ready."
+      : "Launcher metadata current.";
+
+    setHtml("rows-device",
+      rowHtml(tvLevel, "TV", tvVal, tvTodo) +
+      rowHtml(lnLevel, "Launcher", lnVal, lnTodo)
+    );
+  }
+
+  function fetchJson(url) {
+    return fetch(url, { cache: "no-store" }).then(function (r) {
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    });
+  }
+
+  function tick() {
+    if (isDebug) return;
+    fetchJson("/api/status").then(function (d) {
+      showError("");
+      document.getElementById("stamp").textContent = "updated " + new Date().toLocaleTimeString();
+      render(d);
+    }).catch(function () {
+      return fetchJson("/health").then(function (h) {
+        showError("Using /health fallback (/api/status unavailable).");
+        document.getElementById("stamp").textContent = "updated " + new Date().toLocaleTimeString();
+        render(normalizeHealth(h));
+      }).catch(function (e) {
+        showError("Status unreachable: " + e + " — check that alvidaa server or bridge is running.");
+        document.getElementById("stamp").textContent = "offline";
+      });
+    });
+  }
+
+  document.getElementById("tab-refresh").addEventListener("click", function (ev) {
+    ev.preventDefault();
+    if (isDebug) {
+      var fr = document.getElementById("debug-frame");
+      fr.src = "recon.html";
+    } else {
+      tick();
+    }
+  });
+
+  document.addEventListener("keydown", function (ev) {
+    var k = ev.key || "";
+    if (k === "r" || k === "R") {
+      tick();
+    }
+  });
+
+  if (isDebug) {
+    document.getElementById("tab-debug").className = "tab active";
+    document.getElementById("status-panel").style.display = "none";
+    document.getElementById("debug-panel").style.display = "block";
+    document.getElementById("stamp").textContent = "debug mode (recon.html)";
+    document.getElementById("debug-frame").src = "recon.html";
+  } else {
+    document.getElementById("tab-status").className = "tab active";
+    tick();
+    setInterval(tick, 10000);
+  }
+})();
+</script>
+</body>
+</html>

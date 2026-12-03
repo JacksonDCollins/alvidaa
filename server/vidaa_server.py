@@ -30,7 +30,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 import paho.mqtt.client as mqtt
@@ -43,11 +45,15 @@ TOKENS_FILE = os.path.join(KEYS, "tokens.json")
 LAUNCHER_FILE = os.path.join(KEYS, "launcher.json")
 CONFIG_FILE = os.path.join(HERE, "config.json")
 RECON_FILE = os.path.join(HERE, "recon-report.json")
+HOST_FILE = os.path.join(HERE, ".host")
 CONFIG_WRITE_LOCK = threading.Lock()
 WATCHER_DELAY_MAX = 60
-HOST = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HISENSE_HOST", "")
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+HOST = os.environ.get("HISENSE_HOST", "")
+PORT = 8765
 MQTT_PORT = 36669
+DROPBEAR_PORT = int(os.environ.get("ALVIDAA_DROPBEAR_PORT", "8008"))
+LAUNCHER_VERSION = os.environ.get("ALVIDAA_VERSION", "1.x")
+SERVER_STARTED = time.time()
 LEGACY_DEVICE = "VIDAALAUNCHER$normal"
 
 # paho 2.x reports MQTT 3.1.1 CONNACK codes as v5 reason codes, so the familiar
@@ -126,7 +132,8 @@ def save_tokens(t):
 
 def load_config():
     cfg = {"hidden": [], "rename": {}, "inputs": {}, "only": [], "shortcuts": [],
-           "serverUrl": "",
+           "serverUrl": "", "bridgeHealthUrl": "",
+           "tv": {}, "ota": {}, "hook": {},
            "autoSwitch": False, "installed": False, "launcherUrl": "",
            "watcher": {"enabled": True, "app": "Home", "interval": 3,
                        "cooldown": 6, "homeDelay": 0, "paused": False}}
@@ -145,6 +152,14 @@ def load_config():
             cfg["shortcuts"] = user["shortcuts"]
         if isinstance(user.get("serverUrl"), str):
             cfg["serverUrl"] = user["serverUrl"]
+        if isinstance(user.get("bridgeHealthUrl"), str):
+            cfg["bridgeHealthUrl"] = user["bridgeHealthUrl"]
+        if isinstance(user.get("tv"), dict):
+            cfg["tv"] = user["tv"]
+        if isinstance(user.get("ota"), dict):
+            cfg["ota"] = user["ota"]
+        if isinstance(user.get("hook"), dict):
+            cfg["hook"] = user["hook"]
         if isinstance(user.get("only"), list):
             cfg["only"] = user["only"]
         if "autoSwitch" in user:
@@ -284,6 +299,207 @@ def configured_server_urls():
     origin = urllib.parse.urlunsplit((parsed.scheme, netloc, "", "", ""))
     report_origin = urllib.parse.urlunsplit((parsed.scheme, f"{host}:8766", "", "", ""))
     return origin, origin + "/", report_origin + "/report"
+
+def probe_tcp(host, port, timeout=0.35):
+    """Return True if host:port accepts a TCP connection, False if not, None if unconfigured."""
+    if not host or not port or port <= 0:
+        return None
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+def fetch_bridge_health(url, timeout=0.4):
+    """Fetch JSON from an on-TV bridge /health (or /api/status) URL; return dict or None."""
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "alvidaa-status/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status != 200:
+                return None
+            data = json.loads(r.read().decode("utf-8", "replace"))
+            return data if isinstance(data, dict) else None
+    except (OSError, ValueError, urllib.error.URLError):
+        return None
+
+def _read_last_host():
+    try:
+        with open(HOST_FILE, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+def read_recon_summary(path=None):
+    """Extract only safe non-secret metadata (model/firmware/soc/hookVersion) from recon-report.json."""
+    out = {}
+    try:
+        with open(path or RECON_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return out
+    if not isinstance(raw, dict):
+        return out
+    rep = raw.get("report") if isinstance(raw.get("report"), dict) else raw
+    tv = rep.get("tv") if isinstance(rep.get("tv"), dict) else {}
+    for key in ("model", "firmware", "soc"):
+        val = tv.get(key) or rep.get(key) or raw.get(key)
+        if isinstance(val, str) and val.strip():
+            out[key] = val.strip()
+    hook = rep.get("hook") if isinstance(rep.get("hook"), dict) else {}
+    hv = hook.get("version") or rep.get("hookVersion")
+    if isinstance(hv, str) and hv.strip():
+        out["hookVersion"] = hv.strip()
+    return out
+
+def _safe_bool_or_none(val):
+    return val if isinstance(val, bool) else None
+
+def build_status(bridge=None, ssh_port=None, probe_timeout=0.35, bridge_health_url=None):
+    """Build a read-only status snapshot for launcher/status.html.
+
+    Aggregates server-side MQTT/pairing/watcher state, optional on-TV bridge
+    /health, and a TCP reachability probe for Dropbear. Never exposes tokens,
+    private keys, certificates, client IDs, usernames, or MAC addresses.
+    """
+    cfg = load_config()
+    tokens = load_tokens()
+    token_loaded = bool(
+        isinstance(tokens, dict)
+        and (tokens.get("accesstoken") or tokens.get("accessToken")
+             or tokens.get("refreshtoken") or tokens.get("refreshToken"))
+    )
+    cert_present = all(os.path.isfile(p) for p in cert_paths())
+
+    tv_ip = ""
+    if bridge is not None and getattr(bridge, "host", ""):
+        tv_ip = str(bridge.host)
+    elif HOST:
+        tv_ip = str(HOST)
+    else:
+        tv_ip = _read_last_host()
+
+    health_url = (
+        bridge_health_url
+        if bridge_health_url is not None
+        else (os.environ.get("ALVIDAA_BRIDGE_HEALTH_URL", "").strip()
+              or cfg.get("bridgeHealthUrl", "").strip())
+    )
+    bridge_health = fetch_bridge_health(health_url, timeout=probe_timeout) if health_url else None
+
+    port = DROPBEAR_PORT if ssh_port is None else int(ssh_port)
+    dropbear_listening = None
+    if isinstance(bridge_health, dict) and isinstance(bridge_health.get("dropbear"), dict):
+        bh_db = bridge_health["dropbear"]
+        if isinstance(bh_db.get("listening"), bool):
+            dropbear_listening = bh_db["listening"]
+        if isinstance(bh_db.get("port"), int) and bh_db["port"] > 0:
+            port = bh_db["port"]
+    if dropbear_listening is None and tv_ip:
+        dropbear_listening = probe_tcp(tv_ip, port, timeout=probe_timeout)
+
+    mqtt_connected = bool(bridge is not None and getattr(bridge, "connected", None) is not None
+                          and bridge.connected.is_set())
+    if not mqtt_connected and isinstance(bridge_health, dict):
+        bh_mqtt = bridge_health.get("mqtt")
+        if isinstance(bh_mqtt, bool):
+            mqtt_connected = bh_mqtt
+        elif isinstance(bh_mqtt, dict) and isinstance(bh_mqtt.get("connected"), bool):
+            mqtt_connected = bh_mqtt["connected"]
+
+    mqtt_paired = token_loaded
+    if not mqtt_paired and isinstance(bridge_health, dict):
+        if isinstance(bridge_health.get("paired"), bool):
+            mqtt_paired = bridge_health["paired"]
+        elif isinstance(bridge_health.get("mqtt"), dict) and isinstance(bridge_health["mqtt"].get("paired"), bool):
+            mqtt_paired = bridge_health["mqtt"]["paired"]
+
+    state_type = None
+    if bridge is not None and isinstance(getattr(bridge, "state", None), dict):
+        state_type = bridge.state.get("statetype")
+
+    recon = read_recon_summary()
+    cfg_tv = cfg.get("tv") if isinstance(cfg.get("tv"), dict) else {}
+    bh_tv = bridge_health.get("tv") if isinstance(bridge_health, dict) and isinstance(bridge_health.get("tv"), dict) else {}
+    tv_model = str(bh_tv.get("model") or cfg_tv.get("model") or recon.get("model") or "")
+    tv_firmware = str(bh_tv.get("firmware") or cfg_tv.get("firmware") or recon.get("firmware") or "")
+    tv_soc = str(bh_tv.get("soc") or cfg_tv.get("soc") or recon.get("soc") or "")
+
+    cfg_hook = cfg.get("hook") if isinstance(cfg.get("hook"), dict) else {}
+    bh_hook = bridge_health.get("hook") if isinstance(bridge_health, dict) and isinstance(bridge_health.get("hook"), dict) else {}
+    hook_version = str(bh_hook.get("version") or cfg_hook.get("version") or recon.get("hookVersion") or "")
+    hook_kill = _safe_bool_or_none(bh_hook.get("killSwitch") if "killSwitch" in bh_hook else cfg_hook.get("killSwitch"))
+    hook_watchdog = _safe_bool_or_none(bh_hook.get("watchdogAlive") if "watchdogAlive" in bh_hook else cfg_hook.get("watchdogAlive"))
+
+    cfg_ota = cfg.get("ota") if isinstance(cfg.get("ota"), dict) else {}
+    bh_ota = bridge_health.get("ota") if isinstance(bridge_health, dict) and isinstance(bridge_health.get("ota"), dict) else {}
+    ota_blocked = _safe_bool_or_none(bh_ota.get("blocked") if "blocked" in bh_ota else cfg_ota.get("blocked"))
+    ota_dns = _safe_bool_or_none(bh_ota.get("dnsSinkhole") if "dnsSinkhole" in bh_ota else cfg_ota.get("dnsSinkhole"))
+    ota_detail = str(bh_ota.get("detail") or cfg_ota.get("detail") or "")
+
+    watcher = cfg.get("watcher") if isinstance(cfg.get("watcher"), dict) else {}
+    clients = len(getattr(bridge, "listeners", []) or []) if bridge is not None else 0
+    if health_url:
+        bridge_up = bool(isinstance(bridge_health, dict) and bridge_health.get("ok", True))
+        bridge_mode = "on-tv-bridge"
+        bridge_version = str((bridge_health or {}).get("version") or "")
+        bridge_uptime = int((bridge_health or {}).get("uptimeSec") or 0) if isinstance(bridge_health, dict) else 0
+        bridge_clients = int((bridge_health or {}).get("clients") or 0) if isinstance(bridge_health, dict) else 0
+    else:
+        bridge_up = None
+        bridge_mode = "server"
+        bridge_version = LAUNCHER_VERSION
+        bridge_uptime = max(0, int(time.time() - SERVER_STARTED))
+        bridge_clients = clients
+
+    return {
+        "ok": True,
+        "source": "server",
+        "bridge": {
+            "up": bridge_up,
+            "configured": bool(health_url),
+            "mode": bridge_mode,
+            "version": bridge_version,
+            "uptimeSec": bridge_uptime,
+            "clients": bridge_clients,
+        },
+        "mqtt": {
+            "connected": mqtt_connected,
+            "paired": mqtt_paired,
+            "tokenLoaded": token_loaded,
+            "certPresent": cert_present,
+            "state": state_type,
+        },
+        "dropbear": {
+            "port": port,
+            "listening": dropbear_listening,
+        },
+        "hook": {
+            "version": hook_version,
+            "killSwitch": hook_kill,
+            "watchdogAlive": hook_watchdog,
+        },
+        "ota": {
+            "blocked": ota_blocked,
+            "dnsSinkhole": ota_dns,
+            "detail": ota_detail,
+        },
+        "tv": {
+            "ip": tv_ip,
+            "model": tv_model,
+            "firmware": tv_firmware,
+            "soc": tv_soc,
+        },
+        "launcher": {
+            "version": LAUNCHER_VERSION,
+            "mode": "server",
+            "installed": bool(cfg.get("installed", False)),
+            "watcherEnabled": bool(watcher.get("enabled", True)),
+            "watcherPaused": bool(watcher.get("paused", False)),
+            "homeDelay": watcher.get("homeDelay", 0) if isinstance(watcher.get("homeDelay", 0), int) else 0,
+        },
+    }
 
 def tls_context():
     cert, key = cert_paths()
@@ -496,7 +712,7 @@ class TVBridge:
                 if self.connected.wait(timeout):
                     return
             raise TimeoutError(f"MQTT connect to {self.host} failed")
-        with open(os.path.join(HERE, ".host"), "w") as f:
+        with open(HOST_FILE, "w") as f:
             f.write(self.host)
 
     def _recover_auth(self):
@@ -845,6 +1061,9 @@ class Handler(SimpleHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(u.query).items()}
 
+        if u.path == "/api/status":
+            return self._json(build_status(bridge=self.bridge))
+
         if u.path == "/api/watcher":
             try:
                 return self._json({"ok": True, **watcher_settings()})
@@ -1055,6 +1274,11 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
 def main():
+    global HOST, PORT
+    if len(sys.argv) > 1:
+        HOST = sys.argv[1]
+    if len(sys.argv) > 2:
+        PORT = int(sys.argv[2])
     if not HOST:
         sys.exit("usage: vidaa_server.py <tv-ip> [port]   (or set HISENSE_HOST)")
     bridge = TVBridge(HOST)
