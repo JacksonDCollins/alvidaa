@@ -26,7 +26,8 @@ file under `/APPS`, which is how the boots below were read afterwards.
 
 On neither boot did the install reply arrive within the service's 15-second
 wait on the socket. The install completed all the same, and the listener
-check saw the result. The 55U61KEVS record has the same timeout.
+check saw the result. The 55U61KEVS record's marker shows `install=[91:0]`,
+so that record did not time out.
 
 ## Boot 1 (verified)
 
