@@ -4,6 +4,7 @@
 #include "native_settings_contracts.hpp"
 #include "native_settings_capabilities.hpp"
 #include <algorithm>
+#include <chrono>
 #include <initializer_list>
 #include <memory>
 #include <utility>
@@ -45,6 +46,7 @@ private:
     };
     Abi abi_;std::recursive_mutex& gate_;NativeModelService* model_=nullptr;
     std::unique_ptr<Action> action_;void* actionAccess_=nullptr;std::string actionKey_;
+    uint64_t lastAdmissionWallMs_=0;
     bool attach(const char* key,int type,lomodelapi::Observer* observer,void*& access){
         if(!abi_.root||!abi_.type||!abi_.connect||!abi_.disconnect||abi_.type(abi_.root,key)!=type)return false;
         if(abi_.connect(abi_.root,key,observer,access)<0||!access)return false;
@@ -92,6 +94,13 @@ private:
         if(!number(g.key,val))return false;
         return g.hideWhenOne?(val!=1):(val>=g.minValue);
     }
+    bool dolbyAtmosSupported(){
+        if(!abi_.root||!abi_.type)return false;
+        if(abi_.type(abi_.root,"kilby.sl2.str.sound.dolby.cert.version")!=2)return true;
+        std::string cert;
+        if(!text("kilby.sl2.str.sound.dolby.cert.version",cert,160))return true;
+        return cert.empty()||cert.find("Atmos")!=std::string::npos;
+    }
     bool networkModeSupported(int mode){
         if(mode<=0)return true;
         if(!abi_.root||!abi_.type)return false;
@@ -105,6 +114,26 @@ private:
         if(!strings("kilby.sl2.vstr.bluetooth.support",support,32,64)||support.size()<2||support.size()%2)return false;
         for(size_t i=0;i+1<support.size();i+=2)if(support[i]=="BluetoothSupport"&&support[i+1]=="1")return true;
         return false;
+    }
+    bool ausDvbtTuningProfileReady(){
+        int support=0,location=0,source=0;
+        return number("kilby.sl2.i32.channel.search.tuner.support",support)&&support==1&&
+               number("kilby.sl2.i32.basic.settings.tvset.location",location)&&location==1&&
+               number("kilby.sl2.i32.channel.search.source",source)&&source==11;
+    }
+    bool tuningActionsPresent(bool manual){
+        if(!abi_.root||!abi_.type)return false;
+        if(abi_.type(abi_.root,"kilby.sl2.action.source.channel.search")!=5||
+           abi_.type(abi_.root,"kilby.sl2.action.channel.search.network.set")!=5||
+           abi_.type(abi_.root,"kilby.sl2.action.channel.search.start")!=5||
+           abi_.type(abi_.root,"kilby.sl2.action.channel.search.stop")!=5||
+           abi_.type(abi_.root,"kilby.sl2.action.channel.search.finish")!=5||
+           abi_.type(abi_.root,"kilby.sl2.i32.channel.search.running")!=1)return false;
+        if(!manual)return true;
+        return abi_.type(abi_.root,"kilby.sl2.vstr.get.dvbt.channel.number")==4&&
+               abi_.type(abi_.root,"kilby.sl2.str.current.dvbt.channel.number")==2&&
+               abi_.type(abi_.root,"kilby.sl2.i32.channel.search.dialog.manual.open")==1&&
+               abi_.type(abi_.root,"kilby.sl2.i32.servicemode.tunerinfo.enable")==1;
     }
     void fillChoiceRules(native_settings::Snapshot& out,const std::vector<native_settings::ChoiceRule>& rules){
         using namespace native_settings;
@@ -122,10 +151,33 @@ private:
             }
         }
     }
+    static void ensureCurrentChoice(native_settings::Snapshot& out,const std::string& label){
+        for(const auto& c:out.choices)if(c.value==out.value)return;
+        if(out.value>=out.minimum&&out.value<=out.maximum){
+            native_settings::Choice ch;ch.value=out.value;ch.label=label;
+            out.choices.push_back(ch);
+        }
+    }
     bool populateScalarChoices(native_settings::Contract id,native_settings::Snapshot& out){
         using namespace native_settings;
         if(const CapabilityGate* gate=contractCapabilityGate(id)){
             if(!gateAllowed(*gate))return false;
+        }
+        if(id==Contract::DolbyAtmos&&!dolbyAtmosSupported())return false;
+        if(id==Contract::OsdLanguage||id==Contract::SubtitleLanguage){
+            out.choices=languageChoices(out.minimum,out.maximum,out.value);
+            return !out.choices.empty();
+        }
+        if(id==Contract::TimeZone){
+            out.choices=timeZoneChoices(out.minimum,out.maximum,out.value);
+            return !out.choices.empty();
+        }
+        if(id==Contract::ParentalAge){
+            int dtvStandard=3;
+            if(abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.system.current.dtv.standard")==1)
+                number("kilby.sl2.i32.system.current.dtv.standard",dtvStandard);
+            out.choices=parentalAgeChoices(dtvStandard,out.minimum,out.maximum,out.value);
+            return !out.choices.empty();
         }
         if(id==Contract::PictureMode){
             if(!abi_.type||abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
@@ -140,6 +192,32 @@ private:
             fillChoiceRules(out,rules);
             return !out.choices.empty();
         }
+        if(id==Contract::UltraSmoothMotion){
+            int mask=0;
+            if(abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.video.smooth.motion.supported")==1)
+                number("kilby.sl2.i32.video.smooth.motion.supported",mask);
+            out.choices.clear();
+            for(const auto& r:scalarChoiceRules(id)){
+                if(!r.label||r.value<out.minimum||r.value>out.maximum)continue;
+                const bool bitAllowed=(mask<128)||(r.value>=0&&r.value<7&&((mask&(1<<r.value))!=0));
+                if(bitAllowed||r.value==out.value){
+                    Choice ch;ch.value=r.value;ch.label=r.label;
+                    out.choices.push_back(ch);
+                }
+            }
+            return !out.choices.empty();
+        }
+        if(id==Contract::AudioOutput){
+            const bool btOk=bluetoothHardwareSupported();
+            out.choices.clear();
+            for(const auto& r:scalarChoiceRules(id)){
+                if(!r.label||r.value<out.minimum||r.value>out.maximum)continue;
+                if(r.value==4&&!btOk&&r.value!=out.value)continue;
+                Choice ch;ch.value=r.value;ch.label=r.label;
+                out.choices.push_back(ch);
+            }
+            return !out.choices.empty();
+        }
         int variantFlag=0;
         if(id==Contract::Gamma&&abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.video.gamma.supported")==1)
             number("kilby.sl2.i32.video.gamma.supported",variantFlag);
@@ -148,6 +226,9 @@ private:
         const auto rules=scalarChoiceRules(id,variantFlag);
         if(!rules.empty()){
             fillChoiceRules(out,rules);
+            if(id==Contract::SleepTimer)ensureCurrentChoice(out,out.value==0?"Off":(std::to_string(out.value)+" min"));
+            else if(id==Contract::MenuTimeout)ensureCurrentChoice(out,out.value==0?"Off":(std::to_string(out.value)+"s"));
+            else if(id==Contract::FastPowerOn||id==Contract::PowerIndicator)ensureCurrentChoice(out,"Mode "+std::to_string(out.value));
             return !out.choices.empty();
         }
         return true;
@@ -215,9 +296,11 @@ public:
         if(d->kind==Kind::Scalar){
             if(abi_.type(abi_.root,d->key)!=1)return false;
             if(id==Contract::PictureMode&&abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
+            if(id==Contract::DolbyAtmos&&!dolbyAtmosSupported())return false;
             if(const CapabilityGate* gate=contractCapabilityGate(id))return gateAllowed(*gate);
             return true;
         }
+        if(id==Contract::ParentalLock)return abi_.type(abi_.root,d->key)==1;
         if(id==Contract::NetworkStatus)return abi_.type(abi_.root,d->key)==1;
         if(id==Contract::NetworkAddress)return abi_.type(abi_.root,d->key)==2;
         if(id==Contract::About){
@@ -227,6 +310,7 @@ public:
                    abi_.type(abi_.root,"kilby.sl2.str.hisfactory.software.show.version")==2||
                    abi_.type(abi_.root,"kilby.sl2.str.software.update.current.version")==2;
         }
+        if(id==Contract::ResetPicture||id==Contract::ResetSound)return abi_.type(abi_.root,d->key)==5;
         if(id==Contract::InputLocks)return abi_.type(abi_.root,d->key)==2&&abi_.type(abi_.root,"kilby.sl2.vstr.source.input.name")==4;
         if(contractRequiresBluetooth(id))return bluetoothHardwareSupported()&&abi_.type(abi_.root,"kilby.sl2.i32.bluetooth.enum.status")==1;
         if(id==Contract::NetworkScan)return networkModeSupported(2)&&abi_.type(abi_.root,d->key)==1;
@@ -234,6 +318,9 @@ public:
             return networkModeSupported(contractNetworkModeRequirement(id))&&
                    abi_.type(abi_.root,"kilby.sl2.i32.network.enum.networking")==1&&
                    abi_.type(abi_.root,d->key)==5;
+        }
+        if(id==Contract::ManualTune||id==Contract::AutoTune){
+            return ausDvbtTuningProfileReady()&&tuningActionsPresent(id==Contract::ManualTune);
         }
         return false;
     }
@@ -245,6 +332,13 @@ public:
             if(!abi_.integer||!abi_.minimum||!abi_.maximum||!attach(d->key,1,nullptr,c.access))return false;
             out.value=abi_.integer(c.access);out.minimum=abi_.minimum(c.access);out.maximum=abi_.maximum(c.access);
             out.available=out.minimum<=out.value&&out.value<=out.maximum&&populateScalarChoices(id,out);
+        }else if(id==Contract::ParentalLock){
+            if(!number(d->key,out.value))return false;
+            out.display=out.value==0?"Off":out.value==1?"On":("Mode "+std::to_string(out.value));
+            out.available=true;
+        }else if(id==Contract::ResetPicture||id==Contract::ResetSound){
+            if(!abi_.root||!abi_.type||abi_.type(abi_.root,d->key)!=5)return false;
+            out.display="Restore defaults";out.available=true;
         }else if(id==Contract::NetworkStatus){
             if(!number(d->key,out.value))return false;
             const char* label=networkLinkLabel(out.value);
@@ -319,9 +413,33 @@ public:
         }else if(id==Contract::ManualTune){
             std::vector<std::string> channels;if(!strings("kilby.sl2.vstr.get.dvbt.channel.number",channels,256,160))return false;
             for(const auto& c:channels)if(boundedIdentity(c))out.tuningChannels.push_back({c,c});else return false;
-            out.available=true; // NOT country/source/profile qualification.
+            if(ausDvbtTuningProfileReady()&&tuningActionsPresent(true)){
+                out.tunerProfile=TunerProfile::AustralianDvbt;
+                out.country="AUS";
+                out.tunerSource=11;
+                out.display="Australian DVB-T";
+            }
+            out.available=true;
+        }else if(id==Contract::AutoTune){
+            if(!ausDvbtTuningProfileReady()||!tuningActionsPresent(false))return false;
+            out.tunerProfile=TunerProfile::AustralianDvbt;
+            out.country="AUS";
+            out.tunerSource=11;
+            out.display="Australian DVB-T";
+            out.available=true;
         }else return false; // Includes PIN/password/challenge storage: no read path.
         return out.available;
+    }
+    bool readTuningProgress(int& running,int& progress){
+        std::lock_guard<std::recursive_mutex> l(gate_);
+        running=-1;progress=-1;
+        if(!number("kilby.sl2.i32.channel.search.running",running))return false;
+        int pct=-1;
+        if(abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.channel.search.overall.progress")==1&&
+           number("kilby.sl2.i32.channel.search.overall.progress",pct)&&pct>=0&&pct<=100){
+            progress=pct;
+        }
+        return true;
     }
     bool readAccessPoints(std::vector<native_settings::AccessPoint>& out){
         using namespace native_settings;out.clear();
@@ -392,13 +510,22 @@ public:
             abi_.setString(c.access,pass.value);
             return true;
         }
-        if(s.type!=StepType::Action||!abi_.invoke||action_)return false;
+        const bool isSourceAdmission=s.type==StepType::SourceAdmission&&std::strcmp(s.key,"kilby.sl2.action.source.channel.search")==0;
+        if((s.type!=StepType::Action&&!isSourceAdmission)||!abi_.invoke||action_)return false;
         // StringThenIntegers remains disabled: textual Argument ABI does not
         // establish the SDK's typed mixed-argument conversion contract.
         action_.reset(new Action);action_->tag=tag;actionKey_=s.key;
         if(!attach(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
         std::vector<lomodelapi::Argument> args;
-        for(size_t i=0;i<s.arguments.size();++i)args.emplace_back(int8_t(i),s.arguments[i]);
+        if(isSourceAdmission){
+            uint64_t wallMs=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            if(wallMs<=lastAdmissionWallMs_)wallMs=lastAdmissionWallMs_+1;
+            lastAdmissionWallMs_=wallMs;
+            args.emplace_back(int8_t(0),std::to_string(wallMs));
+        }else{
+            for(size_t i=0;i<s.arguments.size();++i)args.emplace_back(int8_t(i),s.arguments[i]);
+        }
         unsigned requestId=0;
         if(!admit()){disconnectAction();return false;}
         abi_.invoke(actionAccess_,requestId,args);
@@ -411,13 +538,19 @@ public:
         using namespace native_settings;
         if(!s.key)return false;
         std::lock_guard<std::recursive_mutex> l(gate_);
-        if(s.type==StepType::Integer&&std::strcmp(s.key,"kilby.sl2.i32.network.enum.access-points.search")==0&&s.integer==0){
+        const bool isZeroInt=s.type==StepType::Integer&&s.integer==0&&(
+            std::strcmp(s.key,"kilby.sl2.i32.network.enum.access-points.search")==0||
+            std::strcmp(s.key,"kilby.sl2.i32.channel.search.dialog.manual.open")==0||
+            std::strcmp(s.key,"kilby.sl2.i32.servicemode.tunerinfo.enable")==0);
+        if(isZeroInt){
             Connection c(*this,s.key);if(!abi_.setInteger||!attach(s.key,1,nullptr,c.access)||!admit())return false;
             const int status=abi_.setInteger(c.access,0);if(setterStatus)*setterStatus=status;return status==0;
         }
         const bool isBtStop=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.bluetooth.search.stop")==0&&s.arguments.empty();
         const bool isBtPair=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.bluetooth.pair.choose")==0&&s.arguments.size()==1&&(s.arguments[0]=="0"||s.arguments[0]=="1");
-        if((!isBtStop&&!isBtPair)||!abi_.invoke||action_)return false;
+        const bool isTuneStop=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.channel.search.stop")==0&&s.arguments.empty();
+        const bool isTuneFinish=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.channel.search.finish")==0&&s.arguments.empty();
+        if((!isBtStop&&!isBtPair&&!isTuneStop&&!isTuneFinish)||!abi_.invoke||action_)return false;
         action_.reset(new Action);action_->tag=tag;actionKey_=s.key;
         if(!attach(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
         std::vector<lomodelapi::Argument> args;

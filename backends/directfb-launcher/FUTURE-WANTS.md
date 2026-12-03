@@ -118,44 +118,74 @@ before promoting Lane 4 as the default rooted launcher.
 
 ## Native TV settings parity (2026-12-03)
 
-Expanded `native_settings_contracts.hpp`, `native_settings_rpc.hpp`, `native_settings_adapter.hpp`,
-`native_settings_controller.hpp`, and `native_replacement.cpp` so everyday TV settings run natively
-without launching stock `hisenseUI`:
+Expanded `native_settings_contracts.hpp`, `native_settings_capabilities.hpp`,
+`native_settings_rpc.hpp`, `native_settings_adapter.hpp`,
+`native_settings_controller.hpp`, and `native_replacement.cpp` so everyday TV settings
+run natively without launching stock `hisenseUI`:
 
-- **Single-step & reviewed scalars:** Picture & Sound (including `GameMode` and capability-gated
-  `InstantGameResponse`), all four HDMI-CEC toggles, Accessibility (`Subtitles`, `SubtitleEnable`,
-  `AudioDescriptionMix`, `AudioDescriptionVolume`, `HighContrast`, `VoiceGuide`, `VoiceRate`,
-  `VoicePitch`, `VoiceVolume`), and System (`TimeFormat`, `DateFormat`, `TimeZoneSync`, `AutoSleep`).
-- **Read-only summaries:** `NetworkStatus` (`Wi-Fi (<SSID>)` / `Ethernet` + link state) and `About`
+- **Single-step & reviewed scalars:** Picture (`PictureMode`, `Backlight`, `Brightness`,
+  `Contrast`, `Sharpness`, `Colour`, `Tint`, `ColourTemperature`, `AspectRatio`,
+  `AdaptiveContrast`, `NoiseReduction`, `DigitalNoiseReduction`, `ColourSpace`, `Gamma`,
+  `HdmiFormat`, `HdmiDynamicRange`, `UltraSmoothMotion`, `ClearMotion`, `LocalDimming`,
+  `LowBlueLight`, `Overscan`, `GameMode`, `InstantGameResponse`), Sound (`Volume`, `Mute`,
+  `AudioOutput`, `SoundMode`, `Balance`, `HeadphoneVolume`, `LipSync`, `DigitalAudioOut`,
+  `DigitalAudioDelay`, `DolbyAtmos`, `WallMountSound`, `SurroundSound`, `DialogClarity`,
+  `BassBoost`, `TruVolume`, `HdmiEarc`), all four HDMI-CEC toggles, Accessibility
+  (`Subtitles`, `SubtitleEnabled`, `SubtitleLanguage`, `AudioDescriptionMix`,
+  `AudioDescriptionVolume`, `HighContrast`, `VoiceGuide`, `VoiceRate`, `VoicePitch`,
+  `VoiceVolume`), System/time/language (`OsdLanguage`, `TimeFormat`, `DateFormat`,
+  `TimeZone`, `TimeZoneSync`, `DaylightSaving`, `SleepTimer`, `AutoSleep`,
+  `NoSignalAutoStandby`, `FastPowerOn`, `PowerOnMode`, `PowerIndicator`, `MenuTimeout`,
+  `ScreenSaverTime`, `AudioOnly`), and Parental scalars (`ParentalAge`, `BlockUnrated`,
+  `AgeRelated`).
+- **Read-only summaries:** `NetworkStatus` (`Wi-Fi (<SSID>)` / `Ethernet` + link state),
+  `NetworkAddress`, `ParentalLock` (read-only lock status while PIN unlock stays
+  unqualified so the user cannot lock themselves out), and `About`
   (`production.type | chip.type | software.show.version`).
-- **Multi-step workflows:** `InputLocks` (with cancel rollback), `NetworkScan` (with `vint32`
-  encrypted/signal vector reads and active-scan cancel stop), `WiredDhcp`, `WiredStatic`,
-  `WirelessMode`, `WifiConnect` (masked passphrase with RAII wipe), and `Bluetooth`
-  (`Enable`/`Disable`, bounded discovery + `search.stop`, `Select` with live 6-digit `PairDialog`
-  + `pairChoice`, and `Delete`).
+- **Multi-step workflows:** `InputLocks` (with cancel rollback), `NetworkScan` (with
+  `vint32` encrypted/signal vector reads and active-scan cancel stop), `WiredDhcp`,
+  `WiredStatic`, `WirelessMode`, `WifiConnect` (masked passphrase with RAII wipe),
+  `Bluetooth` (`Enable`/`Disable`, bounded discovery + `search.stop`, `Select` with live
+  6-digit `PairDialog` + `pairChoice`, and `Delete`), `ResetPicture` / `ResetSound`
+  (confirmation-gated reset workflows with post-reset category cache invalidation), and
+  Australian DVB-T `ManualTune` / `AutoTune` (wall-clock `SourceAdmission` barrier,
+  live scan progress polling, and `stop` -> `AwaitScanStopped` -> `finish` + manual flag
+  cleanup on completion, cancel, or timeout).
 - **Runtime capability probing & multi-model filtering (`native_settings_capabilities.hpp`):**
-  All model-dependent settings and enum choices are gated at runtime against live `kilby.sl2.*`
-  key existence, hardware capability flags (`video.local.dimming.supported`, `video.overscan.supported`,
-  `video.filmmaker.mode.supported`, `video.pc.mode.support.flag`, `video.imax.mode.support.flag`,
-  `video.dolby.iq.mode.support.flag`, `video.dolby.dark.ui.hide.flag`, `video.gamma.supported`,
-  `video.low.blue.light.flag`, `sound.dts.cert.ver`, `sound.headphone.supported`, `cec.earc.support`,
-  `app.setting.tts.support`, `vint32.network.networking.capability`, `vstr.bluetooth.support`), and
-  reported `[min, max]` bounds. `NativeSettingsAdapter` runs an eager capability sweep on ownership
-  grant (`eagerCapabilityDiscovery=true`) and `Controller` dynamically hides unsupported settings
-  while keeping focus clamped.
-- **Fail-closed boundaries preserved:** Parental PIN (`PinConfirm`/`ChangePin`), Broadcast tuning,
-  Channel editing, Software Update, and Factory Reset remain strictly refused.
-- Verified via host unit tests (`test_native_settings*.py`, 97/97 launcher tests), ARMv7 cross-build
-  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), and a read-only live RPC & capability verification
-  on 55A7KAU (`V0000.09.09O.P1015`). Live mutating writes for Wi-Fi connect, Ethernet switching, and
-  Bluetooth pairing, plus second-model hardware validation (e.g., MTK9618/MTK9655), remain to be
-  verified in person.
+  All model-dependent settings and enum choices are gated at runtime against live
+  `kilby.sl2.*` key existence, hardware capability flags (`video.local.dimming.supported`,
+  `video.overscan.supported`, `video.filmmaker.mode.supported`, `video.pc.mode.support.flag`,
+  `video.imax.mode.support.flag`, `video.dolby.iq.mode.support.flag`,
+  `video.dolby.dark.ui.hide.flag`, `video.gamma.supported`, `video.low.blue.light.flag`,
+  `video.hdmi.range.isavailable`, `video.smooth.motion.supported` bitmask,
+  `video.motion.clearness.supported`, `sound.dts.cert.ver`, `sound.dolby.cert.version`,
+  `sound.headphone.supported`, `sound.wallmount.supported`, `cec.earc.support`,
+  `app.setting.tts.support`, `system.current.dtv.standard`, `channel.search.tuner.support`,
+  `vint32.network.networking.capability`, `vstr.bluetooth.support`), dynamic language/UTC
+  offset/parental-age tables, and reported `[min, max]` bounds. `NativeSettingsAdapter`
+  runs an eager capability sweep on ownership grant (`eagerCapabilityDiscovery=true`) and
+  `Controller` dynamically hides unsupported settings while keeping focus clamped.
+- **Intentionally gated / prohibited boundaries preserved:**
+  - `SoftwareUpdate` and `FactoryReset` stay strictly `Kind::Prohibited`.
+  - `PinConfirm` / `ChangePin` stay hidden (`supported() == false`) because stock `4074.js`
+    reads `kilby.sl2.str.parental.lock.pin` locally and `pin.request.confirm` lacks an
+    auth-verdict schema without violating the no-stored-PIN-read safety boundary.
+  - `ChannelEdit` / `ChannelAttributeSet` stay hidden (`supported() == false`) pending
+    recovery of the `lomodelrpc::AccessTableImpl::createIterator` ABI and live verification
+    of mixed-type `StepType::StringThenIntegers` `Argument` marshaling.
+- Verified via host unit tests (`test_native_settings*.py`, 97/97 launcher + 36/36
+  tv-runner tests), ARMv7 cross-build (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`),
+  and a read-only live RPC & capability verification of every contract on 55A7KAU
+  (`V0000.09.09O.P1015`). Live mutating writes (Wi-Fi connect, Ethernet switching,
+  Bluetooth pairing, picture/sound resets, DVB-T tuning), plus second-model hardware
+  validation (e.g., MTK9618/MTK9655), remain to be verified in person.
 
 ## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 
-Retained as an optional fallback for remaining manufacturer-only or unqualified items (Channel
-tuning, Parental PIN, Dolby Atmos, advanced calibration, `hisenseUI`-hosted apps) while most
-everyday settings are now handled natively above.
+Retained as an optional fallback for remaining manufacturer-only or unqualified items
+(Parental PIN unlock/change, Channel list/favourites editing, advanced calibration,
+`hisenseUI`-hosted apps) while everyday settings, resets, and Australian DVB-T tuning
+are handled natively above.
 
 Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
 `supervisor/supervisor_main.cpp`:

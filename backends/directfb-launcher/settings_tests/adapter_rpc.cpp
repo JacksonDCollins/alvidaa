@@ -57,6 +57,10 @@ struct FakeModel {
                 std::vector<std::string> kept;
                 for(size_t i=0;i+3<devs.size();i+=4)if(devs[i+1]!=args[0].value)kept.insert(kept.end(),devs.begin()+long(i),devs.begin()+long(i+4));
                 devs=kept;
+            }else if(o.key=="kilby.sl2.action.channel.search.start"){
+                o.owner->object("kilby.sl2.i32.channel.search.running").value=1;
+            }else if(o.key=="kilby.sl2.action.channel.search.stop"){
+                o.owner->object("kilby.sl2.i32.channel.search.running").value=0;
             }
         }
         observer->result(71,{}); // synchronous and stale callbacks
@@ -476,8 +480,9 @@ static void systemCecAccessibilityAndReadOnly(){
     assert(awaitRead(service,Contract::AutoSleep).qualified);
     assert(awaitRead(service,Contract::GameMode).qualified);
     assert(awaitRead(service,Contract::InstantGameResponse).qualified);
-    // Unmapped regional language / timezone scalars stay fail-closed.
-    assert(!awaitRead(service,Contract::OsdLanguage).qualified);
+    // Language table is populated and clamped by [min, max].
+    Snapshot osd=awaitRead(service,Contract::OsdLanguage);
+    assert(osd.qualified&&!osd.choices.empty());
 
     // Step HDMI-CEC control and AutoSleep through Controller.
     Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
@@ -799,6 +804,211 @@ static void capabilityDiscoveryTests(){
         assert(ui.suspend());
     }
 }
+static void remainingSettingsAndTuningTests(){
+    auto hasChoice=[](const Snapshot& s,int value,const std::string& label){
+        for(const auto& c:s.choices)if(c.value==value&&c.label==label)return true;
+        return false;
+    };
+    auto findRow=[](const std::vector<ViewRow>& rows,const std::string& label)->size_t{
+        for(size_t i=0;i<rows.size();++i)if(rows[i].label==label)return i;
+        return rows.size();
+    };
+
+    // 1. All new scalars, MEMC bitmask, Dolby Atmos cert gate, AudioOutput BT/range gate,
+    //    Language/Timezone/ParentalAge builders, AgeRelated ATSC gate, ParentalLock ReadOnly.
+    {
+        FakeModel model;model.apply=true;model.applyWorkflow=true;
+        model.object("kilby.sl2.i32.sound.speaker.arc.mode").min=0;model.object("kilby.sl2.i32.sound.speaker.arc.mode").max=4;model.object("kilby.sl2.i32.sound.speaker.arc.mode").value=1;
+        model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","1"};
+        model.object("kilby.sl2.i32.sound.dolby.atmos").min=0;model.object("kilby.sl2.i32.sound.dolby.atmos").max=1;model.object("kilby.sl2.i32.sound.dolby.atmos").value=1;
+        model.object("kilby.sl2.str.sound.dolby.cert.version").text="Dolby MS12 Multistream Decoder with Atmos(no HE AAC)";
+        model.object("kilby.sl2.i32.sound.wallmount").min=0;model.object("kilby.sl2.i32.sound.wallmount").max=1;model.object("kilby.sl2.i32.sound.wallmount").value=0;
+        model.object("kilby.sl2.i32.sound.wallmount.supported").value=1;
+        model.object("kilby.sl2.i32.video.enum.hdmi.signal.format").min=0;model.object("kilby.sl2.i32.video.enum.hdmi.signal.format").max=2;model.object("kilby.sl2.i32.video.enum.hdmi.signal.format").value=1;
+        model.object("kilby.sl2.i32.video.hdmi.range").min=0;model.object("kilby.sl2.i32.video.hdmi.range").max=2;model.object("kilby.sl2.i32.video.hdmi.range").value=0;
+        model.object("kilby.sl2.i32.video.hdmidynamic.range.supported").value=1;
+        model.object("kilby.sl2.i32.video.enum.memc").min=0;model.object("kilby.sl2.i32.video.enum.memc").max=5;model.object("kilby.sl2.i32.video.enum.memc").value=4;
+        model.object("kilby.sl2.i32.video.smooth.motion.supported").value=191; // 128 | bits 0..5
+        model.object("kilby.sl2.i32.video.motion.clearness").min=0;model.object("kilby.sl2.i32.video.motion.clearness").max=1;model.object("kilby.sl2.i32.video.motion.clearness").value=0;
+        model.object("kilby.sl2.i32.video.motion.clearness.supported").value=0; // hidden on 55A7KAU
+        model.object("kilby.sl2.i32.language.osd").min=0;model.object("kilby.sl2.i32.language.osd").max=76;model.object("kilby.sl2.i32.language.osd").value=1;
+        model.object("kilby.sl2.i32.language.subtitle.favoured").min=-6;model.object("kilby.sl2.i32.language.subtitle.favoured").max=76;model.object("kilby.sl2.i32.language.subtitle.favoured").value=1;
+        model.object("kilby.sl2.i32.datetime.timezone.id").min=-43200;model.object("kilby.sl2.i32.datetime.timezone.id").max=50400;model.object("kilby.sl2.i32.datetime.timezone.id").value=36000;
+        model.object("kilby.sl2.i32.datetime.daylight.saving.time").min=0;model.object("kilby.sl2.i32.datetime.daylight.saving.time").max=2;model.object("kilby.sl2.i32.datetime.daylight.saving.time").value=2;
+        model.object("kilby.sl2.i32.timerfunctions.hotelmode.sleep.timer").min=0;model.object("kilby.sl2.i32.timerfunctions.hotelmode.sleep.timer").max=120;model.object("kilby.sl2.i32.timerfunctions.hotelmode.sleep.timer").value=0;
+        model.object("kilby.sl2.i32.system.nosignal.autostandby").min=0;model.object("kilby.sl2.i32.system.nosignal.autostandby").max=1;model.object("kilby.sl2.i32.system.nosignal.autostandby").value=1;
+        model.object("kilby.sl2.i32.system.pwr.standby.mode").min=0;model.object("kilby.sl2.i32.system.pwr.standby.mode").max=3;model.object("kilby.sl2.i32.system.pwr.standby.mode").value=1;
+        model.object("kilby.sl2.i32.hisfactory.power.manager.mode").min=0;model.object("kilby.sl2.i32.hisfactory.power.manager.mode").max=2;model.object("kilby.sl2.i32.hisfactory.power.manager.mode").value=1;
+        model.object("kilby.sl2.system.power.indicator").min=-1;model.object("kilby.sl2.system.power.indicator").max=3;model.object("kilby.sl2.system.power.indicator").value=1;
+        model.object("kilby.sl2.i32.basic.settings.menu.delay.disappear").min=0;model.object("kilby.sl2.i32.basic.settings.menu.delay.disappear").max=600;model.object("kilby.sl2.i32.basic.settings.menu.delay.disappear").value=60;
+        model.object("kilby.sl2.i32.system.screensaver.time").min=0;model.object("kilby.sl2.i32.system.screensaver.time").max=3;model.object("kilby.sl2.i32.system.screensaver.time").value=2;
+        model.object("kilby.sl2.i32.system.audio.only").min=0;model.object("kilby.sl2.i32.system.audio.only").max=1;model.object("kilby.sl2.i32.system.audio.only").value=0;
+        model.object("kilby.sl2.i32.parental.lock.switch.mode").value=0;
+        model.object("kilby.sl2.i32.parental.lock.age").min=1;model.object("kilby.sl2.i32.parental.lock.age").max=20;model.object("kilby.sl2.i32.parental.lock.age").value=18;
+        model.object("kilby.sl2.i32.parental.lock.unrated").min=0;model.object("kilby.sl2.i32.parental.lock.unrated").max=1;model.object("kilby.sl2.i32.parental.lock.unrated").value=0;
+        model.object("kilby.sl2.i32.parental.lock.age-related").min=0;model.object("kilby.sl2.i32.parental.lock.age-related").max=2;model.object("kilby.sl2.i32.parental.lock.age-related").value=0;
+        model.object("kilby.sl2.i32.system.current.dtv.standard").value=3; // DVB
+
+        Transport rpc(model);
+        Snapshot s;
+        // AudioOutput: [0..4] excludes WiSA (5), includes Bluetooth Speaker (4) when BT supported.
+        assert(rpc.read(Contract::AudioOutput,s)&&hasChoice(s,1,"TV Speaker")&&hasChoice(s,4,"Bluetooth Speaker")&&!hasChoice(s,5,"WiSA Speaker"));
+        model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","0"};
+        assert(rpc.read(Contract::AudioOutput,s)&&!hasChoice(s,4,"Bluetooth Speaker"));
+        // DolbyAtmos cert string gate.
+        assert(rpc.supported(Contract::DolbyAtmos)&&rpc.read(Contract::DolbyAtmos,s)&&s.choices.size()==2);
+        model.object("kilby.sl2.str.sound.dolby.cert.version").text="Dolby Digital Plus";
+        assert(!rpc.supported(Contract::DolbyAtmos)&&!rpc.read(Contract::DolbyAtmos,s));
+        // UltraSmoothMotion bitmask filtering.
+        assert(rpc.read(Contract::UltraSmoothMotion,s)&&s.choices.size()==6);
+        model.object("kilby.sl2.i32.video.smooth.motion.supported").value=128|(1<<0)|(1<<4)|(1<<5);
+        assert(rpc.read(Contract::UltraSmoothMotion,s)&&s.choices.size()==3&&hasChoice(s,0,"Off")&&hasChoice(s,4,"Standard")&&hasChoice(s,5,"Smooth"));
+        model.object("kilby.sl2.i32.video.smooth.motion.supported").value=0;
+        assert(!rpc.supported(Contract::UltraSmoothMotion)&&!rpc.read(Contract::UltraSmoothMotion,s));
+        // ClearMotion hidden when supported=0, HdmiFormat clamped to [0..2].
+        assert(!rpc.supported(Contract::ClearMotion));
+        assert(rpc.read(Contract::HdmiFormat,s)&&s.choices.size()==3&&!hasChoice(s,3,"Enhanced (144Hz/240Hz)"));
+        // Language tables clamped to [min..max].
+        assert(rpc.read(Contract::OsdLanguage,s)&&hasChoice(s,1,"English")&&!hasChoice(s,77,"Korean")&&!hasChoice(s,-4,"Multiple languages"));
+        assert(rpc.read(Contract::SubtitleLanguage,s)&&hasChoice(s,-4,"Multiple languages")&&hasChoice(s,1,"English"));
+        // TimeZone dynamic UTC offsets.
+        assert(rpc.read(Contract::TimeZone,s)&&hasChoice(s,36000,"UTC+10:00")&&hasChoice(s,34200,"UTC+9:30")&&hasChoice(s,-18000,"UTC-5:00")&&hasChoice(s,20700,"UTC+5:45"));
+        // ParentalAge DVB vs ISDB, AgeRelated ATSC gate, ParentalLock ReadOnly.
+        assert(rpc.read(Contract::ParentalAge,s)&&hasChoice(s,18,"18 years")&&hasChoice(s,20,"Lock all"));
+        assert(rpc.supported(Contract::AgeRelated));
+        model.object("kilby.sl2.i32.system.current.dtv.standard").value=1; // ATSC hides AgeRelated
+        assert(!rpc.supported(Contract::AgeRelated));
+        model.object("kilby.sl2.i32.system.current.dtv.standard").value=2; // ISDB
+        model.object("kilby.sl2.i32.parental.lock.age").value=4;
+        assert(rpc.read(Contract::ParentalAge,s)&&hasChoice(s,4,"Below 14"));
+        assert(rpc.read(Contract::ParentalLock,s)&&s.display=="Off");
+
+        // 2. ResetPicture & ResetSound workflows through Controller + NativeSettingsAdapter.
+        RpcQualification q;
+        q.serializedWorkerReads=true;
+        q.pictureSoundScalarObservedWrites=true;
+        q.systemCecAccessibilityScalarObservedWrites=true;
+        q.resetWorkflows=true;
+        Service service(rpc,q);
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Picture));
+        awaitRead(service,Contract::ResetPicture);
+        size_t rpRow=findRow(ui.rows(),"Reset picture settings");
+        assert(rpRow<ui.rows().size());
+        ui.activate(rpRow);assert(ui.screen()==Controller::Screen::Confirm&&ui.rows()[0].value=="Defaults");
+        ui.activate(0);assert(ui.pending());
+        for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::Message&&ui.rows()[0].label=="Device confirmed the operation.");
+        assert(model.writes.back()=="kilby.sl2.action.video.reset.picture.settings"&&model.args.size()==1&&model.args[0].value=="1");
+
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Sound));
+        awaitRead(service,Contract::ResetSound);
+        size_t rsRow=findRow(ui.rows(),"Reset sound settings");
+        assert(rsRow<ui.rows().size());
+        ui.activate(rsRow);assert(ui.screen()==Controller::Screen::Confirm&&ui.rows()[0].value=="Defaults");
+        ui.activate(0);assert(ui.pending());
+        for(int i=0;i<100&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::Message);
+        assert(model.writes.back()=="kilby.sl2.action.sound.setting.reset"&&model.args.empty());
+        assert(ui.suspend());
+    }
+
+    // 3. ManualTune & AutoTune full staged lifecycle, SourceAdmission barrier,
+    //    live progress reporting, and cancel cleanup.
+    {
+        FakeModel model;model.apply=true;model.applyWorkflow=true;
+        model.object("kilby.sl2.i32.channel.search.tuner.support").value=1;
+        model.object("kilby.sl2.i32.basic.settings.tvset.location").value=1; // AUS
+        model.object("kilby.sl2.i32.channel.search.source").value=11; // DVB-T
+        model.object("kilby.sl2.i32.channel.search.running").value=0;
+        model.object("kilby.sl2.i32.channel.search.overall.progress").value=0;
+        model.object("kilby.sl2.i32.channel.search.dialog.manual.open").value=0;
+        model.object("kilby.sl2.i32.servicemode.tunerinfo.enable").value=0;
+        model.object("kilby.sl2.vstr.get.dvbt.channel.number").vector={"6","7","8"};
+
+        Transport rpc(model);
+        assert(rpc.supported(Contract::ManualTune)&&rpc.supported(Contract::AutoTune));
+        Snapshot ms,as;
+        assert(rpc.read(Contract::ManualTune,ms)&&ms.tunerProfile==TunerProfile::AustralianDvbt&&ms.country=="AUS"&&ms.tunerSource==11&&ms.tuningChannels.size()==3);
+        assert(rpc.read(Contract::AutoTune,as)&&as.tunerProfile==TunerProfile::AustralianDvbt&&as.country=="AUS"&&as.tunerSource==11);
+
+        RpcQualification q;
+        q.serializedWorkerReads=true;
+        q.tuningWorkflows=true;
+        q.tuningGraceMs=40;
+        Service service(rpc,q);
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Channels));
+        awaitRead(service,Contract::ManualTune);
+        size_t mtRow=findRow(ui.rows(),"Manual tuning");
+        assert(mtRow<ui.rows().size());
+        ui.activate(mtRow);assert(ui.screen()==Controller::Screen::TuneForm);
+        ui.adjust(1); // "6" -> "7"
+        assert(ui.rows()[1].value=="7");
+        ui.activate(2);assert(ui.screen()==Controller::Screen::Confirm);
+        ui.activate(0);assert(ui.pending());
+        // Wait until channel.search.start sets running=1, then inject progress=45 and verify UI message.
+        for(int i=0;i<150&&model.object("kilby.sl2.i32.channel.search.running").value!=1;++i){
+            service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(model.object("kilby.sl2.i32.channel.search.running").value==1);
+        assert(model.object("kilby.sl2.str.current.dvbt.channel.number").text=="7");
+        assert(model.object("kilby.sl2.i32.channel.search.dialog.manual.open").value==1);
+        assert(model.object("kilby.sl2.i32.servicemode.tunerinfo.enable").value==1);
+        {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.channel.search.overall.progress").value=45;}
+        bool sawProgress=false;
+        for(int i=0;i<80&&!sawProgress;++i){
+            service.ownership(true,1);ui.tick(settingsMonotonicMs());
+            if(ui.rows()[0].label=="Operation in progress: 45%")sawProgress=true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(sawProgress);
+        // Simulate scan finishing naturally -> channel.search.finish + restore manual flags to 0.
+        {std::lock_guard<std::recursive_mutex> l(model.gate);model.object("kilby.sl2.i32.channel.search.running").value=0;}
+        for(int i=0;i<150&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::Message&&ui.rows()[0].label=="Device confirmed the operation.");
+        assert(model.object("kilby.sl2.i32.channel.search.dialog.manual.open").value==0);
+        assert(model.object("kilby.sl2.i32.servicemode.tunerinfo.enable").value==0);
+        assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.source.channel.search")!=model.writes.end());
+        assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.channel.search.network.set")!=model.writes.end());
+        assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.channel.search.finish")!=model.writes.end());
+
+        // AutoTune cancel path: channel.search.stop -> AwaitScanStopped -> channel.search.finish -> Cancelled!
+        model.writes.clear();
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Channels));
+        awaitRead(service,Contract::AutoTune);
+        size_t atRow=findRow(ui.rows(),"Automatic tuning");
+        assert(atRow<ui.rows().size());
+        ui.activate(atRow);assert(ui.screen()==Controller::Screen::TuneForm);
+        ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+        ui.activate(0);assert(ui.pending());
+        for(int i=0;i<150&&model.object("kilby.sl2.i32.channel.search.running").value!=1;++i){
+            service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(model.object("kilby.sl2.i32.channel.search.running").value==1);
+        assert(!ui.cancel()); // waits for stop+finish cleanup
+        for(int i=0;i<150&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::Message&&ui.rows()[0].label=="Device confirmed cancellation and cleanup.");
+        assert(model.object("kilby.sl2.i32.channel.search.running").value==0);
+        assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.channel.search.stop")!=model.writes.end());
+        assert(std::find(model.writes.begin(),model.writes.end(),"kilby.sl2.action.channel.search.finish")!=model.writes.end());
+
+        // SourceAdmission error barrier: NO subsequent tuning step executes when SourceAdmission fails!
+        model.writes.clear();
+        model.actionError=7;
+        Snapshot atSnap=awaitRead(service,Contract::AutoTune);
+        Request failReq=request(Contract::AutoTune,99);failReq.generation=50;failReq.revision=atSnap.revision;failReq.tunerProfile=TunerProfile::AustralianDvbt;
+        assert(service.submit(failReq,true));
+        Completion failComp=awaitCompletion(service,failReq);
+        assert(failComp.result==Result::Failed&&failComp.settled);
+        assert(model.writes.size()==1&&model.writes[0]=="kilby.sl2.action.source.channel.search");
+        assert(ui.suspend());
+    }
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
@@ -809,5 +1019,6 @@ int main(){
     systemCecAccessibilityAndReadOnly();
     workflowAdapterTests();
     capabilityDiscoveryTests();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows and runtime capability discovery passed\n";
+    remainingSettingsAndTuningTests();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows, capability discovery, resets and DVB-T tuning passed\n";
 }

@@ -1459,6 +1459,8 @@ int main(int argc,char** argv) {
     settings_qualification.inputLockWrites=true;
     settings_qualification.networkWorkflows=true;
     settings_qualification.bluetoothWorkflows=true;
+    settings_qualification.resetWorkflows=true;
+    settings_qualification.tuningWorkflows=true;
     settings_qualification.eagerCapabilityDiscovery=true;
     std::unique_ptr<NativeSettingsRpc> settings_rpc;
     std::unique_ptr<SettingsAdapter> settings_owner;

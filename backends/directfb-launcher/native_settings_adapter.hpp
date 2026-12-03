@@ -19,14 +19,18 @@ struct RpcQualification {
     bool inputLockWrites=false;
     bool networkWorkflows=false;
     bool bluetoothWorkflows=false;
+    bool resetWorkflows=false;
+    bool tuningWorkflows=false;
     bool eagerCapabilityDiscovery=false;
     uint64_t bluetoothDiscoveryMs=6000;
+    uint64_t tuningGraceMs=1500;
+    uint64_t tuningTimeoutMs=180000;
 };
 inline uint64_t settingsMonotonicMs(){return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
 
 // A single worker owns RPC execution; callbacks only manipulate bounded cached
 // state. Transport is NativeSettingsRpc in production, the same ABI fake in tests.
-// PIN/tuning/prohibited contracts remain strictly refused; admitted workflows
+// PIN/prohibited contracts remain strictly refused; admitted workflows
 // require explicit parent qualification flags.
 template<class Transport> class NativeSettingsAdapter {
     struct Cache {Snapshot snapshot;uint64_t epoch=0;unsigned source=0;bool policy=false,wanted=false;};
@@ -41,9 +45,13 @@ template<class Transport> class NativeSettingsAdapter {
     Secret pendingSecret_;
     unsigned workflowStage_=0;
     bool workflowDispatched_=false,workflowActionDone_=false,cleanupSent_=false;
-    uint64_t discoveryUntil_=0,pairChallengeSeq_=0,pairChallenge_=0;
+    uint64_t discoveryUntil_=0,pairChallengeSeq_=0,pairChallenge_=0,stageDeadline_=0,scanGraceUntil_=0,cleanupDeadline_=0;
     std::string pairCode_;
     bool pairChoicePending_=false,pairChoiceAccept_=false,pairChoiceSent_=false,pairRejected_=false;
+    bool scanSawRunning_=false,scanTimedOut_=false,tuningCleanupActive_=false,progressDirty_=false;
+    int progress_=-1;
+    std::vector<Step> cleanupSteps_;
+    size_t cleanupIndex_=0;
     static bool legacy(Contract id){const auto* d=descriptor(id);return d&&d->legacy>=0;}
     bool writableContract(Contract id)const{
         return (legacy(id)&&qualification_.legacyScalarObservedWrites)||
@@ -51,19 +59,25 @@ template<class Transport> class NativeSettingsAdapter {
                (systemCecAccessibilityScalar(id)&&qualification_.systemCecAccessibilityScalarObservedWrites)||
                (inputLockContract(id)&&qualification_.inputLockWrites)||
                (networkWorkflowContract(id)&&qualification_.networkWorkflows)||
-               (bluetoothWorkflowContract(id)&&qualification_.bluetoothWorkflows);
+               (bluetoothWorkflowContract(id)&&qualification_.bluetoothWorkflows)||
+               (resetWorkflowContract(id)&&qualification_.resetWorkflows)||
+               (tuningWorkflowContract(id)&&qualification_.tuningWorkflows);
     }
     bool owner(uint64_t epoch){std::lock_guard<std::mutex> l(mutex_);return owned_&&epoch_==epoch&&lease_>settingsMonotonicMs();}
     void clearWorkflowTransientLocked(){
         pendingSecret_.clear();
-        workflowStage_=0;workflowDispatched_=false;workflowActionDone_=false;cleanupSent_=false;discoveryUntil_=0;
+        workflowStage_=0;workflowDispatched_=false;workflowActionDone_=false;cleanupSent_=false;
+        discoveryUntil_=0;stageDeadline_=0;scanGraceUntil_=0;cleanupDeadline_=0;
         pairChallenge_=0;pairCode_.clear();pairChoicePending_=false;pairChoiceAccept_=false;pairChoiceSent_=false;pairRejected_=false;
+        scanSawRunning_=false;scanTimedOut_=false;tuningCleanupActive_=false;progressDirty_=false;progress_=-1;
+        cleanupSteps_.clear();cleanupIndex_=0;
     }
     void finish(Result result){
         std::lock_guard<std::mutex> l(mutex_);
         if(inFlight_||(result==Result::Succeeded&&cancel_))return;
         pendingSecret_.clear();
         pairChallenge_=0;pairCode_.clear();pairChoicePending_=false;
+        progressDirty_=false;
         completion_.generation=request_.generation;completion_.sequence=request_.sequence;completion_.result=result;completion_.setterStatus=setterStatus_;completion_.settled=true;terminal_=true;mutated_=false;
     }
     void refresh(Contract id){
@@ -90,6 +104,8 @@ template<class Transport> class NativeSettingsAdapter {
             c.snapshot.choices==value.choices&&c.snapshot.display==value.display&&
             c.snapshot.inputSources==value.inputSources&&c.snapshot.lockedSources==value.lockedSources&&
             c.snapshot.bluetoothDevices==value.bluetoothDevices&&c.snapshot.securityModes==value.securityModes&&
+            c.snapshot.tunerProfile==value.tunerProfile&&c.snapshot.country==value.country&&
+            c.snapshot.tunerSource==value.tunerSource&&c.snapshot.tuningChannels==value.tuningChannels&&
             c.snapshot.challenge==value.challenge&&c.snapshot.pairingCode==value.pairingCode;
         if(!same&&revision_==UINT64_MAX){c.snapshot=Snapshot();return;}
         value.revision=same?c.snapshot.revision:++revision_;
@@ -105,8 +121,28 @@ template<class Transport> class NativeSettingsAdapter {
         if(!rpc_.ownership(observedSource)||observedSource!=source||!rpc_.policy()){if(!mutated)finish(Result::Rejected);return;}
         if(!owner(epoch))return;
 
-        // Stage execution phase: run fixed recipe steps sequentially.
+        // Stage execution phase: run fixed recipe steps sequentially, awaiting
+        // any intermediate Action / SourceAdmission callback before advancing.
         if(!workflowDispatched_){
+            if(actionPending_){
+                typename Transport::Observation ev;
+                bool settled=false;
+                while(rpc_.pollAction(actionTag_,ev)){
+                    rpc_.releaseAction();actionPending_=false;settled=true;
+                    if(ev.error){
+                        {std::lock_guard<std::mutex> l(mutex_);setterStatus_=ev.code?ev.code:-1;}
+                        finish(Result::Failed);return;
+                    }
+                    break;
+                }
+                if(!settled){
+                    if(settingsMonotonicMs()>=stageDeadline_){
+                        rpc_.releaseAction();actionPending_=false;
+                        finish(Result::Failed);
+                    }
+                    return;
+                }
+            }
             Snapshot fresh;
             if(!rpc_.read(r.id,fresh)){if(!mutated)finish(Result::Rejected);else finish(Result::Failed);return;}
             if(!owner(epoch))return;
@@ -117,6 +153,25 @@ template<class Transport> class NativeSettingsAdapter {
                 if((r.id==Contract::BluetoothSelect||r.id==Contract::BluetoothDelete)&&fresh.bluetoothDevices!=prior.bluetoothDevices){finish(Result::Rejected);return;}
             }else if(cancel){
                 // Cancelling before the final Action step leaves active config untouched.
+                // For ManualTune, restore any already-set manual dialog/tunerinfo flags.
+                if(r.id==Contract::ManualTune&&workflowStage_>2){
+                    const auto restoreFlag=[&](const char* key,unsigned stg){
+                        Step z(StepType::Integer,key,0,{});
+                        typename Transport::Tag ztag;ztag.generation=r.generation;ztag.sequence=r.sequence;ztag.stage=stg;
+                        const auto zadmit=[&](){
+                            unsigned cs=0;
+                            if(!rpc_.ownership(cs)||cs!=source||!rpc_.policy())return false;
+                            std::lock_guard<std::mutex> l(mutex_);
+                            if(!pending_||terminal_||inFlight_||!owned_||epoch_!=epoch||lease_<=settingsMonotonicMs())return false;
+                            inFlight_=true;return true;
+                        };
+                        try {rpc_.executeAuxiliaryStep(z,ztag,zadmit);}
+                        catch(...) {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;throw;}
+                        {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;}
+                    };
+                    restoreFlag("kilby.sl2.i32.channel.search.dialog.manual.open",98);
+                    restoreFlag("kilby.sl2.i32.servicemode.tunerinfo.enable",99);
+                }
                 finish(Result::Cancelled);return;
             }
             fresh.available=true;fresh.qualified=true;fresh.revision=r.revision;fresh.expires=settingsMonotonicMs()+1000;
@@ -131,7 +186,7 @@ template<class Transport> class NativeSettingsAdapter {
                 if(!mutated)finish(Result::Rejected);else finish(Result::Failed);return;
             }
             const Step& step=plan[workflowStage_];
-            const bool isAction=step.type==StepType::Action;
+            const bool isAction=(step.type==StepType::Action||step.type==StepType::SourceAdmission);
             {std::lock_guard<std::mutex> l(mutex_);if(!owned_||epoch_!=epoch||lease_<=settingsMonotonicMs())return;if(cancel_)return;}
             unsigned finalSource=0;
             if(!rpc_.ownership(finalSource)||finalSource!=source||!rpc_.policy()||!owner(epoch)){if(!mutated)finish(Result::Rejected);return;}
@@ -156,7 +211,7 @@ template<class Transport> class NativeSettingsAdapter {
                 else finish(Result::Failed);
                 return;
             }
-            if(isAction){actionPending_=true;actionTag_=tag;}
+            if(isAction){actionPending_=true;actionTag_=tag;stageDeadline_=settingsMonotonicMs()+10000;}
             ++workflowStage_;
             if(workflowStage_>=plan.size()){
                 const uint64_t now=settingsMonotonicMs();
@@ -168,6 +223,8 @@ template<class Transport> class NativeSettingsAdapter {
                 else if(r.id==Contract::WiredDhcp||r.id==Contract::WiredStatic||r.id==Contract::WirelessMode)readbackDeadline_=now+15000;
                 else if(r.id==Contract::Bluetooth){discoveryUntil_=now+qualification_.bluetoothDiscoveryMs;readbackDeadline_=discoveryUntil_+5000;}
                 else if(r.id==Contract::BluetoothSelect)readbackDeadline_=now+15000;
+                else if(resetWorkflowContract(r.id))readbackDeadline_=now+5000;
+                else if(tuningWorkflowContract(r.id)){scanGraceUntil_=now+qualification_.tuningGraceMs;readbackDeadline_=now+qualification_.tuningTimeoutMs;}
                 else readbackDeadline_=now+8000;
             }
             return;
@@ -183,7 +240,7 @@ template<class Transport> class NativeSettingsAdapter {
                     {std::lock_guard<std::mutex> l(mutex_);setterStatus_=ev.code?ev.code:-1;}
                     finish(Result::Failed);return;
                 }
-                if(!cleanupSent_&&!pairChoiceSent_)workflowActionDone_=true;
+                if(!cleanupSent_&&!tuningCleanupActive_&&!pairChoiceSent_)workflowActionDone_=true;
                 break;
             }
         }
@@ -421,6 +478,90 @@ template<class Transport> class NativeSettingsAdapter {
             }
             return;
         }
+
+        if(resetWorkflowContract(r.id)){
+            if(workflowActionDone_&&!actionPending_){
+                finish(cancel?Result::Cancelled:Result::Succeeded);return;
+            }
+            if(now>=readbackDeadline_){
+                if(actionPending_){rpc_.releaseAction();actionPending_=false;}
+                finish(Result::Failed);
+            }
+            return;
+        }
+
+        if(tuningWorkflowContract(r.id)){
+            if(!tuningCleanupActive_){
+                if(!workflowActionDone_||actionPending_){
+                    if(now>=stageDeadline_){
+                        if(actionPending_){rpc_.releaseAction();actionPending_=false;}
+                        finish(Result::Failed);
+                    }
+                    return;
+                }
+                int running=-1,pct=-1;
+                if(rpc_.readTuningProgress(running,pct)){
+                    if(pct>=0&&pct<=100){
+                        std::lock_guard<std::mutex> l(mutex_);
+                        if(pct!=progress_){progress_=pct;progressDirty_=true;}
+                    }
+                    if(running==1)scanSawRunning_=true;
+                }
+                const bool timedOut=now>=readbackDeadline_;
+                const bool finishedNaturally=(running==0)&&(scanSawRunning_||now>=scanGraceUntil_);
+                if(cancel||timedOut||finishedNaturally){
+                    scanTimedOut_=timedOut&&!cancel&&!finishedNaturally;
+                    if(!operationCleanupRecipe(r.id,cancel||scanTimedOut_,cleanupSteps_)||cleanupSteps_.empty()){
+                        finish(Result::Failed);return;
+                    }
+                    tuningCleanupActive_=true;cleanupIndex_=0;cleanupDeadline_=now+15000;
+                }else{
+                    return;
+                }
+            }
+            // Run explicit tuning cleanup sequence step-by-step.
+            if(actionPending_){
+                if(now>=cleanupDeadline_){
+                    rpc_.releaseAction();actionPending_=false;
+                    finish(Result::Failed);
+                }
+                return;
+            }
+            while(cleanupIndex_<cleanupSteps_.size()){
+                const Step& cs=cleanupSteps_[cleanupIndex_];
+                if(cs.type==StepType::AwaitScanStopped){
+                    int running=-1,pct=-1;
+                    if(rpc_.readTuningProgress(running,pct)&&running==0){++cleanupIndex_;continue;}
+                    if(now>=cleanupDeadline_)finish(Result::Failed);
+                    return;
+                }
+                if(cs.type==StepType::AwaitScanFinished){
+                    // Action callback for channel.search.finish already settled (!actionPending_).
+                    ++cleanupIndex_;continue;
+                }
+                typename Transport::Tag tag;tag.generation=r.generation;tag.sequence=r.sequence;tag.stage=100+unsigned(cleanupIndex_);
+                int status=0;
+                const auto admit=[&](){
+                    unsigned currentSource=0;
+                    if(!rpc_.ownership(currentSource)||currentSource!=source||!rpc_.policy())return false;
+                    std::lock_guard<std::mutex> l(mutex_);
+                    if(!pending_||terminal_||inFlight_||!owned_||epoch_!=epoch||lease_<=settingsMonotonicMs())return false;
+                    inFlight_=true;return true;
+                };
+                bool sent=false;
+                try {sent=rpc_.executeAuxiliaryStep(cs,tag,admit,&status);}
+                catch(...) {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;throw;}
+                {std::lock_guard<std::mutex> l(mutex_);inFlight_=false;setterStatus_=status;}
+                if(!sent){finish(Result::Failed);return;}
+                ++cleanupIndex_;
+                if(cs.type==StepType::Action){
+                    actionPending_=true;actionTag_=tag;cleanupDeadline_=settingsMonotonicMs()+10000;
+                    return;
+                }
+            }
+            finish(cancel?Result::Cancelled:(scanTimedOut_?Result::Failed:Result::Succeeded));
+            return;
+        }
     }
     void operation(){
         Request r;Snapshot prior;bool cancel,mutated,rollbackSent;uint64_t epoch,expires;unsigned source;
@@ -580,7 +721,7 @@ public:
         clearWorkflowTransientLocked();
         request_=Request();request_.id=r.id;request_.generation=r.generation;request_.sequence=r.sequence;request_.revision=r.revision;request_.value=r.value;
         if(desc->kind==Kind::Workflow){
-            request_.target=r.target;request_.enabled=r.enabled;request_.expectedState=r.expectedState;
+            request_.target=r.target;request_.enabled=r.enabled;request_.expectedState=r.expectedState;request_.tunerProfile=r.tunerProfile;
             if(allowNetwork)request_.network=r.network;
             if(allowWifiSecret&&r.secretSize){
                 if(!r.secret||r.secretSize>63){pendingSecret_.clear();return false;}
@@ -591,7 +732,15 @@ public:
         lastGeneration_=r.generation;lastSequence_=r.sequence;pending_=true;terminal_=cancel_=mutated_=rollbackSent_=hasVerified_=false;setterStatus_=0;completion_=Completion();wake_.notify_one();return true;
     }
     bool poll(uint64_t generation,uint64_t sequence,Completion& out){
-        std::lock_guard<std::mutex> l(mutex_);if(!pending_||generation!=request_.generation||sequence!=request_.sequence||!terminal_)return false;
+        std::lock_guard<std::mutex> l(mutex_);
+        if(!pending_||generation!=request_.generation||sequence!=request_.sequence)return false;
+        if(!terminal_){
+            if(progressDirty_&&progress_>=0&&progress_<=100){
+                out=Completion();out.generation=generation;out.sequence=sequence;out.result=Result::Pending;out.progress=progress_;
+                progressDirty_=false;return true;
+            }
+            return false;
+        }
         out=completion_;pending_=false;
         const Contract cacheId=(request_.id==Contract::BluetoothEnable||request_.id==Contract::BluetoothDisable||request_.id==Contract::BluetoothSelect||request_.id==Contract::BluetoothDelete)?Contract::Bluetooth:request_.id;
         Cache& c=cache_[unsigned(cacheId)];
@@ -603,6 +752,11 @@ public:
             v.qualified=writableContract(cacheId)&&c.policy&&(d&&d->kind==Kind::Scalar?scalarDomain(cacheId,v,v.value):true);c.snapshot=v;
         }else c.snapshot=Snapshot();
         if(cacheId!=request_.id)cache_[unsigned(request_.id)].snapshot=Snapshot();
+        if(completion_.result==Result::Succeeded&&resetWorkflowContract(request_.id)){
+            const Category cat=request_.id==Contract::ResetPicture?Category::Picture:Category::Sound;
+            for(const auto& d:descriptors())if(d.category==cat){cache_[unsigned(d.id)].snapshot=Snapshot();cache_[unsigned(d.id)].wanted=true;}
+            wake_.notify_one();
+        }
         hasVerified_=false;clearWorkflowTransientLocked();return true;
     }
     bool cancel(uint64_t generation,uint64_t sequence){
