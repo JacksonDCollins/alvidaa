@@ -133,12 +133,23 @@ without launching stock `hisenseUI`:
   `WirelessMode`, `WifiConnect` (masked passphrase with RAII wipe), and `Bluetooth`
   (`Enable`/`Disable`, bounded discovery + `search.stop`, `Select` with live 6-digit `PairDialog`
   + `pairChoice`, and `Delete`).
+- **Runtime capability probing & multi-model filtering (`native_settings_capabilities.hpp`):**
+  All model-dependent settings and enum choices are gated at runtime against live `kilby.sl2.*`
+  key existence, hardware capability flags (`video.local.dimming.supported`, `video.overscan.supported`,
+  `video.filmmaker.mode.supported`, `video.pc.mode.support.flag`, `video.imax.mode.support.flag`,
+  `video.dolby.iq.mode.support.flag`, `video.dolby.dark.ui.hide.flag`, `video.gamma.supported`,
+  `video.low.blue.light.flag`, `sound.dts.cert.ver`, `sound.headphone.supported`, `cec.earc.support`,
+  `app.setting.tts.support`, `vint32.network.networking.capability`, `vstr.bluetooth.support`), and
+  reported `[min, max]` bounds. `NativeSettingsAdapter` runs an eager capability sweep on ownership
+  grant (`eagerCapabilityDiscovery=true`) and `Controller` dynamically hides unsupported settings
+  while keeping focus clamped.
 - **Fail-closed boundaries preserved:** Parental PIN (`PinConfirm`/`ChangePin`), Broadcast tuning,
   Channel editing, Software Update, and Factory Reset remain strictly refused.
 - Verified via host unit tests (`test_native_settings*.py`, 97/97 launcher tests), ARMv7 cross-build
-  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), and a read-only live RPC verification on
-  55A7KAU (`V0000.09.09O.P1015`). Live mutating writes for Wi-Fi connect, Ethernet switching, and
-  Bluetooth pairing remain to be verified in person.
+  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), and a read-only live RPC & capability verification
+  on 55A7KAU (`V0000.09.09O.P1015`). Live mutating writes for Wi-Fi connect, Ethernet switching, and
+  Bluetooth pairing, plus second-model hardware validation (e.g., MTK9618/MTK9655), remain to be
+  verified in person.
 
 ## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 

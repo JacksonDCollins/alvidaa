@@ -19,6 +19,7 @@ struct RpcQualification {
     bool inputLockWrites=false;
     bool networkWorkflows=false;
     bool bluetoothWorkflows=false;
+    bool eagerCapabilityDiscovery=false;
     uint64_t bluetoothDiscoveryMs=6000;
 };
 inline uint64_t settingsMonotonicMs(){return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());}
@@ -33,7 +34,7 @@ template<class Transport> class NativeSettingsAdapter {
     std::mutex mutex_;std::condition_variable wake_;std::thread worker_;
     std::array<Cache,unsigned(Contract::Count)> cache_;
     bool stop_=false,ready_=false,owned_=false,pending_=false,cancel_=false,mutated_=false,inFlight_=false,rollbackSent_=false,terminal_=false;
-    uint64_t epoch_=0,lease_=0,revision_=0,lastGeneration_=0,lastSequence_=0,operationEpoch_=0,capabilityExpires_=0,readbackDeadline_=0;
+    uint64_t epoch_=0,lease_=0,revision_=0,lastGeneration_=0,lastSequence_=0,operationEpoch_=0,capabilityExpires_=0,readbackDeadline_=0,sweepEpoch_=0;
     unsigned operationSource_=0;Request request_;Snapshot before_,verified_;Completion completion_;
     int setterStatus_=0;bool hasVerified_=false;
     bool actionPending_=false;typename Transport::Tag actionTag_;
@@ -69,8 +70,18 @@ template<class Transport> class NativeSettingsAdapter {
         uint64_t epoch;{std::lock_guard<std::mutex> l(mutex_);epoch=epoch_;}
         Snapshot value;unsigned source=0;
         const bool available=rpc_.read(id,value),allowed=available&&rpc_.policy(),sourceOk=rpc_.ownership(source);
+        const bool sup=available?true:(sourceOk?rpc_.supported(id):true);
         std::lock_guard<std::mutex> l(mutex_);Cache& c=cache_[unsigned(id)];
-        if(!available||!sourceOk||!owned_||epoch!=epoch_||lease_<=settingsMonotonicMs()){c.snapshot=Snapshot();return;}
+        if(!sourceOk||!owned_||epoch!=epoch_||lease_<=settingsMonotonicMs()){c.snapshot=Snapshot();return;}
+        if(!available){
+            c.snapshot=Snapshot();
+            if(!sup){
+                c.snapshot.unsupported=true;
+                c.snapshot.expires=settingsMonotonicMs()+10000;
+                c.epoch=epoch;c.source=source;c.policy=allowed;
+            }
+            return;
+        }
         if(id==Contract::BluetoothSelect&&pending_&&!terminal_&&request_.id==Contract::BluetoothSelect&&pairChallenge_&&!pairCode_.empty()){
             value.challenge=pairChallenge_;value.challengeGeneration=request_.generation;value.challengeSequence=request_.sequence;value.pairingCode=pairCode_;
         }
@@ -508,7 +519,10 @@ template<class Transport> class NativeSettingsAdapter {
             {std::lock_guard<std::mutex> l(mutex_);ready_=true;}
             for(;;){
                 int readId=-1;
-                {std::unique_lock<std::mutex> l(mutex_);wake_.wait_for(l,std::chrono::milliseconds(20));if(stop_)return;
+                {std::unique_lock<std::mutex> l(mutex_);
+                 auto hasWanted=[&]{for(const auto& c:cache_)if(c.wanted)return true;return false;};
+                 if(!stop_&&!hasWanted())wake_.wait_for(l,std::chrono::milliseconds(20));
+                 if(stop_)return;
                  for(unsigned i=0;i<cache_.size();++i)if(cache_[i].wanted){readId=int(i);cache_[i].wanted=false;break;}}
                 operation();if(readId>=0)refresh(Contract(readId));
             }
@@ -535,10 +549,14 @@ public:
     // until a newer epoch is explicitly granted. This never waits on RPC.
     bool ownership(bool owned,uint64_t epoch){
         std::lock_guard<std::mutex> l(mutex_);
-        if(!owned||epoch!=epoch_){for(auto& c:cache_)c.snapshot=Snapshot();pendingSecret_.clear();}
+        if(!owned||epoch!=epoch_){for(auto& c:cache_){c.snapshot=Snapshot();c.wanted=false;}pendingSecret_.clear();}
         // A revoked epoch may never be resurrected, even by a caller mistake.
         if(owned&&(epoch<epoch_||(!owned_&&epoch<=epoch_)))owned=false;
         owned_=owned;if(epoch>epoch_)epoch_=epoch;lease_=owned?settingsMonotonicMs()+500:0;
+        if(qualification_.eagerCapabilityDiscovery&&owned_&&epoch_!=sweepEpoch_){
+            sweepEpoch_=epoch_;
+            for(const auto& d:descriptors())if(!internalContract(d.id))cache_[unsigned(d.id)].wanted=true;
+        }
         wake_.notify_one();return !inFlight_&&!mutated_;
     }
     bool read(Contract id,Snapshot& out){

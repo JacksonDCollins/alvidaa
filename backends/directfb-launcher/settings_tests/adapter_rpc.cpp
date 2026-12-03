@@ -4,6 +4,7 @@
 #include "../native_settings_controller.hpp"
 #include <cassert>
 #include <map>
+#include <set>
 #include <iostream>
 #include <stdexcept>
 using namespace native_settings;
@@ -18,12 +19,12 @@ struct RpcPause {
 struct FakeModel;
 struct Object {virtual ~Object(){}FakeModel* owner=nullptr;std::string key,text;int value=40,min=0,max=100;std::vector<std::string> vector;std::vector<int> ivector;lomodelapi::Observer* observer=nullptr;};
 struct FakeModel {
-    std::recursive_mutex gate;std::map<std::string,Object> objects;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
+    std::recursive_mutex gate;std::map<std::string,Object> objects;std::set<std::string> missingKeys;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
     RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0,actionError=0;
     bool allowed=true,apply=false,applyPictureMode=false,applyWorkflow=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
     Object& object(const std::string& key){Object& o=objects[key];o.owner=this;o.key=key;return o;}
-    static int type(void*,const std::string& key){if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".vint32.")!=std::string::npos)return 3;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
-    static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
+    static int type(void* root,const std::string& key){auto& m=*static_cast<FakeModel*>(root);if(m.missingKeys.count(key))return 0;if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".vint32.")!=std::string::npos)return 3;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
+    static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);if(m.missingKeys.count(key))return -1;m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
     static void disconnect(void*,const std::string&,lomodelapi::Observer*,void* access){static_cast<Object*>(access)->observer=nullptr;}
     static int integer(void* p){return static_cast<Object*>(p)->value;}
     static int minimum(void* p){return static_cast<Object*>(p)->min;}
@@ -638,6 +639,166 @@ static void workflowAdapterTests(){
         assert(!service.submit(denied,true));
     }
 }
+static void capabilityDiscoveryTests(){
+    auto hasLabel=[](const std::vector<ViewRow>& rows,const std::string& label){
+        for(const auto& r:rows)if(r.label==label)return true;
+        return false;
+    };
+    auto hasChoice=[](const Snapshot& s,const std::string& label){
+        for(const auto& c:s.choices)if(c.label==label)return true;
+        return false;
+    };
+
+    // Model A: 55A7KAU-like profile (no local dimming, no overscan, no Filmmaker/PC/IMAX,
+    // no TTS voice guide, missing BlockUnrated key, Wi-Fi-only networking capability [0,2],
+    // DTS certified, eARC + headphone + Bluetooth supported).
+    {
+        FakeModel model;
+        model.object("kilby.sl2.i32.video.hdr.flag").value=0;
+        model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=1;
+        model.object("kilby.sl2.i32.video.filmmaker.mode.supported").value=0;
+        model.object("kilby.sl2.i32.video.pc.mode.support.flag").value=0;
+        model.object("kilby.sl2.i32.video.imax.mode.support.flag").value=0;
+        model.object("kilby.sl2.i32.video.dolby.iq.mode.support.flag").value=0;
+        model.object("kilby.sl2.i32.video.dolby.dark.ui.hide.flag").value=0;
+        model.object("kilby.sl2.i32.video.local.dimming.supported").value=0;
+        model.object("kilby.sl2.i32.video.overscan.supported").value=0;
+        model.object("kilby.sl2.i32.video.low.blue.light.flag").value=2;
+        model.object("kilby.sl2.i32.video.color.space.supported").value=1;
+        model.object("kilby.sl2.i32.video.gamma.supported").value=2;
+        model.object("kilby.sl2.i32.video.instant.game.response.supported").value=1;
+        model.object("kilby.sl2.i32.sound.dts.cert.ver").value=3;
+        model.object("kilby.sl2.i32.sound.headphone.supported").value=1;
+        model.object("kilby.sl2.i32.cec.earc.support").value=1;
+        model.object("kilby.sl2.i32.app.setting.tts.support").value=0;
+        model.object("kilby.sl2.vint32.network.networking.capability").ivector={0,2};
+        model.object("kilby.sl2.i32.network.enum.networking").value=2;
+        model.object("kilby.sl2.i32.network.enum.link").value=5;
+        model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","1"};
+        model.object("kilby.sl2.i32.bluetooth.enum.status").value=0;
+        model.missingKeys.insert("kilby.sl2.i32.parental.lock.unrated");
+
+        Transport rpc(model);
+        Snapshot s;
+        assert(rpc.read(Contract::PictureMode,s)&&s.choices.size()==6);
+        assert(!hasChoice(s,"Filmmaker")&&!hasChoice(s,"PC")&&hasChoice(s,"Cinema Night"));
+        assert(rpc.read(Contract::DigitalAudioOut,s)&&hasChoice(s,"DTS Surround"));
+        assert(rpc.read(Contract::Gamma,s)&&s.choices.size()==10);
+        assert(rpc.read(Contract::LowBlueLight,s)&&s.choices.size()==5);
+        assert(!rpc.supported(Contract::LocalDimming)&&!rpc.supported(Contract::Overscan));
+        assert(!rpc.supported(Contract::VoiceGuide)&&!rpc.supported(Contract::VoiceRate));
+        assert(!rpc.supported(Contract::BlockUnrated));
+        assert(!rpc.supported(Contract::WiredDhcp)&&!rpc.supported(Contract::WiredStatic));
+        assert(rpc.supported(Contract::NetworkScan)&&rpc.supported(Contract::WifiConnect));
+        assert(rpc.supported(Contract::Bluetooth));
+
+        // Eager capability sweep automatically hides unsupported items across categories.
+        RpcQualification q;
+        q.serializedWorkerReads=true;
+        q.eagerCapabilityDiscovery=true;
+        Service service(rpc,q);
+        service.ownership(true,1);
+        for(int i=0;i<150;++i){
+            service.ownership(true,1);
+            Snapshot probe;
+            if(!service.read(Contract::LocalDimming,probe)&&probe.unsupported&&
+               !service.read(Contract::VoiceGuide,probe)&&probe.unsupported&&
+               !service.read(Contract::WiredDhcp,probe)&&probe.unsupported&&
+               !service.read(Contract::BlockUnrated,probe)&&probe.unsupported)break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Picture));
+        auto picRows=ui.rows();
+        assert(hasLabel(picRows,"Picture mode")&&hasLabel(picRows,"Backlight")&&hasLabel(picRows,"HDMI gamma"));
+        assert(!hasLabel(picRows,"Local dimming")&&!hasLabel(picRows,"Overscan"));
+
+        ui.back();ui.activate(unsigned(Category::Accessibility));
+        auto accRows=ui.rows();
+        assert(hasLabel(accRows,"High contrast menus")&&!hasLabel(accRows,"Voice guide")&&!hasLabel(accRows,"Voice guide rate"));
+
+        ui.back();ui.activate(unsigned(Category::Network));
+        auto netRows=ui.rows();
+        assert(hasLabel(netRows,"Find wireless networks")&&hasLabel(netRows,"Wireless setup"));
+        assert(!hasLabel(netRows,"Ethernet (automatic)")&&!hasLabel(netRows,"Ethernet (manual IPv4)"));
+
+        ui.back();ui.activate(unsigned(Category::Parental));
+        auto parRows=ui.rows();
+        assert(hasLabel(parRows,"Age restriction")&&!hasLabel(parRows,"Block unrated programmes"));
+
+        ui.back();ui.activate(unsigned(Category::Support));
+        auto supRows=ui.rows();
+        assert(hasLabel(supRows,"Device information")&&!hasLabel(supRows,"Software update")&&!hasLabel(supRows,"Factory reset / reboot"));
+        assert(ui.suspend());
+    }
+
+    // Model B: High-end OLED/IMAX + TTS + Dolby Vision IQ (dark hidden) + basic 4-step Gamma +
+    // 3-step LowBlueLight + NO DTS + NO eARC + NO Headphone + NO Bluetooth + Dual Ethernet/Wi-Fi
+    // currently on Ethernet (WifiConnect stays supported even while Ethernet is active!).
+    {
+        FakeModel model;
+        model.object("kilby.sl2.i32.video.hdr.flag").value=1;
+        model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=10;
+        model.object("kilby.sl2.i32.video.filmmaker.mode.supported").value=1;
+        model.object("kilby.sl2.i32.video.imax.mode.support.flag").value=1;
+        model.object("kilby.sl2.i32.video.dolby.iq.mode.support.flag").value=1;
+        model.object("kilby.sl2.i32.video.dolby.dark.ui.hide.flag").value=1;
+        model.object("kilby.sl2.i32.video.local.dimming.supported").value=1;
+        model.object("kilby.sl2.i32.video.overscan.supported").value=1;
+        model.object("kilby.sl2.i32.video.low.blue.light.flag").value=1;
+        model.object("kilby.sl2.i32.video.color.space.supported").value=1;
+        model.object("kilby.sl2.i32.video.gamma.supported").value=1;
+        model.object("kilby.sl2.i32.video.instant.game.response.supported").value=1;
+        model.object("kilby.sl2.i32.sound.dts.cert.ver").value=0;
+        model.object("kilby.sl2.i32.sound.headphone.supported").value=0;
+        model.object("kilby.sl2.i32.cec.earc.support").value=0;
+        model.object("kilby.sl2.i32.app.setting.tts.support").value=1;
+        model.object("kilby.sl2.vint32.network.networking.capability").ivector={0,1,2};
+        model.object("kilby.sl2.i32.network.enum.networking").value=1; // Ethernet active right now
+        model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","0"};
+        model.object("kilby.sl2.i32.bluetooth.enum.status").value=1;
+
+        Transport rpc(model);
+        Snapshot s;
+        assert(rpc.read(Contract::PictureMode,s)&&hasChoice(s,"Filmmaker")&&hasChoice(s,"IMAX Cinema"));
+        model.object("kilby.sl2.i32.video.hdr.flag").value=2;
+        model.object("kilby.sl2.i32.video.enum.picture.adjustment").value=14;
+        assert(rpc.read(Contract::PictureMode,s)&&hasChoice(s,"Dolby Vision IQ")&&!hasChoice(s,"Dolby Vision Dark")&&!hasChoice(s,"Dolby Vision Bright"));
+        assert(rpc.read(Contract::Gamma,s)&&s.choices.size()==4);
+        assert(rpc.read(Contract::LowBlueLight,s)&&s.choices.size()==3);
+        assert(rpc.read(Contract::DigitalAudioOut,s)&&!hasChoice(s,"DTS Surround"));
+        assert(rpc.supported(Contract::LocalDimming)&&rpc.supported(Contract::Overscan)&&rpc.supported(Contract::VoiceGuide));
+        assert(!rpc.supported(Contract::SurroundSound)&&!rpc.supported(Contract::DialogClarity)&&!rpc.supported(Contract::BassBoost)&&!rpc.supported(Contract::TruVolume));
+        assert(!rpc.supported(Contract::HeadphoneVolume)&&!rpc.supported(Contract::HdmiEarc)&&!rpc.supported(Contract::Bluetooth));
+        // WifiConnect stays supported on dual-interface hardware even while Ethernet is currently active.
+        assert(rpc.supported(Contract::WifiConnect)&&rpc.supported(Contract::WiredDhcp)&&rpc.supported(Contract::WiredStatic));
+
+        // Lazy dynamic filtering via Controller::tick() when eagerCapabilityDiscovery=false.
+        RpcQualification q;
+        q.serializedWorkerReads=true;
+        Service service(rpc,q);
+        service.ownership(true,1);
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Sound));
+        // Before worker finishes probing, Sound has rows; ticking dynamically hides unsupported DTS/Headphone/Bluetooth rows.
+        bool changed=false;
+        for(int i=0;i<150;++i){
+            service.ownership(true,1);
+            if(ui.tick(settingsMonotonicMs()))changed=true;
+            auto rows=ui.rows();
+            if(!hasLabel(rows,"Bluetooth audio devices")&&!hasLabel(rows,"Headphone volume")&&!hasLabel(rows,"Surround sound"))break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        assert(changed);
+        auto soundRows=ui.rows();
+        assert(hasLabel(soundRows,"Volume")&&hasLabel(soundRows,"Sound mode")&&hasLabel(soundRows,"Digital audio output"));
+        assert(!hasLabel(soundRows,"Bluetooth audio devices")&&!hasLabel(soundRows,"Headphone volume")&&!hasLabel(soundRows,"HDMI eARC"));
+        assert(!hasLabel(soundRows,"Surround sound")&&!hasLabel(soundRows,"Dialogue clarity")&&!hasLabel(soundRows,"Bass boost")&&!hasLabel(soundRows,"TruVolume"));
+        assert(ui.suspend());
+    }
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
@@ -647,5 +808,6 @@ int main(){
     pictureSoundChoicesAndActions();
     systemCecAccessibilityAndReadOnly();
     workflowAdapterTests();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars and native workflows passed\n";
+    capabilityDiscoveryTests();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows and runtime capability discovery passed\n";
 }

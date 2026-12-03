@@ -22,9 +22,17 @@ private:
  static std::string valueText(Contract id,const Snapshot& s,int value){for(const auto& c:s.choices)if(c.value==value)return c.label;const auto* d=descriptor(id);return d&&d->legacy>=0&&controls[d->legacy].toggle?(value?"On":"Off"):std::to_string(value);}
  static bool safeText(const std::string& s,size_t max){if(s.size()>max)return false;for(unsigned char c:s)if(c<32||c==127)return false;return true;}
  bool read(Contract id,Snapshot& s)const {s=Snapshot();return adapter_.read&&adapter_.read(adapter_.context,id,s)&&s.available&&s.display.size()<=160&&safeText(s.display,160);}
+ bool probeUnsupported(Contract id)const {if(!adapter_.read)return false;Snapshot s;return !adapter_.read(adapter_.context,id,s)&&s.unsupported;}
  void clearSecrets(){entry_.clear();password_.clear();pinLength_=0;challenge_=0;pairingCode_.clear();bluetoothChallenge_=0;if(authorization_&&adapter_.revoke)adapter_.revoke(adapter_.context,authorization_);authorization_=0;authorizedGeneration_=authorizedSequence_=0;}
  void message(const std::string& text,Screen back=Screen::Items){message_=text;return_=back;screen_=Screen::Message;}
- void listItems(){items_.clear();for(const auto& d:descriptors())if(d.category==category_&&!internalContract(d.id))items_.push_back(d.id);screen_=Screen::Items;}
+ bool syncItems(){
+  std::vector<Contract> next;
+  for(const auto& d:descriptors())if(d.category==category_&&!internalContract(d.id)&&!probeUnsupported(d.id))next.push_back(d.id);
+  if(next==items_)return false;
+  items_=std::move(next);
+  return true;
+ }
+ void listItems(){syncItems();screen_=Screen::Items;}
  bool writable(const Descriptor& d,const Snapshot& s)const{return d.kind!=Kind::Prohibited&&d.kind!=Kind::Unqualified&&validSnapshot(s,now_)&&adapter_.submit&&adapter_.poll&&adapter_.cancel&&(d.id!=Contract::ChangePin||adapter_.revoke)&&(d.id!=Contract::BluetoothSelect||adapter_.pairChoice);}
  void open(Contract id){
   clearSecrets();changePinFlow_=false;pinStage_=0;selected_=id;const auto* d=descriptor(id);if(!d)return;
@@ -175,7 +183,7 @@ public:
  std::vector<ViewRow> rows()const{
   std::vector<ViewRow> out;
   if(screen_==Screen::Categories){for(unsigned c=0;c<9;++c)out.push_back({categoryName(Category(c)),"","Open native settings"});}
-  else if(screen_==Screen::Items){for(Contract id:items_){const auto* d=descriptor(id);Snapshot s;bool available=read(id,s);std::string state=d->kind==Kind::Prohibited?"Prohibited":d->kind==Kind::Unqualified?"Not qualified":!available?"Unavailable":s.display.empty()?valueText(id,s,s.value):s.display;out.push_back({d->label,state,d->kind==Kind::Scalar&&(d->legacy>=0||pictureSoundScalar(id)||systemCecAccessibilityScalar(id))?"Left / right: change now; OK: edit and review":d->kind==Kind::Scalar?"OK: edit; changes require fresh policy approval":d->evidence});}}
+  else if(screen_==Screen::Items){for(Contract id:items_){const auto* d=descriptor(id);Snapshot s;bool available=read(id,s);std::string state=d->kind==Kind::Prohibited?"Prohibited":d->kind==Kind::Unqualified?"Not qualified":!available?"Unavailable":s.display.empty()?valueText(id,s,s.value):s.display;out.push_back({d->label,state,d->kind==Kind::Scalar&&(d->legacy>=0||pictureSoundScalar(id)||systemCecAccessibilityScalar(id))?"Left / right: change now; OK: edit and review":d->kind==Kind::Scalar?"OK: edit; changes require fresh policy approval":d->evidence});}if(out.empty())out.push_back({"No supported settings on this TV","","Back to return"});}
   else if(screen_==Screen::Scalar){out.push_back({"Value",std::to_string(candidate_),"Left / right changes the draft; OK reviews"});for(const auto& c:snapshot_.choices)if(c.value==candidate_)out[0].value=c.label;out.push_back({"Review change","","Nothing is written until confirmation"});out.push_back({"Cancel","","Keep current device value"});}
   else if(screen_==Screen::NetworkForm){if(selected_==Contract::WifiConnect){out.push_back({"Network name (SSID)",network_.ssid,"Select a discovered network or enter its exact SSID"});out.push_back({"Access point (BSSID)",network_.bssid,"Exact MAC address; not a display label"});out.push_back({"Password",password_.size()?"Entered":"Not entered","Never stored in home preferences or view checkpoints"});out.push_back({"Security",wirelessSecurityName(network_.security),"OK: cycle independently qualified security modes"});out.push_back({"Review connection","","Requires wireless mode, owned interface and rollback admission"});}
    else {const std::string values[]={network_.address,network_.mask,network_.gateway,network_.dns1,network_.dns2};const char* labels[]={"IP address","Subnet mask","Gateway","Primary DNS","Secondary DNS"};for(int i=0;i<5;++i)out.push_back({labels[i],values[i],"IPv4 dotted decimal; all five values required"});out.push_back({"Review manual IPv4","","Requires an owned Ethernet interface and rollback admission"});}out.push_back({"Cancel","","Discard network draft"});}
@@ -234,6 +242,7 @@ public:
  bool tick(uint64_t now){
   now_=now;
   if(!pending_){
+   if(screen_==Screen::Items&&syncItems())return true;
    if(screen_==Screen::Scalar||screen_==Screen::Confirm){Snapshot probe;read(selected_,probe);}
    return false;
   }

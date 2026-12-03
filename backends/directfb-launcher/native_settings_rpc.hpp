@@ -2,6 +2,8 @@
 #pragma once
 #include "native_model_service.hpp"
 #include "native_settings_contracts.hpp"
+#include "native_settings_capabilities.hpp"
+#include <algorithm>
 #include <initializer_list>
 #include <memory>
 #include <utility>
@@ -82,104 +84,73 @@ private:
         out=int(v);return true;
     }
     void disconnectAction(){if(actionAccess_)abi_.disconnect(abi_.root,actionKey_,action_.get(),actionAccess_);actionAccess_=nullptr;action_.reset();actionKey_.clear();}
-    static void fillChoices(native_settings::Snapshot& out,std::initializer_list<std::pair<int,const char*>> items){
+    bool gateAllowed(const native_settings::CapabilityGate& g){
+        if(!g.key)return true;
+        if(!abi_.root||!abi_.type)return false;
+        if(abi_.type(abi_.root,g.key)!=1)return g.defaultIfAbsent;
+        int val=0;
+        if(!number(g.key,val))return false;
+        return g.hideWhenOne?(val!=1):(val>=g.minValue);
+    }
+    bool networkModeSupported(int mode){
+        if(mode<=0)return true;
+        if(!abi_.root||!abi_.type)return false;
+        if(abi_.type(abi_.root,"kilby.sl2.vint32.network.networking.capability")!=3)return true;
+        std::vector<int> caps;
+        if(!integers("kilby.sl2.vint32.network.networking.capability",caps,16)||caps.empty())return true;
+        return std::find(caps.begin(),caps.end(),mode)!=caps.end();
+    }
+    bool bluetoothHardwareSupported(){
+        std::vector<std::string> support;
+        if(!strings("kilby.sl2.vstr.bluetooth.support",support,32,64)||support.size()<2||support.size()%2)return false;
+        for(size_t i=0;i+1<support.size();i+=2)if(support[i]=="BluetoothSupport"&&support[i+1]=="1")return true;
+        return false;
+    }
+    void fillChoiceRules(native_settings::Snapshot& out,const std::vector<native_settings::ChoiceRule>& rules){
+        using namespace native_settings;
         out.choices.clear();
-        for(const auto& item:items)if(out.minimum<=item.first&&item.first<=out.maximum)out.choices.push_back({item.first,item.second});
+        for(const auto& r:rules){
+            if(!r.label||r.value<out.minimum||r.value>out.maximum)continue;
+            bool allowed=true;
+            if(r.gateKey){
+                CapabilityGate g;g.key=r.gateKey;g.minValue=1;g.defaultIfAbsent=r.defaultIfAbsent;g.hideWhenOne=r.hideWhenOne;
+                allowed=gateAllowed(g);
+            }
+            if(allowed||r.value==out.value){
+                Choice ch;ch.value=r.value;ch.label=r.label;
+                out.choices.push_back(ch);
+            }
+        }
     }
     bool populateScalarChoices(native_settings::Contract id,native_settings::Snapshot& out){
         using namespace native_settings;
-        switch(id){
-        case Contract::PictureMode:{
+        if(const CapabilityGate* gate=contractCapabilityGate(id)){
+            if(!gateAllowed(*gate))return false;
+        }
+        if(id==Contract::PictureMode){
             if(!abi_.type||abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
             int hdr=0;
             if(abi_.type(abi_.root,"kilby.sl2.i32.video.hdr.flag")==1&&!number("kilby.sl2.i32.video.hdr.flag",hdr))return false;
-            if(hdr==0)fillChoices(out,{{1,"Standard"},{0,"Dynamic"},{3,"Cinema Day"},{2,"Cinema Night"},{9,"Filmmaker"},{5,"Sports"},{4,"Game"},{10,"PC"}});
-            else if(hdr==1)fillChoices(out,{{1,"HDR Standard"},{0,"HDR Dynamic"},{3,"HDR Day"},{2,"HDR Night"},{9,"Filmmaker"},{5,"HDR Sports"},{4,"HDR Game"},{11,"IMAX Cinema"}});
-            else if(hdr==2)fillChoices(out,{{3,"Dolby Vision Bright"},{2,"Dolby Vision Dark"},{1,"Dolby Vision Custom"},{9,"Filmmaker"},{4,"Dolby Vision Game"}});
-            else if(hdr==3)fillChoices(out,{{1,"HDR10+ Standard"},{0,"HDR10+ Dynamic"},{3,"HDR10+ Cinema"},{9,"Filmmaker"},{4,"HDR10+ Game"}});
-            else return false;
+            bool dolbyIq=false;
+            if(abi_.type(abi_.root,"kilby.sl2.i32.video.dolby.iq.mode.support.flag")==1){
+                int iq=0;if(number("kilby.sl2.i32.video.dolby.iq.mode.support.flag",iq)&&iq==1)dolbyIq=true;
+            }
+            const auto rules=pictureModeChoiceRules(hdr,dolbyIq);
+            if(rules.empty())return false;
+            fillChoiceRules(out,rules);
             return !out.choices.empty();
         }
-        case Contract::SoundMode:
-            fillChoices(out,{{0,"Standard"},{1,"Speech"},{2,"Late Night"},{3,"Music"},{4,"Theatre"},{5,"Sports"}});
-            return !out.choices.empty();
-        case Contract::ColourTemperature:
-            fillChoices(out,{{0,"Cool"},{1,"Standard"},{2,"Warm1"},{3,"Warm2"}});
-            return !out.choices.empty();
-        case Contract::AspectRatio:
-            fillChoices(out,{{13,"Auto"},{0,"16:9"},{1,"4:3"},{12,"Movie Zoom"},{3,"Dot to Dot"},{15,"21:9"}});
-            return !out.choices.empty();
-        case Contract::AdaptiveContrast:
-        case Contract::NoiseReduction:
-        case Contract::DigitalNoiseReduction:
-            fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"}});
-            return !out.choices.empty();
-        case Contract::ColourSpace:
-            fillChoices(out,{{0,"Auto"},{1,"Native"},{2,"BT.709"},{3,"DCI-P3"},{4,"BT.2020"},{5,"Adobe RGB"}});
-            return !out.choices.empty();
-        case Contract::Gamma:
-            fillChoices(out,{{4,"1.8"},{5,"1.9"},{0,"2.0"},{6,"2.1"},{1,"2.2"},{7,"2.3"},{2,"2.4"},{8,"2.5"},{9,"2.6"},{3,"BT.1886"}});
-            return !out.choices.empty();
-        case Contract::LocalDimming:{
-            int supported=0;
-            if(!number("kilby.sl2.i32.video.local.dimming.supported",supported)||supported==0)return false;
-            fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"}});
+        int variantFlag=0;
+        if(id==Contract::Gamma&&abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.video.gamma.supported")==1)
+            number("kilby.sl2.i32.video.gamma.supported",variantFlag);
+        else if(id==Contract::LowBlueLight)
+            number("kilby.sl2.i32.video.low.blue.light.flag",variantFlag);
+        const auto rules=scalarChoiceRules(id,variantFlag);
+        if(!rules.empty()){
+            fillChoiceRules(out,rules);
             return !out.choices.empty();
         }
-        case Contract::LowBlueLight:{
-            int flag=0;
-            if(!number("kilby.sl2.i32.video.low.blue.light.flag",flag)||flag<=0)return false;
-            if(flag==1)fillChoices(out,{{0,"Off"},{1,"On"},{2,"Auto"}});
-            else fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"},{4,"Very High"}});
-            return !out.choices.empty();
-        }
-        case Contract::Overscan:
-        case Contract::GameMode:
-        case Contract::SurroundSound:
-        case Contract::DialogClarity:
-        case Contract::BassBoost:
-        case Contract::TruVolume:
-        case Contract::HdmiEarc:
-        case Contract::CecControl:
-        case Contract::CecAutoPowerOff:
-        case Contract::CecAutoPowerOn:
-        case Contract::TvAutoPowerOn:
-        case Contract::SubtitleEnabled:
-        case Contract::HighContrast:
-        case Contract::VoiceGuide:
-        case Contract::TimeZoneSync:
-            fillChoices(out,{{0,"Off"},{1,"On"}});
-            return !out.choices.empty();
-        case Contract::InstantGameResponse:{
-            int supported=0;
-            if(!number("kilby.sl2.i32.video.instant.game.response.supported",supported)||supported==0)return false;
-            fillChoices(out,{{0,"Off"},{1,"Low"},{2,"Medium"},{3,"High"}});
-            return !out.choices.empty();
-        }
-        case Contract::DigitalAudioOut:
-            fillChoices(out,{{3,"Auto"},{1,"Pass Through"},{2,"PCM"},{4,"Dolby Digital"},{5,"Dolby Digital Plus"},{6,"DTS Surround"}});
-            return !out.choices.empty();
-        case Contract::Subtitles:
-            fillChoices(out,{{0,"Off"},{1,"Subtitle"},{2,"Hard of Hearing"}});
-            return !out.choices.empty();
-        case Contract::AudioDescriptionMix:
-            fillChoices(out,{{0,"Main Max"},{1,"Main louder"},{2,"Equal"},{3,"Voiceover louder"},{4,"Voiceover Max"}});
-            return !out.choices.empty();
-        case Contract::VoiceRate:
-            fillChoices(out,{{0,"Very Slow"},{1,"Slow"},{2,"Normal"},{3,"Fast"},{4,"Very Fast"}});
-            return !out.choices.empty();
-        case Contract::TimeFormat:
-            fillChoices(out,{{0,"12-hour"},{1,"24-hour"}});
-            return !out.choices.empty();
-        case Contract::DateFormat:
-            fillChoices(out,{{0,"MM/dd/yyyy"},{1,"dd/MM/yyyy"},{2,"yyyy/MM/dd"}});
-            return !out.choices.empty();
-        case Contract::AutoSleep:
-            fillChoices(out,{{0,"Off"},{1,"3 hours"},{2,"4 hours"}});
-            return !out.choices.empty();
-        default:
-            return true;
-        }
+        return true;
     }
     static bool safeText(const std::string& s,size_t maxLen){
         if(s.size()>maxLen)return false;
@@ -232,6 +203,40 @@ public:
         std::lock_guard<std::recursive_mutex> l(gate_);if(!model_||!model_->healthy())return false;
         std::lock_guard<std::mutex> events(model_->mutex_);revision=model_->revision_;return !model_->invalid_;
     }
+    // Live hardware/firmware capability probe for multi-model menu discovery.
+    // Returns false when the TV lacks the RPC key or hardware capability gate
+    // (or when the contract is prohibited/unimplemented), independent of
+    // transient mode states (e.g. WifiConnect stays supported while on Ethernet).
+    bool supported(native_settings::Contract id){
+        using namespace native_settings;
+        const auto* d=descriptor(id);if(!d||!abi_.root||!abi_.type)return false;
+        if(d->kind==Kind::Prohibited||d->kind==Kind::Unqualified)return false;
+        std::lock_guard<std::recursive_mutex> l(gate_);
+        if(d->kind==Kind::Scalar){
+            if(abi_.type(abi_.root,d->key)!=1)return false;
+            if(id==Contract::PictureMode&&abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
+            if(const CapabilityGate* gate=contractCapabilityGate(id))return gateAllowed(*gate);
+            return true;
+        }
+        if(id==Contract::NetworkStatus)return abi_.type(abi_.root,d->key)==1;
+        if(id==Contract::NetworkAddress)return abi_.type(abi_.root,d->key)==2;
+        if(id==Contract::About){
+            return abi_.type(abi_.root,"kilby.sl2.str.hisfactory.show.production.type")==2||
+                   abi_.type(abi_.root,"kilby.sl2.str.hisfactory.customer.model")==2||
+                   abi_.type(abi_.root,"kilby.sl2.str.hisfactory.chip.type")==2||
+                   abi_.type(abi_.root,"kilby.sl2.str.hisfactory.software.show.version")==2||
+                   abi_.type(abi_.root,"kilby.sl2.str.software.update.current.version")==2;
+        }
+        if(id==Contract::InputLocks)return abi_.type(abi_.root,d->key)==2&&abi_.type(abi_.root,"kilby.sl2.vstr.source.input.name")==4;
+        if(contractRequiresBluetooth(id))return bluetoothHardwareSupported()&&abi_.type(abi_.root,"kilby.sl2.i32.bluetooth.enum.status")==1;
+        if(id==Contract::NetworkScan)return networkModeSupported(2)&&abi_.type(abi_.root,d->key)==1;
+        if(id==Contract::WiredDhcp||id==Contract::WiredStatic||id==Contract::WirelessMode||id==Contract::WifiConnect){
+            return networkModeSupported(contractNetworkModeRequirement(id))&&
+                   abi_.type(abi_.root,"kilby.sl2.i32.network.enum.networking")==1&&
+                   abi_.type(abi_.root,d->key)==5;
+        }
+        return false;
+    }
     bool read(native_settings::Contract id,native_settings::Snapshot& out){
         using namespace native_settings;out=Snapshot();const auto* d=descriptor(id);if(!d)return false;
         std::lock_guard<std::recursive_mutex> l(gate_);
@@ -273,10 +278,12 @@ public:
             if(summary.size()>160)summary.resize(160);
             out.display=summary;out.available=!out.display.empty();
         }else if(id==Contract::NetworkScan){
+            if(!networkModeSupported(2))return false;
             int state=-1;
             if(!number(d->key,state)||state<0||state>4)return false;
             out.value=state;out.display=state==1?"Scanning":"Ready";out.available=true;
         }else if(id==Contract::WiredDhcp||id==Contract::WiredStatic||id==Contract::WirelessMode||id==Contract::WifiConnect){
+            if(!networkModeSupported(contractNetworkModeRequirement(id)))return false;
             int mode=-1;
             if(!number("kilby.sl2.i32.network.enum.networking",mode)||mode<0||mode>2)return false;
             if(id==Contract::WifiConnect&&mode!=2)return false;
@@ -284,12 +291,8 @@ public:
             if(id==Contract::WifiConnect)out.securityModes={0,1,2,3,4,5,6,8,9,10,13};
             out.display=mode==1?"Ethernet":mode==2?"Wi-Fi":"Off";
             out.available=true;
-        }else if(id==Contract::Bluetooth||id==Contract::BluetoothEnable||id==Contract::BluetoothDisable||id==Contract::BluetoothSelect||id==Contract::BluetoothDelete){
-            std::vector<std::string> support;
-            if(!strings("kilby.sl2.vstr.bluetooth.support",support,32,64)||support.size()<2||support.size()%2)return false;
-            bool supported=false;
-            for(size_t i=0;i+1<support.size();i+=2)if(support[i]=="BluetoothSupport"&&support[i+1]=="1")supported=true;
-            if(!supported)return false;
+        }else if(contractRequiresBluetooth(id)){
+            if(!bluetoothHardwareSupported())return false;
             int status=-1;
             if(!number("kilby.sl2.i32.bluetooth.enum.status",status)||status<0||status>3)return false;
             out.value=status;

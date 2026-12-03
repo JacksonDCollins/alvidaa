@@ -130,7 +130,7 @@ inline bool bluetoothWorkflowContract(Contract id){
  return id==Contract::Bluetooth||id==Contract::BluetoothEnable||id==Contract::BluetoothDisable||id==Contract::BluetoothSelect||id==Contract::BluetoothDelete;
 }
 struct Snapshot {
- bool available=false,qualified=false; uint64_t revision=0,expires=0;
+ bool available=false,qualified=false,unsupported=false; uint64_t revision=0,expires=0;
  int value=0,minimum=0,maximum=0; std::vector<Choice> choices;
  std::string display; // non-secret, bounded UI text only
  std::vector<int> securityModes;

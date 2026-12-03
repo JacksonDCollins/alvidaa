@@ -1459,6 +1459,7 @@ int main(int argc,char** argv) {
     settings_qualification.inputLockWrites=true;
     settings_qualification.networkWorkflows=true;
     settings_qualification.bluetoothWorkflows=true;
+    settings_qualification.eagerCapabilityDiscovery=true;
     std::unique_ptr<NativeSettingsRpc> settings_rpc;
     std::unique_ptr<SettingsAdapter> settings_owner;
     if((!navigation_only||settings_trial)&&!plex_trial&&model_service&&settings_qualification.serializedWorkerReads){
