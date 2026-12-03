@@ -51,6 +51,8 @@ struct ModelProfile {
     std::string shadow_dir_2;
     std::string ads_cache_path;
     std::string channel_a_root;
+    std::string ld_library_path;
+    std::vector<std::string> extra_env;
 
     ModelProfile()
         : valid(false),
@@ -105,6 +107,51 @@ inline bool parse_string_array_paths(const picojson::object& obj,
         if (!is_safe_abs_path(s)) return false;
         out.push_back(s);
     }
+    return true;
+}
+
+inline bool is_safe_ld_library_path(const std::string& s) {
+    if (s.empty() || s.size() > 2048) return false;
+    size_t start = 0;
+    size_t count = 0;
+    while (start <= s.size()) {
+        size_t colon = s.find(':', start);
+        std::string part = (colon == std::string::npos) ? s.substr(start) : s.substr(start, colon - start);
+        if (!is_safe_abs_path(part, 256)) return false;
+        ++count;
+        if (count > 32) return false;
+        if (colon == std::string::npos) break;
+        start = colon + 1;
+    }
+    return count > 0;
+}
+
+inline bool is_safe_extra_env_entry(const std::string& entry, std::string& key_out) {
+    if (entry.empty() || entry.size() > 256) return false;
+    size_t eq = entry.find('=');
+    if (eq == std::string::npos || eq == 0 || eq > 64) return false;
+    std::string key = entry.substr(0, eq);
+    std::string val = entry.substr(eq + 1);
+    if (val.size() > 192) return false;
+    for (size_t i = 0; i < key.size(); ++i) {
+        char c = key[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (!ok) return false;
+    }
+    if (key[0] >= '0' && key[0] <= '9') return false;
+    // Reject loader/control env vars that must remain supervisor-controlled.
+    if (key.compare(0, 3, "LD_") == 0 || key.compare(0, 8, "ALVIDAA_") == 0 ||
+        key == "PATH" || key == "HOME" || key == "DB_HOME" || key == "IFS" ||
+        key == "ENV" || key == "BASH_ENV" || key == "SHELL" || key == "TMPDIR" ||
+        key == "GCONV_PATH" || key == "HOSTALIASES" || key == "LOCPATH" ||
+        key == "MALLOC_TRACE" || key == "NLSPATH" || key == "RESOLV_HOST_CONF") {
+        return false;
+    }
+    for (size_t i = 0; i < val.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(val[i]);
+        if (c < 0x20u || c > 0x7eu) return false;
+    }
+    key_out = key;
     return true;
 }
 
@@ -241,6 +288,53 @@ inline bool parse_model_profile_object(const picojson::object& o, ModelProfile& 
                     return false;
                 }
             }
+        }
+    }
+
+    picojson::object::const_iterator ld_it = o.find("ldLibraryPath");
+    if (ld_it != o.end()) {
+        if (!ld_it->second.is<std::string>()) {
+            err = "ldLibraryPath must be a string";
+            return false;
+        }
+        p.ld_library_path = ld_it->second.get<std::string>();
+        if (!p.ld_library_path.empty() && !is_safe_ld_library_path(p.ld_library_path)) {
+            err = "invalid ldLibraryPath";
+            return false;
+        }
+    }
+
+    picojson::object::const_iterator env_it = o.find("extraEnv");
+    if (env_it != o.end()) {
+        if (!env_it->second.is<picojson::array>()) {
+            err = "extraEnv must be an array";
+            return false;
+        }
+        const picojson::array& arr = env_it->second.get<picojson::array>();
+        if (arr.size() > 16) {
+            err = "too many extraEnv entries";
+            return false;
+        }
+        std::vector<std::string> seen_keys;
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (!arr[i].is<std::string>()) {
+                err = "extraEnv entry must be a string";
+                return false;
+            }
+            const std::string& entry = arr[i].get<std::string>();
+            std::string key;
+            if (!is_safe_extra_env_entry(entry, key)) {
+                err = "unsafe or invalid extraEnv entry";
+                return false;
+            }
+            for (size_t j = 0; j < seen_keys.size(); ++j) {
+                if (seen_keys[j] == key) {
+                    err = "duplicate extraEnv key: " + key;
+                    return false;
+                }
+            }
+            seen_keys.push_back(key);
+            p.extra_env.push_back(entry);
         }
     }
 

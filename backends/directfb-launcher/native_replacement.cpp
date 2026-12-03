@@ -1372,7 +1372,8 @@ int main(int argc,char** argv) {
     if(!queue.valid()){report("ipc-transport-failed");_exit(125);}
     if(dprintf(3,"{\"stage\":\"ipc-transport\",\"queue\":\"%s\"}\n",queue.family_name)<0)stopping=1;
     load_symbol<void(*)()>("cspOsalInitOnce")();load_symbol<void(*)()>("cspOsalInitThread")();load_symbol<void(*)()>("cspDebugInit")();
-    alignas(8) unsigned char proxy[0x1078]={},process[8]={};
+    // 0x2000-byte placement buffer gives headroom above MTK9602's 0x1078 lmq::Proxy for MTK9655 kmq::Proxy.
+    alignas(8) unsigned char proxy[0x2000]={},process[8]={};
     const std::string host("127.0.0.1"),port("12321"),name("launcher");
     queue.proxy_ctor(proxy,host,port,false);
     if(queue.proxy_init(proxy))_exit(126);

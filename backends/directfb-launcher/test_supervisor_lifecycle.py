@@ -176,9 +176,13 @@ int main(int argc, char** argv) {
         const char* q = getenv("ALVIDAA_IPC_QUEUE");
         const char* r = getenv("ALVIDAA_MODEL_RPC");
         const char* p = getenv("ALVIDAA_PROC_NAME");
-        char ebuf[256];
-        snprintf(ebuf, sizeof(ebuf), "q=%s\nr=%s\np=%s\n",
-                 q ? q : "", r ? r : "", p ? p : "");
+        const char* ld = getenv("LD_LIBRARY_PATH");
+        const char* dfb = getenv("UI_IGNORE_DFB_WAIT");
+        const char* kmq = getenv("KMQR2_UDPHOST");
+        char ebuf[1024];
+        snprintf(ebuf, sizeof(ebuf), "q=%s\nr=%s\np=%s\nld=%s\ndfb=%s\nkmq=%s\n",
+                 q ? q : "", r ? r : "", p ? p : "",
+                 ld ? ld : "", dfb ? dfb : "", kmq ? kmq : "");
         write_str(envf, ebuf);
         close(envf);
     }
@@ -605,11 +609,28 @@ class SupervisorLifecycleTests(unittest.TestCase):
         # 2) Invalid profiles are rejected cleanly with preparation-error.
         bad_dir = self.root / 'bad_profiles'
         bad_dir.mkdir(exist_ok=True)
+        valid_base = {
+            'id': 'base',
+            'ipcQueue': 'kmq',
+            'modelRpc': 'kimodelrpc',
+            'procName': 'SystemUI',
+            'startguiPath': '/opt/hisenseUI/startgui.sh',
+            'stockUiExes': ['/opt/hisenseUI/bin/SystemUI'],
+            'lowerExes': ['/usr/local/bin/systemserver'],
+            'secureExecPath': '/usr/local/bin/secure_exec',
+            'pinSecureExec': False,
+            'skipFirmwarePins': True,
+        }
         for name, payload in (
             ('bad_ipc.json', {'id': 'bad1', 'ipcQueue': 'bogus'}),
             ('bad_sha.json', {'id': 'bad2', 'secureExecSha256': 'not-a-sha'}),
             ('bad_path.json', {'id': 'bad3', 'startguiPath': 'relative/startgui.sh'}),
             ('bad_exes.json', {'id': 'bad4', 'stockUiExes': []}),
+            ('bad_ld_rel.json', dict(valid_base, id='bad5', ldLibraryPath='relative/lib:/usr/lib')),
+            ('bad_ld_empty.json', dict(valid_base, id='bad6', ldLibraryPath='/lib::/usr/lib')),
+            ('bad_env_preload.json', dict(valid_base, id='bad7', extraEnv=['LD_PRELOAD=/tmp/evil.so'])),
+            ('bad_env_alvidaa.json', dict(valid_base, id='bad8', extraEnv=['ALVIDAA_IPC_QUEUE=lmq'])),
+            ('bad_env_dup.json', dict(valid_base, id='bad9', extraEnv=['UI_IGNORE_DFB_WAIT=true', 'UI_IGNORE_DFB_WAIT=false'])),
         ):
             p = bad_dir / name
             p.write_text(json.dumps(payload), encoding='utf-8')
@@ -638,6 +659,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
         env['startgui'].write_text('#!/bin/sh\nexec ' + str(fake_sysui) + '\n', encoding='utf-8')
         env['startgui'].chmod(0o755)
 
+        custom_ld = '/usr/local/lib:/opt/hisenseUI/lib:/vendor/lib/directfb'
         staged_profile = env['dir'] / 'model-profile.json'
         staged_profile.write_text(json.dumps({
             'id': 'mtk9655-systemui',
@@ -655,6 +677,8 @@ class SupervisorLifecycleTests(unittest.TestCase):
             'skipFirmwarePins': True,
             'plexProfileSha256': '',
             'browserFirmwarePins': [],
+            'ldLibraryPath': custom_ld,
+            'extraEnv': ['UI_IGNORE_DFB_WAIT=true', 'KMQR2_UDPHOST=127.0.0.1:12321'],
         }), encoding='utf-8')
 
         sysui_proc = subprocess.Popen([str(fake_sysui)])
@@ -699,6 +723,9 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertIn('q=kmq\n', ui_env)
             self.assertIn('r=kimodelrpc\n', ui_env)
             self.assertIn('p=SystemUI\n', ui_env)
+            self.assertIn(f'ld={custom_ld}\n', ui_env)
+            self.assertIn('dfb=true\n', ui_env)
+            self.assertIn('kmq=127.0.0.1:12321\n', ui_env)
 
             env['stop_file'].write_text('stop\n', encoding='utf-8')
             out, err = sup.communicate(timeout=10)

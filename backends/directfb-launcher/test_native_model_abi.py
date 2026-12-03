@@ -440,6 +440,47 @@ int main() {
         assert(backend.invoke_calls == 1 && backend.last_args.size() == 4 && backend.last_args[2].value == "HDMI1");
     }
 
+    // 7. Complete 100U7SAU (MTK9655 / V02.09.50U.Q0311) confirmed .dynsym symbol table
+    {
+        FakeResolver r100;
+        void* p = reinterpret_cast<void*>(&dummy_fn);
+        // libcsp-kmq-r2tcp.so + libframe.so
+        r100.syms["_ZN3kmq2r23tcp5ProxyC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESA_b"] = p;
+        r100.syms["_ZN3kmq2r23tcp5Proxy10initializeEv"] = p;
+        r100.syms["_ZN3kmq2r23tcp5Proxy9getServerEv"] = p;
+        r100.syms["_ZN5frame7Process12setKmqServerEP17_kmqServer_struct"] = p;
+        // libmodel-rpc-client.so
+        r100.syms["_ZN10kimodelrpc30createRemoteModelRootInterfaceEP17_kmqServer_struct"] = p;
+        r100.syms["_ZN10kimodelrpc31destroyRemoteModelRootInterfaceEPN10kimodelapi13RootInterfaceE"] = p;
+        r100.syms["_ZN10kimodelrpc17RootInterfaceImpl13getObjectTypeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"] = p;
+        r100.syms["_ZN10kimodelrpc17RootInterfaceImpl7connectERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPN10kimodelapi8ObserverERPNS9_6AccessE"] = p;
+        r100.syms["_ZN10kimodelrpc17RootInterfaceImpl10disconnectERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPN10kimodelapi8ObserverEPNS9_6AccessE"] = p;
+        r100.syms["_ZN10kimodelrpc16AccessStringImpl8getValueERNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"] = p;
+        r100.syms["_ZN10kimodelrpc16AccessStringImpl8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"] = p;
+        r100.syms["_ZN10kimodelrpc24AccessNumericIntegerImpl8getValueEv"] = p;
+        r100.syms["_ZN10kimodelrpc24AccessNumericIntegerImpl6getMinEv"] = p;
+        r100.syms["_ZN10kimodelrpc24AccessNumericIntegerImpl6getMaxEv"] = p;
+        r100.syms["_ZN10kimodelrpc24AccessNumericIntegerImpl8setValueEi"] = p;
+        r100.syms["_ZN10kimodelrpc22AccessNumericInt64Impl8getValueEv"] = p;
+        r100.syms["_ZN10kimodelrpc22AccessVectorStringImpl7getSizeERi"] = p;
+        r100.syms["_ZN10kimodelrpc22AccessVectorStringImpl9getVectorERSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS7_EE"] = p;
+        r100.syms["_ZN10kimodelrpc30AccessVectorNumericIntegerImpl7getSizeERi"] = p;
+        r100.syms["_ZN10kimodelrpc30AccessVectorNumericIntegerImpl9getVectorERSt6vectorIiSaIiEE"] = p;
+        r100.syms["_ZN10kimodelrpc16AccessActionImpl6invokeERjRKSt6vectorIN10kimodelapi8ArgumentESaIS4_EE"] = p;
+        r100.syms["_ZTIN10kimodelapi8ObserverE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::Observer)));
+        r100.syms["_ZTIN10kimodelapi14ObserverStringE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::ObserverString)));
+        r100.syms["_ZTIN10kimodelapi14ObserverActionE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::ObserverAction)));
+
+        QueueSymbols q100 = resolve_queue(&FakeResolver::resolve, &r100);
+        assert(q100.valid() && q100.family == QueueFamily::Kmq);
+        ModelSymbols m100 = resolve_model(&FakeResolver::resolve, &r100);
+        assert(m100.valid_core() && m100.family == Family::KiModelRpc);
+        assert(m100.set_string && m100.get_min && m100.get_max && m100.set_int);
+        assert(m100.get_int64 && m100.get_vstr_size && m100.get_vstr_vector);
+        assert(m100.get_vint_size && m100.get_vint_vector);
+        assert(m100.rtti_observer && m100.rtti_observer_string && m100.rtti_observer_action);
+    }
+
     return 0;
 }
 '''

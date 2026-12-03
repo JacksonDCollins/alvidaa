@@ -67,7 +67,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Standalone C++ supervisor & reversible boot-time install | Implemented, ARMv7 cross-compiled & offline-tested ([finding 149](../models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)); live 55A7KAU staging & cold-boot verification pending |
 | Native TV settings parity, runtime capability probing & stock Settings escape hatch | Implemented, ARMv7 cross-compiled, host-tested & read-only RPC-verified on 55A7KAU; live mutating writes & physical Home-key return pending |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
-| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` / `mtk9618-systemui` provisional pending live `nm -D` & hardware validation) |
+| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` 24/24 `kmq`/`kimodelrpc` symbols + `startgui.sh`/env confirmed on 100U7SAU `V02.09.50U.Q0311`, live run pending) |
 
 Related research included in this PR:
 
@@ -135,10 +135,10 @@ hardware-only validation:
      `alvidaa-supervisor` + reversible boot-time install (including forced
      fallback drill and cold boot), mutating native settings writes, and
      physical Home-key return from stock Settings (see [TODO.md](../../TODO.md)).
-   - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** Confirm
-     provisional `kmq`/`kimodelrpc` mangled symbols via `nm -D` on live
-     MTK9655/MTK9618 libraries and verify `/APPS/alvidaa/directfb` staging +
-     `SystemUI` takeover on hardware.
+   - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** All 24
+     `kmq`/`kimodelrpc` symbols + `startgui.sh`/env/groups are confirmed against
+     100U7SAU `V02.09.50U.Q0311` ELF `.dynsym`; live `/APPS/alvidaa/directfb`
+     staging + `SystemUI` takeover on hardware remains to be tested.
    - **Retire legacy on-TV Node (`phoenix`) supervisor scripts** once Group 3
      is hardware-verified and trials migrate to `alvidaa-supervisor`.
 

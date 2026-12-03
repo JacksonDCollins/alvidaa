@@ -71,7 +71,7 @@
     {
       "id": "mtk9655-systemui",
       "status": "provisional",
-      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311 findings; kmq/kimodelrpc symbols provisional)",
+      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311: all 24 kmq/kimodelrpc symbols + startgui.sh/env/groups confirmed; live run pending)",
       "soc": "MTK9655",
       "installDir": "/APPS/alvidaa/directfb",
       "ipcQueue": "kmq",
@@ -99,6 +99,11 @@
       "plexProfileSha256": "",
       "browserFirmwarePins": [],
       "hotkeyConfigPath": "/usr/local/etc/apm/application-config.ini",
+      "ldLibraryPath": "/usr/local/lib:/opt/hisenseUI/lib:/basic/lib:/mnt/vendor/linux_rootfs/tvs_rootfs/usr/lib:/opt/mmlib:/lib:/basic:/vendor/lib:/3rd/playreadypk:/vendor/lib/appipc:/vendor/lib/utopia:/vendor/lib/utopia/mi_ipc_client:/vendor/lib/directfb:/3rd/widevine_eme:/mslib:/mslib/utopia:/std_lib/lib:/tvservice/conflictlib:/system/lib:/opt/libs:/opt/cobalt/lib",
+      "extraEnv": [
+        "UI_IGNORE_DFB_WAIT=true",
+        "KMQR2_UDPHOST=127.0.0.1:12321"
+      ],
       "appPaths": {
         "catalogPath": "/APPS/hisenseUI_applications/UI/launcher/AllAppsData",
         "configIndexPath": "/APPS/hisenseUI_shared_data/appconfig/appconfig_index.json",

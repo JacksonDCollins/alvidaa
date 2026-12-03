@@ -109,27 +109,29 @@ Implemented offline across `native_model_abi.hpp`, `models.json`, `supervisor/mo
 `tv-runner/alvidaa-directfb-boot.sh`, and `tv-runner/install-standalone.py`:
 
 - **Dual IPC/RPC runtime ABI (`native_model_abi.hpp`):** Dynamically resolves either
-  `liblmq.so` / `liblomodelrpc.so` (`MTK9602` / `hisenseUI`) or `libkmq.so` /
-  `libkimodelrpc.so` (`MTK9655` / `SystemUI`, per live 100U7SAU `V02.09.50U.Q0311`
-  findings in Discussion #103), selectable via `ALVIDAA_IPC_QUEUE` / `ALVIDAA_MODEL_RPC`
-  (`auto`, `lmq`/`kmq`, `lomodelrpc`/`kimodelrpc`). Also discovers supplementary graphics
-  device GIDs dynamically from `/dev/mali*`, `/dev/dri/*`, `/dev/fb*`, `/dev/fusion*`,
-  and `/dev/ump` instead of hardcoding `3010`/`3013`/`3016`.
+  `libcsp-lmq-r2tcp.so` / `lomodelrpc` (`MTK9602` / `hisenseUI`) or `libcsp-kmq-r2tcp.so` /
+  `kimodelrpc` (`MTK9655` / `SystemUI`, all 24 mangled symbols confirmed verbatim against
+  live 100U7SAU `V02.09.50U.Q0311` ELF `.dynsym` dumps in Discussion #103), selectable
+  via `ALVIDAA_IPC_QUEUE` / `ALVIDAA_MODEL_RPC` (`auto`, `lmq`/`kmq`,
+  `lomodelrpc`/`kimodelrpc`). Also discovers supplementary graphics device GIDs
+  dynamically from `/dev/fusion0`, `/dev/fb0`, and `/dev/mali0` instead of hardcoding
+  `3010`/`3013`/`3016`.
 - **Multi-model registry (`models.json`):** Stores per-profile `installDir`,
   `ipcQueue`, `modelRpc`, `procName`, `stockUiExes`, `lowerExes`, UIDs/GIDs,
-  `secure_exec` SHA-256 pinning, browser firmware pins, hotkey config path, and app
-  paths. Ships `mtk9602-hisenseui` (verified) plus provisional `mtk9655-systemui`
-  (`/APPS/alvidaa/directfb`, `SystemUI`, `kmq`/`kimodelrpc`) and `mtk9618-systemui`
+  `secure_exec` SHA-256 pinning, browser firmware pins, hotkey config path, optional
+  validated `ldLibraryPath` + `extraEnv` (with denylist rejecting `LD_*`/`ALVIDAA_*`),
+  and app paths. Ships `mtk9602-hisenseui` (verified) plus provisional `mtk9655-systemui`
+  (`/APPS/alvidaa/directfb`, `SystemUI`, `kmq`/`kimodelrpc`, 100U7SAU `LD_LIBRARY_PATH`
+  + `UI_IGNORE_DFB_WAIT=true` + `KMQR2_UDPHOST=127.0.0.1:12321`) and `mtk9618-systemui`
   (`auto`/`auto`).
 - **Supervisor & installer wiring:** `alvidaa-supervisor --profile` loads and validates
   a staged `model-profile.json` (or `models.json --profile-id`), propagates
-  `ALVIDAA_IPC_QUEUE`/`ALVIDAA_MODEL_RPC`/`ALVIDAA_PROC_NAME` to the UID-311 UI child,
-  and `install-standalone.py --model-profile` defaults `--install-dir` from the profile,
-  stages `model-profile.json`, renders the boot hook fragment for the chosen `installDir`,
-  and enforces `/APPS` recursive-delete guards.
-- **Remaining (hardware-only):** Confirm provisional `kmq`/`kimodelrpc` mangled symbol
-  names against a live `nm -D` dump from MTK9655 (`libkmq.so` / `libkimodelrpc.so`) and
-  validate on MTK9655 or MTK9618 hardware before promoting Lane 4 as the rooted default.
+  `ALVIDAA_IPC_QUEUE`/`ALVIDAA_MODEL_RPC`/`ALVIDAA_PROC_NAME`, `LD_LIBRARY_PATH`, and
+  validated `extraEnv` to the UID-311 UI child, and `install-standalone.py --model-profile`
+  defaults `--install-dir` from the profile, stages `model-profile.json`, renders the boot
+  hook fragment for the chosen `installDir`, and enforces `/APPS` recursive-delete guards.
+- **Remaining (hardware-only):** Live hardware execution on MTK9655 (100U7SAU) or
+  MTK9618 (`SystemUI`) before promoting Lane 4 as the rooted default.
 
 ## Native TV settings parity (2026-12-03)
 

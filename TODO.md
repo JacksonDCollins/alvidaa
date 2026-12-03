@@ -163,9 +163,10 @@ without a device observation stays labelled as a claim.
         and add dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` runtime ABI +
         dynamic graphics device group discovery (`native_model_abi.hpp`).
       - [ ] Live second-SoC hardware validation (MTK9655 / MTK9618 `SystemUI`):
-        confirm provisional `kmq`/`kimodelrpc` mangled symbols via `nm -D` on
-        live libraries and verify `/APPS/alvidaa/directfb` staging, `SystemUI`
-        takeover, and runtime settings capability probing on hardware.
+        all 24 `kmq`/`kimodelrpc` symbols + `startgui.sh`/env/groups are now
+        confirmed from 100U7SAU `V02.09.50U.Q0311` ELF `.dynsym`; verify live
+        `/APPS/alvidaa/directfb` staging, `SystemUI` takeover, and runtime
+        settings capability probing on hardware.
       - [x] Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
         Lane 3 (`tools/launcher-host/native-alvidaa.js` + `native-alvidaa.test.cjs`).
       - [ ] Retire legacy on-TV Node (`phoenix`) supervisor scripts once Group 3

@@ -118,6 +118,8 @@ struct CliOptions {
     std::string ipc_queue;
     std::string model_rpc;
     std::string proc_name;
+    std::string ld_library_path;
+    std::vector<std::string> extra_env;
     uint64_t stock_return_grace_ms;
     bool gpu_finish;
     GuardConfig guard;
@@ -274,6 +276,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         opt.ipc_queue = prof.ipc_queue;
         opt.model_rpc = prof.model_rpc;
         opt.proc_name = prof.proc_name;
+        opt.ld_library_path = prof.ld_library_path;
+        opt.extra_env = prof.extra_env;
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -845,8 +849,14 @@ int run_supervisor(const CliOptions& opt) {
 
             std::vector<std::string> env_strs;
             env_strs.push_back("PATH=/usr/local/bin:/usr/sbin:/usr/bin:/basic/bin:/sbin:/bin");
-            env_strs.push_back("LD_LIBRARY_PATH=/lib:/usr/local/lib:/basic/lib:/vendor/lib/directfb:/mslib:/vendor/lib");
+            const std::string ld_path = opt.ld_library_path.empty()
+                ? std::string("/lib:/usr/local/lib:/basic/lib:/vendor/lib/directfb:/mslib:/vendor/lib")
+                : opt.ld_library_path;
+            env_strs.push_back("LD_LIBRARY_PATH=" + ld_path);
             env_strs.push_back("DB_HOME=/var/tvservice");
+            for (size_t i = 0; i < opt.extra_env.size(); ++i) {
+                env_strs.push_back(opt.extra_env[i]);
+            }
             if (!opt.ipc_queue.empty() && opt.ipc_queue != "auto") {
                 env_strs.push_back("ALVIDAA_IPC_QUEUE=" + opt.ipc_queue);
             }
