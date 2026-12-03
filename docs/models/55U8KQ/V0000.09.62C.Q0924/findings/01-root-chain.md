@@ -150,6 +150,7 @@ separate, and `/APPS/shell` contains exactly `/bin/bash`.
 ## Against the 55U61KEVS record
 
 Unchanged: the command ids, the socket group, the `postinst` capabilities,
-port 8008, and the order of the steps. Different: the timings (see
+port 8008, and the order of the steps. Different: the timings and the install
+reply (this unit timed out; that record's marker shows `install=[91:0]`; see
 [02](02-boot-persistence.md)), how the pages were opened (see
 [03](03-pages-and-runtime.md)), and the toolchain used for the binaries.

@@ -47,7 +47,8 @@ order. They are the same four the 55U61KEVS guide lists.
 The first three are the
 [55U61KEVS chain](../../55U61KEVS/V0000.09.62C.Q0924/findings/01-root-chain.md);
 the fourth is its persistence. Nothing differed on this unit apart from
-timings and the notes in the findings.
+timings, the install reply (this unit timed out; the 55U61KEVS marker shows
+`install=[91:0]`), and the notes in the findings.
 
 ## What was measured
 

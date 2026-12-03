@@ -17,7 +17,7 @@ changes in place.
 | Extract leftovers | `/APPS/pkgs/APPS/.re_sshd/` | one `authorized_keys` file stays after the `postinst` moves the binaries out |
 | Shell whitelist | `/APPS/shell` | contains `/bin/bash` |
 | ptmx nodes | `/dev/ptmx`, `/dev/pts/ptmx` | mode `666`; the stock modes were not recorded on this unit |
-| Firewall | `FIREWALL_IN_EULAON` | one `ACCEPT` for tcp/8008, first in the chain |
+| Firewall | `FIREWALL_IN_EULAON` | one IPv4 `ACCEPT` for tcp/8008 at the top of the captured prefix; the listing was cut off, and the IPv6 listener has no recorded `ip6tables` result |
 
 ## Runtime notes
 
@@ -39,7 +39,9 @@ Details and the firewall listing are in
 The service re-arms at every boot by itself. Without a reboot, send
 uninstall (83) and then install (82) for the staged package from a page in
 the TV browser, as the install did; the `postinst` stops the old daemon,
-starts a new one, and replaces its own firewall rule. Either page can be
+starts a new one, and removes its own firewall rule before adding it. That
+is installer behavior; the captured listing does not show whether a later
+rule for 8008 exists. Either page can be
 opened by an already-paired Home Assistant
 ([findings/03](findings/03-pages-and-runtime.md)).
 
@@ -72,6 +74,7 @@ ends the SSH session.
    install changed them. The 55U61KEVS teardown for this build restores
    `/dev/ptmx` to `660` and `/dev/pts/ptmx` to `000`.
 6. **Remove `/APPS/.re_sshd/`** and stop the daemon. The SSH session ends.
-7. **Reboot** with `/sbin/reboot`. Afterwards port 8008 should be closed, the
-   service list should have four entries, and `re.installer` should be gone
-   from the package database.
+7. **Reboot** with `/sbin/reboot`. Afterwards the service list should have
+   four entries and `re.installer` should be gone from the package database.
+   The install's IPv4 rule for tcp/8008 should be gone. Closure of the port,
+   including the IPv6 listener, was not checked on this unit.
