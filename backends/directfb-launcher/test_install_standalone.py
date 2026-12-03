@@ -91,6 +91,7 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assets_dir.mkdir()
         (self.assets_dir / 'catalog.json').write_text('{"apps":[],"inputs":[]}\n', encoding='utf-8')
         (self.assets_dir / 'font.ttf').write_bytes(b'mock-font-bytes')
+        (self.assets_dir / 'image-asset').write_bytes(b'\x7fELF-host-converter')
 
     def tearDown(self) -> None:
         self.td.cleanup()
@@ -155,6 +156,9 @@ class InstallStandaloneTests(unittest.TestCase):
         plan = json.loads(p.stdout)
         self.assertTrue(plan['neverTouchVerified'])
         self.assertEqual(plan['hookType'], 'shell')
+        planned_paths = {f['tvPath'] for f in plan['files']}
+        self.assertNotIn('/var/local/alvidaa/directfb/assets/image-asset', planned_paths)
+        self.assertIn('/var/local/alvidaa/directfb/assets/font.ttf', planned_paths)
 
         # 2) Install
         inst = subprocess.run(common + ['install', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)

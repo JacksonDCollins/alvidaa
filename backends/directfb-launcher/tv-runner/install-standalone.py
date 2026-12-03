@@ -160,6 +160,9 @@ def collect_assets(assets_dir: Path) -> list[dict]:
             raise SystemExit(f'Symlink refused in assets tree: {p}')
         if p.is_file():
             rel = p.relative_to(assets_dir).as_posix()
+            # Host-side build converter emitted by fmtv/assets.cjs; unused on TV by Group 3 standalone UI.
+            if rel == 'image-asset':
+                continue
             entries.append({
                 'rel': rel,
                 'src': p,
