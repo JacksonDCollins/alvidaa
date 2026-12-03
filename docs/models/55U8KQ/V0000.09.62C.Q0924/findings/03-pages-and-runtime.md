@@ -57,15 +57,15 @@ report lists the same gaps for this build.
 Inbound TCP passes through the vendor chain `FIREWALL_IN_EULAON`. Its first
 rules accept loopback, a packet mark, ICMP, and ports 8090 and 36669; then
 follow `DROP` rules for debug ports (22, 23, 4444, 4445, 9100, 9222 and 9227
-were listed before the output was cut). No other rule in the filter table
-mentions port 8008, so the port is closed by default and opens with one
-`ACCEPT` placed at the top of the chain. That is the rule the teardown
-removes.
+were listed before the output was cut). The install adds one IPv4 `ACCEPT`
+for tcp/8008 at the top of that chain, and that is the rule the teardown
+removes. The listing was cut off before the chain policy, so the stock
+default and any later rule for 8008 were not recorded. The IPv6 listener on
+port 8008 has no recorded `ip6tables` result.
 
-## The host name carries a MAC address (verified)
+## The host name identifies the unit (verified)
 
-The kernel's host name is `SmartTV-` followed by twelve hex digits, which are
-the TV's wired network interface address. It appears in `uname -a`,
+The kernel's host name is `SmartTV-` followed by twelve hex digits. It appears in `uname -a`,
 `/proc/version`, and the root prompt, so those outputs identify the unit.
 Redact them before posting a log. The repository's identifier check looks
 for colon-separated addresses and does not catch this form.

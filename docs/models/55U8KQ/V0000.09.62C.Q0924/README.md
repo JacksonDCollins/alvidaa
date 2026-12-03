@@ -57,7 +57,8 @@ is recorded in the linked finding.
 | Claim | Evidence | Source |
 | --- | --- | --- |
 | Fingerprint: `55E86GEVS`, serial type `55E8GE`, `V0000.09.62C.Q0924`, MTK9618, `EU_A`, `UKR`, VIDAA `U09.62` | verified | browser user agent and `Hisense_GetDeviceInfo` reply; `/APPS/ModelInfo.ini`, `critical.ini`, `/OAD/AppUpgradeSwitch.json` over root SSH |
-| Kernel `5.4.302` aarch64 with a 32-bit ARM hard-float userland | verified | `uname -a`; static ARMv7 EABI5 hard-float binaries run |
+| Kernel `5.4.302` aarch64 | verified | `uname -a` |
+| Static ARMv7 EABI5 hard-float binaries run; an aarch64 build was not tried | verified | dropbear, dropbearkey, and BusyBox |
 | Fetcher `fetchFile` write as uid 314 | verified | page server saw both fetches succeed; both files then found on the TV, owner uid 314 |
 | superwatch ids: install 82, uninstall 83 | verified | bogus-path install answered `-1`, uninstall answered `0`; reply bytes captured |
 | Socket reachable from uid 314 | verified | socket `root:superwatch` `0660`; the service runtime's groups include 616 |

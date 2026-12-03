@@ -14,7 +14,7 @@ owner's report.
 | VIDAA `U09.62` | verified — `vowOS.tvinfo.getOSVersion()` | [01](findings/01-root-chain.md) |
 | SoC MTK9618; kernel `5.4.302`, aarch64 | verified — `chipsetName`, `SocModel`, `ChipVersion`; `uname -a` | [01](findings/01-root-chain.md) |
 | Region `EU_A`, country `UKR` | verified — `region` in the device-info reply; `CountryStrAcr = UKR`; `country: UKR` in the update switch | [01](findings/01-root-chain.md), [04](findings/04-ota-and-resolver.md) |
-| 32-bit ARM hard-float userland | verified — static ARMv7 EABI5 hard-float dropbear, dropbearkey and BusyBox execute | [01](findings/01-root-chain.md) |
+| Static ARMv7 EABI5 hard-float binaries run; an aarch64 build was not tried | verified — dropbear, dropbearkey and BusyBox execute | [01](findings/01-root-chain.md) |
 | `transport_protocol` | untested — not read on this unit | — |
 
 ## Chain
@@ -57,8 +57,8 @@ owner's report.
 | Stock tool gaps and session PATH | verified — directory listing of the four PATH directories | [03](findings/03-pages-and-runtime.md) |
 | `iptables` lives in `/usr/local/bin` | verified — found there; absent from the session PATH | [03](findings/03-pages-and-runtime.md) |
 | Mounts: root read-only, `/var/local` `noexec`, `/APPS` writable | verified — `mount` | [03](findings/03-pages-and-runtime.md) |
-| Vendor firewall chain has no rule for 8008 | verified — `iptables -S FIREWALL_IN_EULAON`, first 14 lines; filter table searched for 8008 | [03](findings/03-pages-and-runtime.md) |
-| Host name embeds the wired interface address | verified — `uname -a` output (redacted here) | [03](findings/03-pages-and-runtime.md) |
+| One IPv4 `ACCEPT` for tcp/8008 at the top of `FIREWALL_IN_EULAON` | verified — the install's rule. The `iptables` listing was cut off before the chain policy; stock default-deny and IPv6 filter coverage were not recorded | [03](findings/03-pages-and-runtime.md) |
+| Kernel hostname is `SmartTV-` followed by twelve hex digits | verified — `uname -a`, `/proc/version`, and the root prompt (redacted here) | [03](findings/03-pages-and-runtime.md) |
 | Stock launcher `app.js` matches the 55U61KEVS pin | verified — 323,596 B, `0640`, md5 `8b1c61935b182beb9f476ee9d00e54f5` | [03](findings/03-pages-and-runtime.md) |
 | Native-Home adapters work on this unit | hypothesis — the stock file matches the pin; nothing was installed | [03](findings/03-pages-and-runtime.md) |
 

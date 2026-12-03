@@ -29,7 +29,8 @@ role of that host was not investigated here.
 By the last two rows, lookups for `vidaahub.com` are meant to go through DNS
 over HTTPS to Google rather than through the network's resolver. That is the
 setting the 65U6KE report inferred from its traffic. A block that only
-answers at the LAN resolver can be bypassed for exactly these domains.
+answers at the LAN resolver may not cover these domains; no query was
+captured on this unit.
 
 ## The system resolver follows DHCP here (verified)
 
@@ -38,8 +39,8 @@ the LAN resolver, with one IPv6 address beside it. There is no
 `resolv.conf.head`. This differs from the 50A51HUV notes, where the file
 hardcodes a public resolver. By this file, a plain DNS block on the router is
 reached without redirecting port 53, for processes that use the system
-resolver; no query was captured to confirm it. The DoH rows above are the
-exception by design.
+resolver; no query was captured to confirm it. Whether the DoH rows above
+are used on this unit was not measured.
 
 ## What the owner did on the router (configuration verified, effect untested)
 

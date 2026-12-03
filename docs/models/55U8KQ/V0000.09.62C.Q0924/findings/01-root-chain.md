@@ -18,7 +18,7 @@ The fingerprint was read from probe pages on 2026-11-28; the root run was on
 | SoC | MTK9618 | `Hisense_GetDeviceInfo` `chipsetName`; `/APPS/ModelInfo.ini` `SocModel`; `critical.ini` `ChipVersion` |
 | Region, country | `EU_A`, `UKR` | `Hisense_GetDeviceInfo` `region`; `critical.ini` `CountryStrAcr`; `/OAD/AppUpgradeSwitch.json` `country` |
 | Kernel | `Linux 5.4.302 #1 SMP PREEMPT Thu Sep 24 00:29:46 CST 2026 aarch64` | `uname -a` over root SSH |
-| Userland | 32-bit ARM, hard-float | static ARMv7 EABI5 hard-float binaries (dropbear, dropbearkey, BusyBox) run; an aarch64 build was not tried |
+| Binaries that ran | static ARMv7 EABI5 hard-float | dropbear, dropbearkey, and BusyBox run; an aarch64 build was not tried |
 | Browser | Chromium 111, `Chrome/111.0.0.0 Odin/111.5563.5.1`, aarch64 user agent | TV browser, 2026-11-28 |
 | `transport_protocol` | not read on this unit | — |
 

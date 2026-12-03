@@ -28,8 +28,8 @@ changes in place.
 - `iptables` is `/usr/local/bin/iptables`, not on the session PATH.
 - `/var/local` is mounted `noexec`; the root filesystem is read-only squashfs.
 - `/sbin/reboot` reboots. BusyBox's `reboot` applet does nothing.
-- The host name embeds the TV's wired interface address, so `uname -a` and
-  the root prompt identify the unit. Redact them before posting.
+- The kernel hostname is `SmartTV-` followed by twelve hex digits, so
+  `uname -a` and the root prompt identify the unit. Redact them before posting.
 
 Details and the firewall listing are in
 [findings/03](findings/03-pages-and-runtime.md).
