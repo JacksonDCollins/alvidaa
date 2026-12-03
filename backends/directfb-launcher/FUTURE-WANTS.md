@@ -90,16 +90,17 @@ apps grid, running on the TV, with startup time, memory and frame time
 measured. Decide after that. Do it after the current UI bugs are closed; the
 logic underneath is the same either way.
 
-## Compressed on-disk assets (~47.4 MiB -> <8 MiB on `/var/local`) (2026-12-02)
+## Compressed on-disk assets (~47.4 MiB -> <8 MiB on `/var/local`) (2026-12-02; implemented 2026-12-03)
 
-`install-standalone.py plan` currently stages ~47.4 MiB on `/var/local`,
-dominated by pre-expanded raw `.rgba` wallpaper (`1920x1080x4` ~= 8.3 MiB) and
-icon rasters. On 337 MiB `/var/local` partitions (where YouTube's cache alone
-takes ~21 MiB), keeping a 32 MiB free-space reserve gets tight quickly.
+Implemented via `FRA2` zlib-compressed `.rgba` rasters (`fmtv/image/main.go --compress`,
+bounded `uncompress()` in `fmtv/raster.c`, `alvidaa/assets.cjs`, and skipping host-only
+`image-asset` in `install-standalone.py`). Decoding happens directly into `fmtv`'s bounded
+LRU image cache on load without unpacking everything into `/dev/shm`.
 
-Target: store static backdrops and device/door art as compressed PNG/JPEG on
-flash and decode on load (or into `/dev/shm` tmpfs) so persistent flash usage
-drops under ~8 MiB.
+- All `.rgba` assets combined (both 1080p gallery backdrops, all 16 studio hardware/door
+  PNGs, and legacy SVGs) measure **2.47 MiB** on disk.
+- Standard `install-standalone.py plan` footprint (excluding the optional 16.4 MiB CJK
+  font) drops to **5.97 MiB** total on `/var/local`.
 
 ## Model-profile abstraction & second SoC/engine validation (MTK9618 / MTK9655) (2026-12-02)
 
@@ -115,26 +116,44 @@ Target: factor build/model constants into a `models.json`-style profile and
 validate whether DirectFB/Fusion/Mali contracts transfer to MTK9618 or MTK9655
 before promoting Lane 4 as the default rooted launcher.
 
-## Temporary stock TV Settings escape hatch (2026-12-02)
+## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 
 Because `hisenseUI` is stopped, Network/Wi-Fi, Bluetooth, Channel tuning,
 Parental/PIN, System/Language, Dolby Atmos, and `hisenseUI`-hosted apps are
-unavailable or read-only natively. Adding a supervisor-mediated *"Open stock TV
-Settings (temporary)"* action (restore `hisenseUI` on demand, return to Lane 4
-when done or on next Home/stop) makes daily driving practical without SSH.
+unavailable or read-only natively.
 
-## Lane 3 (`native-alvidaa.js`) UI & preference parity (2026-12-02)
+Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
+`supervisor/supervisor_main.cpp`:
 
-`alvidaa/shell.cpp` forked from `native-alvidaa.js` commit `28e771c8`.
-`alvidaa_clock_12h` and OLED burn-in-safe drifting idle clock have landed;
-remaining items to bring Lane 4 to full feature parity with Lane 3:
+- Appends **"Open stock TV Settings (temporary)"** as row 9 of `TV settings`
+  (preserving native categories `0..8`), gated behind physical-gesture, owned
+  Drawing, and settings-quiescence barriers (`Action::Settings`, `"stock-settings"`).
+- `alvidaa-ui` emits `{"stage":"stock-settings-request"}` on FD 3 and exits cleanly;
+  `alvidaa-supervisor` unmounts the `startgui.sh` override, restores stock `hisenseUI`
+  without writing a `fallback.json` boot-loop marker, and disarms its watchdog while
+  stock UI owns the TV.
+- While stock `hisenseUI` is active, `alvidaa-supervisor` watches read-only (never
+  `EVIOCGRAB`) for physical `KEY_HOME`/`KEY_HOMEPAGE` (after a 1.5s grace period),
+  `--return-file`, or `SIGUSR1` to re-takeover Lane 4, or exits cleanly on stop-file/signal.
+- Verified via offline unit and end-to-end lifecycle tests (`test_native_parity.py`,
+  `test_supervisor_lifecycle.py`) and ARMv7 cross-build + ephemeral live TV boot smoke
+  test; physical-remote navigation + Home-key return on-TV remains to be confirmed in person.
 
+## Lane 3 (`native-alvidaa.js`) UI & preference parity (2026-12-02; UI parity implemented 2026-12-03)
+
+`alvidaa/shell.cpp` forked from `native-alvidaa.js` commit `28e771c8`. Implemented:
+
+- `alvidaa_clock_12h` and OLED burn-in-safe drifting idle clock.
 - Curated gallery backdrops (`Nordic Fjord`, `Obsidian Waves`, `Minimal Dark`)
-  plus in-UI `alvidaa_wallpaper` switcher.
+  plus in-UI `alvidaa_wallpaper` switcher with bottom-weighted vignette.
 - 16 studio hardware & door PNGs (`tools/launcher-host/input-art/png/*`)
-  replacing the older 8 monochrome SVGs.
-- Input management preferences: `alvidaa_hidden_inputs`, `alvidaa_input_order`,
-  and explicit default boot input (`alvidaa_boot_input`).
+  rendered full-color on Dock and Shortcuts cards.
+- Input management preferences: `alvidaa_hidden_inputs` (with keep-at-least-one
+  guard), `alvidaa_input_order` (with `SettingsInputOrder` reorder subpage),
+  and explicit default boot input (`alvidaa_boot_input`, with `BOOT` badge and
+  3s cancellable boot auto-switch).
+
+Remaining:
+
 - Retire legacy on-TV Node (`phoenix`) supervisor scripts (`takeover.cjs`,
-  `native_service.cjs`, etc.) once Group 3 (`alvidaa-supervisor`) is
-  hardware-verified on 55A7KAU and trials migrate over.
+  `native_service.cjs`, etc.) once trial harnesses migrate to `alvidaa-supervisor`.

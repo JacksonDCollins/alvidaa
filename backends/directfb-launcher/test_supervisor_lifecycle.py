@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import os
 import signal
+import struct
 import subprocess
 import tempfile
 import time
@@ -112,6 +113,30 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "crash") == 0) {
         usleep(120000);
         return 139;
+    }
+
+    if (strcmp(mode, "stock_settings") == 0) {
+        int runs = openat(10, "ui_runs", O_WRONLY | O_CREAT | O_APPEND, 0600);
+        if (runs >= 0) {
+            write_str(runs, "run\n");
+            close(runs);
+        }
+        while (!stop) {
+            int trig = openat(10, "trigger_handoff", O_RDONLY);
+            if (trig >= 0) {
+                close(trig);
+                unlinkat(10, "trigger_handoff", 0);
+                write_str(3, "{\"stage\":\"stock-settings-request\",\"generation\":1}\n");
+                return 0;
+            }
+            struct pollfd pf = {4, POLLIN, 0};
+            int pr = poll(&pf, 1, 50);
+            if (pr > 0) {
+                char b[64];
+                if (read(4, b, sizeof(b)) <= 0) break;
+            }
+        }
+        return 0;
     }
 
     // In happy mode, exercise FD 3 -> broker -> FD 6 round trip once.
@@ -462,6 +487,86 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertFalse(env['sim_mount'].exists(), 'watchdog did not unmount override')
             self.assertEqual(find_pids_for_exe(self.mock_ui), [], 'watchdog did not stop orphaned UI')
             self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1, 'watchdog did not restore stock')
+        finally:
+            stock.poll()
+            self._kill_all_stock()
+
+    def test_06_stock_settings_handoff_home_key_return_and_stop(self) -> None:
+        env = self._make_env('t06')
+        (env['state'] / 'mock_mode').write_text('stock_settings\n', encoding='utf-8')
+        ev_fifo = env['runtime'] / 'ev.fifo'
+        os.mkfifo(ev_fifo, 0o600)
+        runs_file = env['state'] / 'ui_runs'
+        trigger_file = env['state'] / 'trigger_handoff'
+        stock = self._spawn_stock()
+        try:
+            sup = subprocess.Popen(
+                self._base_args(env) + [
+                    '--run',
+                    '--first-frame-timeout-ms', '5000',
+                    '--test-input-event', str(ev_fifo),
+                    '--stock-return-grace-ms', '0',
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            # 1. Initial takeover reaches first-frame (run #1).
+            for _ in range(100):
+                if runs_file.exists() and len(runs_file.read_text(encoding='utf-8').splitlines()) >= 1:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(runs_file.exists())
+            self.assertEqual(len(runs_file.read_text(encoding='utf-8').splitlines()), 1)
+            self.assertTrue(env['sim_mount'].exists())
+
+            # 2. Request temporary stock TV Settings handoff -> stock restored, no fallback marker.
+            trigger_file.write_text('go\n', encoding='utf-8')
+            wfd = -1
+            for _ in range(120):
+                if not env['sim_mount'].exists() and len(find_pids_for_exe(self.fake_stock)) == 1:
+                    try:
+                        wfd = os.open(str(ev_fifo), os.O_WRONLY | os.O_NONBLOCK)
+                        break
+                    except OSError:
+                        pass
+                time.sleep(0.05)
+            self.assertGreaterEqual(wfd, 0, 'supervisor did not enter stock-settings-active watcher')
+            self.assertFalse((env['boot_state'] / 'fallback.json').exists())
+
+            # 3. Send KEY_HOME (EV_KEY=1, code=102, value=1) -> supervisor returns to Lane 4 (run #2).
+            try:
+                os.write(wfd, struct.pack('llHHi', 0, 0, 1, 102, 1))
+            finally:
+                os.close(wfd)
+
+            for _ in range(120):
+                if len(runs_file.read_text(encoding='utf-8').splitlines()) >= 2:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(runs_file.read_text(encoding='utf-8').splitlines()), 2,
+                             'supervisor did not re-takeover after KEY_HOME')
+            self.assertTrue(env['sim_mount'].exists())
+            self.assertEqual(find_pids_for_exe(self.fake_stock), [])
+
+            # 4. Handoff a second time, then touch stop-file while stock TV Settings is active -> clean exit 0.
+            trigger_file.write_text('go\n', encoding='utf-8')
+            for _ in range(120):
+                if not env['sim_mount'].exists() and len(find_pids_for_exe(self.fake_stock)) == 1:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
+
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'stop during stock settings failed: out={out} err={err}')
+            self.assertIn('stock-settings-handoff', out)
+            self.assertIn('stock-settings-active', out)
+            self.assertIn('"trigger":"home-key"', out)
+            self.assertIn('stop-during-stock-settings', out)
+            self.assertFalse((env['boot_state'] / 'fallback.json').exists())
+            self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
         finally:
             stock.poll()
             self._kill_all_stock()

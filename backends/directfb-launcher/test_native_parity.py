@@ -530,6 +530,75 @@ int main(int argc, char** argv) {
         close(afd); close(sfd);
     }
 
+    // 7. Temporary stock TV Settings escape hatch row in TVSettings Categories.
+    {
+        const std::string sdir = state_root + "/stock-settings";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+
+        struct Ctx {
+            std::string spoken, actionId;
+            Action actionKind = Launch;
+            bool actionPhysical = false;
+            bool allow = false;
+            int calls = 0;
+        } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& text) { static_cast<Ctx*>(p)->spoken = text; };
+        hooks.action = [](void* p, Action what, const std::string& id, bool physical) {
+            auto* c = static_cast<Ctx*>(p);
+            c->actionKind = what;
+            c->actionId = id;
+            c->actionPhysical = physical;
+            ++c->calls;
+            return c->allow;
+        };
+
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        {
+            Shell ui(afd, sfd, hooks);
+            ui.resume(now, wall);
+            assert(ui.catalog(R"({"apps":[],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":true}]})"));
+
+            // Dock -> Shortcuts -> TV settings (index 1 when 0 favorites).
+            tap(ui, Down, now);
+            tap(ui, Right, now);
+            tap(ui, Select, now);
+            assert(ui.status().find("\"page\":7") != std::string::npos);
+
+            // Existing 9 native categories (0..8) stay intact; row 9 is stock TV Settings escape hatch.
+            for (int i = 0; i < 9; ++i) tap(ui, Down, now);
+            assert(ctx.spoken.find("Open stock TV Settings (temporary)") != std::string::npos);
+
+            // When refused, displays a clear toast and stays in TVSettings.
+            ctx.allow = false;
+            tap(ui, Select, now);
+            assert(ctx.calls == 1 && ctx.actionKind == Settings && ctx.actionId == "stock-settings" && ctx.actionPhysical);
+            assert(ui.status().find("Stock TV Settings handoff is unavailable") != std::string::npos);
+
+            // When allowed, dispatches Action::Settings with "stock-settings" and physical=true.
+            ctx.allow = true;
+            tap(ui, Select, now);
+            assert(ctx.calls == 2 && ctx.actionKind == Settings && ctx.actionId == "stock-settings" && ctx.actionPhysical);
+        }
+
+        // navigationOnly mode blocks all free key input and escape hatch dispatch.
+        {
+            Hooks navHooks = hooks;
+            navHooks.navigationOnly = true;
+            Shell navUi(afd, sfd, navHooks);
+            navUi.resume(now, wall);
+            assert(navUi.catalog(R"({"apps":[],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":false}]})"));
+            assert(!navUi.key(Down, true, now));
+            assert(ctx.calls == 2);
+        }
+
+        close(afd); close(sfd);
+    }
+
     std::cout << "parity tests passed\n";
     return 0;
 }

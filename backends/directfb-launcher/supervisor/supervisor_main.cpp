@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <sstream>
 #include <string>
@@ -31,9 +32,14 @@ namespace {
 using namespace alvidaa::supervisor;
 
 volatile sig_atomic_t g_stop_signal = 0;
+volatile sig_atomic_t g_return_signal = 0;
 
 void handle_stop_signal(int sig) {
     g_stop_signal = sig;
+}
+
+void handle_return_signal(int sig) {
+    g_return_signal = sig;
 }
 
 void emit_json(const picojson::object& o) {
@@ -102,14 +108,112 @@ struct CliOptions {
     std::string ui_binary;
     std::string assets_dir;
     std::string state_dir;
+    std::string return_file;
+    std::string test_input_event;
     std::string gpu_swap_interval;
+    uint64_t stock_return_grace_ms;
     bool gpu_finish;
     GuardConfig guard;
     AppPaths app_paths;
     CatalogPaths catalog_paths;
 
-    CliOptions() : gpu_finish(false) {}
+    CliOptions() : stock_return_grace_ms(1500), gpu_finish(false) {}
 };
+
+// Wait while stock hisenseUI owns the TV during a temporary stock TV Settings
+// handoff. Never grabs /dev/input/event* (strictly read-only non-blocking
+// observer). Returns true to re-takeover Lane 4, false to exit cleanly.
+bool wait_for_stock_settings_return(const CliOptions& opt, std::string& trigger_out) {
+    const std::string ret_file = opt.return_file.empty()
+        ? (opt.guard.runtime_dir + "/return-from-stock")
+        : opt.return_file;
+    if (!ret_file.empty()) unlink(ret_file.c_str());
+    g_return_signal = 0;
+
+    std::vector<int> ev_fds;
+    if (!opt.test_input_event.empty()) {
+        int fd = open(opt.test_input_event.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) ev_fds.push_back(fd);
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            std::string p = "/dev/input/event" + std::to_string(i);
+            int fd = open(p.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd >= 0) ev_fds.push_back(fd);
+        }
+    }
+
+    auto close_ev = [&]() {
+        for (size_t i = 0; i < ev_fds.size(); ++i) {
+            if (ev_fds[i] >= 0) close(ev_fds[i]);
+        }
+        ev_fds.clear();
+    };
+
+    const uint64_t started_ms = monotonic_ms();
+    while (true) {
+        if (g_stop_signal != 0) {
+            trigger_out = "stop-signal";
+            close_ev();
+            return false;
+        }
+        if (!opt.guard.stop_file.empty() && file_exists(opt.guard.stop_file)) {
+            trigger_out = "stop-file";
+            close_ev();
+            return false;
+        }
+        if (g_return_signal != 0) {
+            g_return_signal = 0;
+            trigger_out = "signal";
+            close_ev();
+            return true;
+        }
+        if (!ret_file.empty() && file_exists(ret_file)) {
+            unlink(ret_file.c_str());
+            trigger_out = "return-file";
+            close_ev();
+            return true;
+        }
+
+        std::vector<struct pollfd> pfds;
+        for (size_t i = 0; i < ev_fds.size(); ++i) {
+            if (ev_fds[i] >= 0) {
+                struct pollfd p = {ev_fds[i], POLLIN, 0};
+                pfds.push_back(p);
+            }
+        }
+        if (pfds.empty()) {
+            sleep_ms(150);
+            continue;
+        }
+        int pr = poll(&pfds[0], static_cast<nfds_t>(pfds.size()), 150);
+        if (pr <= 0) continue;
+
+        const bool past_grace = (monotonic_ms() - started_ms) >= opt.stock_return_grace_ms;
+        for (size_t i = 0; i < pfds.size(); ++i) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP))) continue;
+            struct input_event ev = {};
+            while (true) {
+                ssize_t n = read(pfds[i].fd, &ev, sizeof(ev));
+                if (n == static_cast<ssize_t>(sizeof(ev))) {
+                    if (past_grace && ev.type == EV_KEY && ev.value == 1 &&
+                        (ev.code == KEY_HOME || ev.code == KEY_HOMEPAGE)) {
+                        trigger_out = "home-key";
+                        close_ev();
+                        return true;
+                    }
+                    continue;
+                }
+                if (n == 0) {
+                    close(pfds[i].fd);
+                    for (size_t j = 0; j < ev_fds.size(); ++j) {
+                        if (ev_fds[j] == pfds[i].fd) ev_fds[j] = -1;
+                    }
+                }
+                break;
+            }
+        }
+    }
+}
 
 void print_usage() {
     const char* msg =
@@ -126,6 +230,7 @@ void print_usage() {
         "  --boot-state <dir>           Persistent boot/fallback state directory\n"
         "  --runtime-dir <dir>          Ephemeral tmpfs staging directory (default /dev/shm)\n"
         "  --stop-file <path>           Kill-switch / stop request flag file\n"
+        "  --return-file <path>         Flag file to return from temporary stock TV Settings\n"
         "  --pid-file <path>            Supervisor PID file path\n"
         "  --first-frame-timeout-ms <N> Startup first-frame deadline (default 20000)\n"
         "  --heartbeat-ms <N>           Heartbeat interval (default 500)\n"
@@ -152,6 +257,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--boot-state") { if (!need_val(opt.guard.boot_state_dir)) return false; }
         else if (a == "--runtime-dir") { if (!need_val(opt.guard.runtime_dir)) return false; }
         else if (a == "--stop-file") { if (!need_val(opt.guard.stop_file)) return false; }
+        else if (a == "--return-file") { if (!need_val(opt.return_file)) return false; }
         else if (a == "--pid-file") { if (!need_val(opt.guard.pid_file)) return false; }
         else if (a == "--gpu-swap-interval") { if (!need_val(opt.gpu_swap_interval)) return false; }
         else if (a == "--gpu-finish") { opt.gpu_finish = true; }
@@ -170,6 +276,9 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         } else if (a == "--stock-wait-total-ms") {
             std::string v;
             if (!need_val(v) || !parse_u64_strict(v, opt.guard.stock_wait_total_ms)) return false;
+        } else if (a == "--stock-return-grace-ms") {
+            std::string v;
+            if (!need_val(v) || !parse_u64_strict(v, opt.stock_return_grace_ms)) return false;
         }
         // Test-harness path overrides (offline host integration tests only).
         else if (a == "--test-proc-root") { if (!need_val(opt.guard.proc_root)) return false; }
@@ -180,6 +289,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--test-secure-exec") { if (!need_val(opt.guard.secure_exec_path)) return false; }
         else if (a == "--test-hisense-exe") { if (!need_val(opt.guard.hisense_ui_exe)) return false; }
         else if (a == "--test-sim-mount") { if (!need_val(opt.guard.sim_mount_file)) return false; }
+        else if (a == "--test-input-event") { if (!need_val(opt.test_input_event)) return false; }
         else if (a == "--test-app-root") {
             std::string root;
             if (!need_val(root)) return false;
@@ -536,44 +646,56 @@ int run_supervisor(const CliOptions& opt) {
         return 1;
     }
 
-    // Arm independent forked watchdog BEFORE mounting override or stopping stock.
-    int wd_pipe[2] = {-1, -1};
-    if (!make_pipe_cloexec(wd_pipe)) {
-        unlink(override_path.c_str());
-        rmdir(stage_dir.c_str());
-        if (!opt.guard.pid_file.empty()) unlink(opt.guard.pid_file.c_str());
-        emit_stage("preparation-error", "cannot create watchdog pipe");
-        return 1;
-    }
-    pid_t wd_pid = fork();
-    if (wd_pid < 0) {
-        close(wd_pipe[0]);
-        close(wd_pipe[1]);
-        unlink(override_path.c_str());
-        rmdir(stage_dir.c_str());
-        if (!opt.guard.pid_file.empty()) unlink(opt.guard.pid_file.c_str());
-        emit_stage("preparation-error", "cannot fork watchdog");
-        return 1;
-    }
-    if (wd_pid == 0) {
-        close(wd_pipe[1]);
-        run_watchdog_child(wd_pipe[0], opt.guard, self_id, plan, stage_dir);
-    }
-    close(wd_pipe[0]);
-    emit_stage("watchdog-armed");
-
-    // Signal handlers for clean shutdown.
+    // Signal handlers for clean shutdown and stock-settings return.
     struct sigaction sa = {};
     sigemptyset(&sa.sa_mask);
     sa.sa_handler = handle_stop_signal;
     sigaction(SIGTERM, &sa, nullptr);
     sigaction(SIGINT, &sa, nullptr);
+    struct sigaction sa_ret = {};
+    sigemptyset(&sa_ret.sa_mask);
+    sa_ret.sa_handler = handle_return_signal;
+    sigaction(SIGUSR1, &sa_ret, nullptr);
     signal(SIGPIPE, SIG_IGN);
 
     bool is_failure = false;
     std::string failure_reason;
-    pid_t ui_pid = -1;
-    int fd1_r = -1, fd2_r = -1, fd3_r = -1, fd4_w = -1, fd6_w = -1, fd8_r = -1;
+    RestoreResult restored;
+
+    while (true) {
+        unlink(plan.restart_claim_path.c_str());
+
+        // Arm independent forked watchdog BEFORE mounting override or stopping stock.
+        int wd_pipe[2] = {-1, -1};
+        if (!make_pipe_cloexec(wd_pipe)) {
+            unlink(override_path.c_str());
+            rmdir(stage_dir.c_str());
+            if (!opt.guard.pid_file.empty()) unlink(opt.guard.pid_file.c_str());
+            emit_stage("preparation-error", "cannot create watchdog pipe");
+            return 1;
+        }
+        pid_t wd_pid = fork();
+        if (wd_pid < 0) {
+            close(wd_pipe[0]);
+            close(wd_pipe[1]);
+            unlink(override_path.c_str());
+            rmdir(stage_dir.c_str());
+            if (!opt.guard.pid_file.empty()) unlink(opt.guard.pid_file.c_str());
+            emit_stage("preparation-error", "cannot fork watchdog");
+            return 1;
+        }
+        if (wd_pid == 0) {
+            close(wd_pipe[1]);
+            run_watchdog_child(wd_pipe[0], opt.guard, self_id, plan, stage_dir);
+        }
+        close(wd_pipe[0]);
+        emit_stage("watchdog-armed");
+
+        is_failure = false;
+        failure_reason.clear();
+        bool stock_settings_handoff = false;
+        pid_t ui_pid = -1;
+        int fd1_r = -1, fd2_r = -1, fd3_r = -1, fd4_w = -1, fd6_w = -1, fd8_r = -1;
 
     do {
         // Bind-mount startgui.sh override.
@@ -777,11 +899,36 @@ int run_supervisor(const CliOptions& opt) {
             pid_t w = waitpid(ui_pid, &status, WNOHANG);
             if (w == ui_pid) {
                 child_exited = true;
-                is_failure = true;
-                if (WIFSIGNALED(status)) {
-                    failure_reason = "ui-killed-by-signal-" + std::to_string(WTERMSIG(status));
-                } else {
-                    failure_reason = "ui-exited-code-" + std::to_string(WEXITSTATUS(status));
+                ui_pid = -1;
+                if (fd3_r >= 0) {
+                    while (true) {
+                        ssize_t n = read(fd3_r, drain_buf, sizeof(drain_buf));
+                        if (n <= 0) break;
+                        pending3.append(drain_buf, static_cast<size_t>(n));
+                        if (pending3.size() > 65536) break;
+                    }
+                    size_t nl = 0;
+                    while ((nl = pending3.find('\n')) != std::string::npos) {
+                        std::string line = pending3.substr(0, nl);
+                        pending3.erase(0, nl + 1);
+                        picojson::value ev;
+                        std::string stg;
+                        if (line.size() <= 16384 && parse_json(line, ev) && ev.is<picojson::object>() &&
+                            json_string(ev.get<picojson::object>(), "stage", stg) &&
+                            stg == "stock-settings-request" && ready && native_drawing) {
+                            stock_settings_handoff = true;
+                            emit_stage("stock-settings-handoff");
+                            break;
+                        }
+                    }
+                }
+                if (!stock_settings_handoff) {
+                    is_failure = true;
+                    if (WIFSIGNALED(status)) {
+                        failure_reason = "ui-killed-by-signal-" + std::to_string(WTERMSIG(status));
+                    } else {
+                        failure_reason = "ui-exited-code-" + std::to_string(WEXITSTATUS(status));
+                    }
                 }
                 break;
             }
@@ -886,6 +1033,12 @@ int run_supervisor(const CliOptions& opt) {
                             native_drawing = ready && registered;
                         } else if (stage == "graphics-released" || stage == "shutdown-starting") {
                             native_drawing = false;
+                        } else if (stage == "stock-settings-request") {
+                            if (ready && native_drawing) {
+                                stock_settings_handoff = true;
+                                emit_stage("stock-settings-handoff");
+                                break;
+                            }
                         } else if (stage == "session") {
                             std::string act, det;
                             if (json_string(obj, "action", act) && act == "phase" &&
@@ -895,7 +1048,7 @@ int run_supervisor(const CliOptions& opt) {
                         }
                         broker.handle(obj);
                     }
-                    if (is_failure) break;
+                    if (is_failure || stock_settings_handoff) break;
                 } else if (n == 0) {
                     close(fd3_r);
                     fd3_r = -1;
@@ -932,15 +1085,32 @@ int run_supervisor(const CliOptions& opt) {
     if (fd3_r >= 0) close(fd3_r);
     if (fd8_r >= 0) close(fd8_r);
 
+    // On voluntary stock-settings handoff, give alvidaa-ui a brief window to
+    // finish its graceful unregister + exit before restarting stock hisenseUI.
+    if (stock_settings_handoff && ui_pid > 0) {
+        int st = 0;
+        bool exited = false;
+        for (int i = 0; i < 60; ++i) {
+            if (waitpid(ui_pid, &st, WNOHANG) == ui_pid) {
+                exited = true;
+                ui_pid = -1;
+                break;
+            }
+            sleep_ms(50);
+        }
+        if (!exited) {
+            ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
+            if (cur.valid) stop_owned_process(opt.guard.proc_root, cur, 1500, 1500);
+            waitpid(ui_pid, &st, WNOHANG);
+            ui_pid = -1;
+        }
+    }
+
     // Always restore stock hisenseUI cleanly.
-    RestoreResult restored = restore_stock_gui(opt.guard, plan);
+    restored = restore_stock_gui(opt.guard, plan);
     if (ui_pid > 0) {
         int st = 0;
         waitpid(ui_pid, &st, WNOHANG);
-    }
-
-    if (is_failure) {
-        write_fallback_marker(opt.guard, boot_id, failure_reason, restored.ok);
     }
 
     // Disarm and reap independent watchdog.
@@ -953,6 +1123,51 @@ int run_supervisor(const CliOptions& opt) {
     }
     kill(wd_pid, SIGTERM);
     waitpid(wd_pid, &wd_st, 0);
+
+    if (stock_settings_handoff && !is_failure && restored.ok) {
+        picojson::object active_ev;
+        active_ev["stage"] = picojson::value(std::string("stock-settings-active"));
+        active_ev["stockPid"] = picojson::value(double(restored.stock_pid));
+        emit_json(active_ev);
+
+        std::string trigger;
+        bool should_return = wait_for_stock_settings_return(opt, trigger);
+        if (!should_return) {
+            failure_reason = "stop-during-stock-settings";
+            break;
+        }
+        picojson::object ret_ev;
+        ret_ev["stage"] = picojson::value(std::string("stock-settings-return"));
+        ret_ev["trigger"] = picojson::value(trigger);
+        emit_json(ret_ev);
+
+        // Re-discover the current stock hisenseUI identity before re-takeover.
+        std::vector<ProcIdentity> found;
+        for (int i = 0; i < 50; ++i) {
+            found = scan_processes_by_exe(opt.guard.proc_root, opt.guard.hisense_ui_exe);
+            if (found.size() == 1) break;
+            sleep_ms(100);
+        }
+        if (found.size() != 1) {
+            is_failure = true;
+            failure_reason = found.empty() ? "stock-missing-on-return" : "stock-ambiguous-on-return";
+            break;
+        }
+        if (opt.guard.require_stock_uid311 && !found[0].all_uids_equal(311)) {
+            is_failure = true;
+            failure_reason = "stock-uid-mismatch-on-return";
+            break;
+        }
+        stock_gui = found[0];
+        continue;
+    }
+
+    break;
+    }
+
+    if (is_failure) {
+        write_fallback_marker(opt.guard, boot_id, failure_reason, restored.ok);
+    }
 
     // Clean ephemeral stage and pid file.
     if (restored.ok) {

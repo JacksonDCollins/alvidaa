@@ -498,6 +498,18 @@ static bool native_source_select(const char* id,bool owned) {
     if(!selected)alvidaa_ui_resume(native_ui);
     return selected;
 }
+// Temporary stock TV Settings escape hatch (Action::Settings, kind 2). Same
+// physical-gesture, owned Drawing, settings-quiescence, UI suspension and
+// ui_gate barriers as apps/sources; emits a bounded request on FD 3 and stops
+// the UI cleanly so the root supervisor restores stock hisenseUI until return.
+static bool native_stock_settings_handoff(bool owned) {
+    if(!native_gesture||!owned)return false;
+    if(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui))return false;
+    if(!ui_gate.select(session->generation(),native_gesture,now_ms(),owned)){alvidaa_ui_resume(native_ui);return false;}
+    if(dprintf(3,"{\"stage\":\"stock-settings-request\",\"generation\":%u}\n",session->generation())<0){stopping=1;return false;}
+    stopping=1;
+    return true;
+}
 static int native_action(void*,int kind,const char* id,int physical) {
     if(navigation_only)return 0;
     if(plex_trial&&(kind!=0||!id||trial_app!=id||!native_gesture||session->generation()!=1))return 0;
@@ -506,6 +518,7 @@ static int native_action(void*,int kind,const char* id,int physical) {
     bool owned=native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled();
     if(!physical||!owned||!id)return 0;
     if(kind==1)return native_source_select(id,owned)?1:0;
+    if(kind==2&&strcmp(id,"stock-settings")==0)return native_stock_settings_handoff(owned)?1:0;
     // Scalar writes must use the qualified settings adapter, never send-status-only legacy calls.
     if(kind!=0||!native_gesture||strnlen(id,81)>80)return 0;
     const std::string route=model_service?model_service->ui_route(id):(strcmp(id,"42")==0?"42":"");
