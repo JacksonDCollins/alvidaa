@@ -90,6 +90,7 @@ CURATED_SECTIONS = [
         [
             ("Model Guide Index", "docs/models/README.md"),
             ("Method & Exploit Catalogue", "docs/research/EXPLOITS.md"),
+            ("Dead Ends & Known Limits", "docs/research/DEAD-ENDS.md"),
             ("Patched Firmware Playbook", "docs/research/10-patched-firmware-playbook.md"),
             ("Screen Capture", "docs/research/11-screen-capture.md"),
             ("AI Prompt Ladder", "docs/project/HACK-YOUR-OWN.md"),
@@ -119,6 +120,7 @@ WIDE_PAGES = {
     "docs/models/README.md",
     "docs/research/TESTED-MODELS.md",
     "docs/research/EXPLOITS.md",
+    "docs/research/DEAD-ENDS.md",
     "docs/research/10-patched-firmware-playbook.md",
 }
 

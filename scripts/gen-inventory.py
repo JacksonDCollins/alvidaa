@@ -28,6 +28,9 @@ MARK_CONTRIB = ("<!-- CONTRIBUTORS:START -->", "<!-- CONTRIBUTORS:END -->")
 def esc(s):
     return str(s).replace("|", "\\|")
 
+def fw_label(f):
+    return f.get("label", f["id"])
+
 def parse_contributor(u):
     """Return (kind, handle) where kind is 'github', 'reddit', or None."""
     if isinstance(u, dict):
@@ -93,7 +96,7 @@ def readme_contributors(fw, meta):
     reddit_seen = set()
 
     for f in fw:
-        label = f"{short_model(f['model'])} / {f['id']}"
+        label = f"{short_model(f['model'])} / {fw_label(f)}"
         for u in f.get("tested_by", []):
             kind, handle = parse_contributor(u)
             if not handle:
@@ -165,7 +168,7 @@ def readme_table(fw):
     sep = "| --- | --- | --- | --- | --- |"
     rows = [
         "| {model} | {id} | {launcher} | {root} | {by} |".format(
-            model=esc(short_model(f["model"])), id=esc(f["id"]),
+            model=esc(short_model(f["model"])), id=esc(fw_label(f)),
             launcher=short_cap(f["capabilities"].get("launcher", "untested")),
             root=short_cap(f["capabilities"].get("root", "untested")),
             by=attribution(f))
@@ -183,7 +186,7 @@ def tested_models_table(fw):
         "{launcher} | {root} | {by} |".format(
             model=esc(f["model"]), region=esc(f.get("region", "?")),
             soc=esc(f["soc"]), vidaa_os=esc(f.get("vidaa_os", "?")),
-            id=esc(f["id"]), tp=esc(f.get("transport_protocol", "?")),
+            id=esc(fw_label(f)), tp=esc(f.get("transport_protocol", "?")),
             browser=esc(f.get("browser", "?")),
             launcher=f["capabilities"].get("launcher", "untested"),
             root=f["capabilities"].get("root", "untested"),
@@ -208,7 +211,7 @@ def tested_models_detail(fw, legend):
             continue
         caps = f["capabilities"]
         keys = [k for k in order if k in detail] + sorted(k for k in detail if k not in order)
-        lines = [f"**{esc(f['model'])} — {esc(f['id'])}**"]
+        lines = [f"**{esc(f['model'])} — {esc(fw_label(f))}**"]
         for k in keys:
             status = caps.get(k, "untested")
             lines.append(f"- `{k}` **{status}** — {esc(detail[k])}")
@@ -237,7 +240,7 @@ def playbook_table(fw):
         c = f["capabilities"]
         rows.append(
             "| {gen} ({model}, {region}) | {soc} | {trav} | {write} | {gate} | {eula} | {root} | {by} |".format(
-                gen=esc(f["id"]), model=esc(f["model"]), region=esc(f.get("region", "?")),
+                gen=esc(fw_label(f)), model=esc(f["model"]), region=esc(f.get("region", "?")),
                 soc=esc(f["soc"]), trav=c.get("file_bridge_traversal", "untested"),
                 write=c.get("file_bridge_write", "untested"),
                 gate=c.get("identity_gate", "untested"),

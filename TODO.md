@@ -192,7 +192,7 @@ first**, which is the strongest signal in the list.
       that will drift. *(done — `scripts/gen-inventory.py` now generates and
       checks `<!-- CONTRIBUTORS:START -->` in `README.md` from `tested_by` +
       `contributors` metadata in `inventory.json`)*
-- [ ] **Exploit catalogue refactor.** `EXPLOITS.md` is one 190-line page and
+- [x] **Exploit catalogue refactor.** `EXPLOITS.md` is one 190-line page and
       every PR regenerates all of it, which is why #7 and #8 both conflicted in
       the same place. Proposed shape, cheapest first:
       1. **Keys, not labels.** Give each firmware a slug id
@@ -217,6 +217,10 @@ first**, which is the strongest signal in the list.
       6. **A generated `DEAD-ENDS.md`** from every `outcome: failed` observation
          plus `limitations`. The negative results are the most useful page for a
          new reader and they are currently buried in prose.
+      *(done — slug `id` + `label` in `inventory.json`, `docs/research/primitives.json`,
+      `requires`/`yields` + consistency checks in `scripts/gen-exploits.py` & `scripts/check.sh`,
+      per-method pages under `docs/research/methods/`, index-only `EXPLOITS.md`, and
+      generated `docs/research/DEAD-ENDS.md`; tested in `scripts/test_exploits_catalogue.py`)*
 
 ## Later
 

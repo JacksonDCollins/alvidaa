@@ -29,8 +29,10 @@ a filterable index. Generated from this tree by
 ## Cross-model references
 
 - [`research/inventory.json`](research/inventory.json) — firmware compatibility data (single source of truth)
+- [`research/primitives.json`](research/primitives.json) — reusable primitives layer referenced by methods
 - [`research/exploits.json`](research/exploits.json) — method catalogue data
-- [`research/EXPLOITS.md`](research/EXPLOITS.md) — generated method inventory
+- [`research/EXPLOITS.md`](research/EXPLOITS.md) — generated method index + primitive matrix (per-method pages under `research/methods/`)
+- [`research/DEAD-ENDS.md`](research/DEAD-ENDS.md) — generated negative observations and known limits
 - [`research/TESTED-MODELS.md`](research/TESTED-MODELS.md) — how to report a TV
 - [`research/10-patched-firmware-playbook.md`](research/10-patched-firmware-playbook.md) — generations where the `../` bridge route is closed
 - [`research/11-screen-capture.md`](research/11-screen-capture.md) — how the vendor screen capture works, what it can capture, HDR, timing

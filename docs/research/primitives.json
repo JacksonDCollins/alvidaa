@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "primitives": [
+    {
+      "id": "browser-file-bridge",
+      "name": "Browser file bridge",
+      "category": "access",
+      "summary": "The TV browser exposes HiUtils_createRequest or WebSDK_createFileRequest to web pages (localhost:9009 /file/*).",
+      "how_to_test": "Run launcher/recon.html in the TV browser and check whether fileRead/fileWrite respond without a 503 identity gate or origin block."
+    },
+    {
+      "id": "browser-path-traversal",
+      "name": "Browser file-bridge path traversal",
+      "category": "write",
+      "summary": "Unconfined ../ traversal in browser fileRead/fileWrite escapes the /APPS/ base directory.",
+      "how_to_test": "Read ../proc/version or ../etc/shells via fileRead (testing both string and single-element array path shapes)."
+    },
+    {
+      "id": "fetcher-write",
+      "name": "FaaS fetcher write (fetchFile)",
+      "category": "write",
+      "summary": "The basic/fetcher JS service accepts ungated fetchFile requests and writes files as the service uid (typically uid 314).",
+      "how_to_test": "Invoke the basic/fetcher fetchFile endpoint to download a benign marker into an rw /APPS path and verify ret:true."
+    },
+    {
+      "id": "faas-function-exec",
+      "name": "FaaS /function or /faas require() execution",
+      "category": "exec",
+      "summary": "A callable /function/<pkg>/<fn> or /faas/<name> HTTP route loads a writable JavaScript module inside the phoenix Node runtime (uid 314).",
+      "how_to_test": "Stage a read-only probe module under the writable functions/faas directory and call its HTTP route."
+    },
+    {
+      "id": "in-process-isc",
+      "name": "In-process phoenix ISC permission bypass",
+      "category": "escalation",
+      "summary": "Code executing inside the phoenix process invokes gated services with origintype=service, bypassing browser identity checks.",
+      "how_to_test": "From code running inside phoenix (FaaS or service hook), invoke a gated internal service API and check that permission checks pass."
+    },
+    {
+      "id": "superwatch-socket",
+      "name": "Root superwatch UDS socket",
+      "category": "escalation",
+      "summary": "The uid-314 service layer (supplementary group 616) can connect to /var/run/superwatch_socket and send length-prefixed command frames.",
+      "how_to_test": "Send a dry-run install command with a nonexistent IPK path and check /tmp/ipk_install_result for a refusal message rather than error 604."
+    },
+    {
+      "id": "opkg-postinst",
+      "name": "Root opkg IPK postinst execution",
+      "category": "escalation",
+      "summary": "The superwatch install handler invokes opkg as uid 0, executing the package's postinst script with full root capabilities.",
+      "how_to_test": "Install a minimal probe IPK whose Architecture matches opkg.conf and whose postinst writes /proc/self/status to /tmp."
+    },
+    {
+      "id": "superwatch-restore-cmd",
+      "name": "Superwatch restore-command shell injection",
+      "category": "escalation",
+      "summary": "The root superwatch daemon interpolates the restore command's package-name argument into /bin/sh without quoting.",
+      "how_to_test": "Send a single probe frame with a benign $(...) substitution writing /proc/self/status to /tmp."
+    },
+    {
+      "id": "servicelist-autostart",
+      "name": "Vendor serviceList.json autostart",
+      "category": "persistence",
+      "summary": "Adding a BaseService directory under tv.vidaa.jsservice.basic/CHA/services/ plus an entry in serviceList.json starts owner JS at every cold boot (uid 314).",
+      "how_to_test": "Back up serviceList.json, register a marker-only BaseService, cold-reboot, and confirm the boot marker timestamp."
+    },
+    {
+      "id": "rc-local-hook",
+      "name": "rc.local root boot hook (otaTest.sh)",
+      "category": "escalation",
+      "summary": "Stock rc.local executes /var/local/otaTest.sh as uid 0 during boot when present (directly or via symlink onto an exec mount).",
+      "how_to_test": "Inspect /etc/rc.local (or init scripts) for /var/local/otaTest.sh and check SELinux enforcement plus /var/local mount options."
+    },
+    {
+      "id": "pfm-eval-hook",
+      "name": "DebugPowerup PFM boot eval",
+      "category": "escalation",
+      "summary": "Boot-time pfm-manager.sh evals lines from /var/local/pfmParse/PFMCheck as uid 0 when /var/local/DebugPowerup is present.",
+      "how_to_test": "Check start-kilby / pfm-manager.sh for DebugPowerup and PFMCheck handling."
+    },
+    {
+      "id": "loader-shadow",
+      "name": "Root browser LD_LIBRARY_PATH loader shadow",
+      "category": "escalation",
+      "summary": "A uid-0 browser writes a shadow shared library through a dangling ext4 USB symlink into a writable LD_LIBRARY_PATH slot, running DT_INIT on next browser start.",
+      "how_to_test": "Confirm browser uid 0, realpath/prefix whitelist behaviour on USB mounts, and writable LD_LIBRARY_PATH precedence."
+    },
+    {
+      "id": "usb-key-gate",
+      "name": "UART USB-key console gate",
+      "category": "debug",
+      "summary": "Service-port UART spawns a root login shell gated by check_usb_key / VerifyVidaaKeyAuthentication in libsys_sec_suite.so.",
+      "how_to_test": "Connect 115200-baud UART to the service port and inspect inittab / rootlogin.sh."
+    },
+    {
+      "id": "euladpp-untar",
+      "name": "Root euladpp archive extraction",
+      "category": "escalation",
+      "summary": "A root process extracts euladpp tar archives; tested symlink and parent-path traversals failed on 09.01.",
+      "how_to_test": "Inspect euladpp extraction flags, destination permissions, and post-extract chmod/strip logic."
+    },
+    {
+      "id": "oem-staging-copy",
+      "name": "Boot OEM staging deployer",
+      "category": "write",
+      "summary": "deploy_oem_data.sh copies /var/local/oem into factory, model, and middleware config mounts as root during boot.",
+      "how_to_test": "Check start-hisense.sh / deploy_oem_data.sh and whether /var/local is writable by app uid."
+    },
+    {
+      "id": "ipk-channel-symlink",
+      "name": "Boot IPK channel symlink flipper",
+      "category": "write",
+      "summary": "set_ipk_path.sh reads app-writable /APPS/pkgs/NewUpdatedIPK.txt and flips 'current' symlinks as root during boot.",
+      "how_to_test": "Check start-hisense.sh / set_ipk_path.sh and audit which consumers resolve 'current'."
+    },
+    {
+      "id": "plaintext-opkg-feed",
+      "name": "Plaintext HTTP opkg package feed",
+      "category": "access",
+      "summary": "opkg.conf references an HTTP package feed without a signature-check option (out-of-band ipk-decrypt enforcement unanalyzed).",
+      "how_to_test": "Inspect /etc/opkg/opkg.conf and check whether ipk-decrypt verifies packages before opkg install."
+    },
+    {
+      "id": "security-code-api",
+      "name": "Security-code / developer-tools API",
+      "category": "debug",
+      "summary": "Bridge APIs (deviceCode, checkAccessCode, hiSecurity) expose a derived security code that toggles developer-tools state.",
+      "how_to_test": "Query deviceCode and hiSecurity / checkAccessCode from the TV browser and check origin/identity gating."
+    },
+    {
+      "id": "appinfo-registry-write",
+      "name": "Appinfo.json registry write",
+      "category": "deployment",
+      "summary": "App-context write access to /APPS/websdk/Appinfo.json allows adding or removing a reversible launcher tile entry.",
+      "how_to_test": "Read /APPS/websdk/Appinfo.json, append one test entry preserving existing entries, and verify read-back."
+    },
+    {
+      "id": "root-exec",
+      "name": "Root command execution (uid 0)",
+      "category": "escalation",
+      "summary": "Owner-controlled command execution running as uid 0 on the TV.",
+      "how_to_test": "Record /proc/self/status (Uid: 0) or an interactive key-only SSH shell on the device."
+    },
+    {
+      "id": "boot-persistence",
+      "name": "Cold-boot persistence",
+      "category": "persistence",
+      "summary": "Owner payload or service re-arms automatically across a full cold reboot without browser or PC intervention.",
+      "how_to_test": "Power-cycle the TV and verify the marker or SSH listener comes back automatically."
+    },
+    {
+      "id": "devtools-setting",
+      "name": "Developer-tools setting enabled",
+      "category": "debug",
+      "summary": "The TV's developer-tools configuration toggle is flipped on (does not by itself prove a reachable listener or root).",
+      "how_to_test": "Read back the developer-tools setting and probe debug ports from the LAN."
+    },
+    {
+      "id": "home-app-tile",
+      "name": "VIDAA Home launcher tile",
+      "category": "deployment",
+      "summary": "A reversible Home screen tile launches an owner-hosted launcher URL with no root execution required.",
+      "how_to_test": "Power-cycle the TV to refresh the app list and launch the tile from VIDAA Home."
+    }
+  ]
+}

@@ -158,12 +158,15 @@ PY
 
 step "8/10 no duplicate firmware rows"
 python3 - <<'PY' || fail=1
-# Two layers, both hard failures (this is how 43Q60SEVS nearly landed as a
+# Three layers, all hard failures (this is how 43Q60SEVS nearly landed as a
 # second entry for 09.60W.Q0612):
-#   a) normalized id collision — lowercase + whitespace collapse;
-#   b) same base firmware (id minus a trailing parenthetical qualifier) with
+#   a) valid unique lowercase slug id;
+#   b) normalized display label collision — lowercase + whitespace collapse;
+#   c) same base firmware (label minus a trailing parenthetical qualifier) with
 #      model-alias strings (one normalized model contains the other).
 import json, re, sys
+
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:[.-][a-z0-9]+)*$")
 
 def norm_id(s):
     return re.sub(r"\s+", " ", s.strip().lower())
@@ -184,21 +187,32 @@ except (OSError, ValueError) as e:
     sys.exit(1)
 
 rows = []
-for f in inv.get("firmwares", []):
-    rid = f.get("id", "")
-    nm = norm_model(f.get("model", ""))
-    rows.append((norm_id(rid), base_fw(rid), nm, rid, f.get("model", "?")))
-
 bad = []
-seen = {}
-for nid, _base, _nm, rid, _rm in rows:
-    if nid in seen:
-        bad.append(f"   FAIL duplicate firmware id {rid!r} — already present as {seen[nid]!r}")
+seen_slug = set()
+for f in inv.get("firmwares", []):
+    slug = f.get("id", "")
+    if not isinstance(slug, str) or not SLUG_RE.fullmatch(slug):
+        bad.append(f"   FAIL invalid firmware slug id {slug!r} (expected lowercase [a-z0-9.-])")
+    elif slug in seen_slug:
+        bad.append(f"   FAIL duplicate firmware slug id {slug!r}")
     else:
-        seen[nid] = rid
+        seen_slug.add(slug)
+    label = f.get("label", "")
+    if not isinstance(label, str) or not label.strip():
+        bad.append(f"   FAIL firmware {slug!r} missing non-empty display label")
+        label = slug
+    nm = norm_model(f.get("model", ""))
+    rows.append((norm_id(label), base_fw(label), nm, label, f.get("model", "?")))
+
+seen = {}
+for nid, _base, _nm, label, _rm in rows:
+    if nid in seen:
+        bad.append(f"   FAIL duplicate firmware label {label!r} — already present as {seen[nid]!r}")
+    else:
+        seen[nid] = label
 
 by_base = {}
-for _nid, base, nm, _rid, rm in rows:
+for _nid, base, nm, _label, rm in rows:
     if nm:
         by_base.setdefault(base, []).append((nm, rm))
 for base, models in by_base.items():
@@ -233,7 +247,7 @@ except (OSError, ValueError) as e:
 legend = set(inv.get("capabilities", {})) - {"notes"}
 bad, checked = [], 0
 for f in inv.get("firmwares", []):
-    row = f"{f.get('model', '?')} {f.get('id', '?')}"
+    row = f"{f.get('model', '?')} {f.get('label', f.get('id', '?'))}"
     for cap, val in f.get("capabilities", {}).items():
         if cap == "notes":
             if not isinstance(val, str):

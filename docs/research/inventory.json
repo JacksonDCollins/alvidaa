@@ -13,7 +13,8 @@
   },
   "firmwares": [
     {
-      "id": "09.01O.P0813",
+      "id": "09.01o-p0813",
+      "label": "09.01O.P0813",
       "model": "50A51HUV",
       "region": "US/CAN",
       "soc": "MTK9602",
@@ -42,7 +43,8 @@
       }
     },
     {
-      "id": "09.60X.Q0609 (2026-06)",
+      "id": "09.60x-q0609-2026-06",
+      "label": "09.60X.Q0609 (2026-06)",
       "model": "55S7NEVS (MT9618 unit; S7N board family — same build covers 55U75LEVS / 65S7NAVS / 75S7NAVS)",
       "region": "EU",
       "soc": "MTK9618",
@@ -66,7 +68,8 @@
       }
     },
     {
-      "id": "09.60V.Q0612 (2026-07 EU_A)",
+      "id": "09.60v-q0612-2026-07-eu-a",
+      "label": "09.60V.Q0612 (2026-07 EU_A)",
       "model": "55A60LEVS",
       "region": "EU_A",
       "soc": "MTK9603",
@@ -93,7 +96,8 @@
       }
     },
     {
-      "id": "09.60V.Q0612 (2026-07)",
+      "id": "09.60v-q0612-2026-07",
+      "label": "09.60V.Q0612 (2026-07)",
       "model": "43A60LEVS",
       "region": "EU",
       "soc": "MTK9603",
@@ -117,7 +121,8 @@
       }
     },
     {
-      "id": "09.60V.Q0612 (build date unconfirmed)",
+      "id": "09.60v-q0612-unconfirmed",
+      "label": "09.60V.Q0612 (build date unconfirmed)",
       "model": "?",
       "region": "?",
       "soc": "MTK9603",
@@ -141,7 +146,8 @@
       }
     },
     {
-      "id": "V0000.06.29X.P0813 (AU)",
+      "id": "v0000.06.29x-p0813-au",
+      "label": "V0000.06.29X.P0813 (AU)",
       "model": "65U8HAU (65E83GAVT, serial type 65U8H / intl 65U8HQ)",
       "region": "AU (EM_C / AUS, SSDP region 0)",
       "soc": "MTK9900 (aarch64)",
@@ -174,7 +180,8 @@
       }
     },
     {
-      "id": "V0000.06.29X.P0813 (IN)",
+      "id": "v0000.06.29x-p0813-in",
+      "label": "V0000.06.29X.P0813 (IN)",
       "model": "65U7H (board 65A65GAVT)",
       "region": "India (EM_C, countryID IND)",
       "soc": "MTK9900 (aarch64)",
@@ -204,7 +211,8 @@
       }
     },
     {
-      "id": "V0100.01.00A.N0410",
+      "id": "v0100.01.00a-n0410",
+      "label": "V0100.01.00A.N0410",
       "model": "HE40E5600FFWTS",
       "region": "? (EU, German-language docs)",
       "soc": "MT53xx / MT5863 class (armv7 Cortex-A53)",
@@ -236,7 +244,8 @@
       }
     },
     {
-      "id": "V0000.09.60I.Q0813",
+      "id": "v0000.09.60i-q0813",
+      "label": "V0000.09.60I.Q0813",
       "model": "100U7Q (100U70QEVS)",
       "region": "EU_A",
       "soc": "MT9655 (32-bit ARM userland)",
@@ -263,7 +272,8 @@
       }
     },
     {
-      "id": "V0000.09.60W.Q0624",
+      "id": "v0000.09.60w-q0624",
+      "label": "V0000.09.60W.Q0624",
       "model": "75UR9S",
       "region": "EU (Czech Republic)",
       "soc": "MT9655 (32-bit ARM userland)",
@@ -290,7 +300,8 @@
       }
     },
     {
-      "id": "09.60W.Q0612",
+      "id": "09.60w-q0612-eu-a",
+      "label": "09.60W.Q0612",
       "model": "43E7DS (43Q60SEVS_02, serial type 43E7SE)",
       "region": "EU_A (DEU)",
       "soc": "MTK9603",
@@ -318,7 +329,8 @@
       }
     },
     {
-      "id": "V0000.09.61B.Q0721",
+      "id": "v0000.09.61b-q0721",
+      "label": "V0000.09.61B.Q0721",
       "model": "50A6Q (50A60QXVT)",
       "region": "UAE / intl (SSDP region 4)",
       "soc": "NT72690 (Novatek; aarch64 kernel, armhf ELF32 userland)",
@@ -350,7 +362,8 @@
       }
     },
     {
-      "id": "V0000.09.09O.P1015",
+      "id": "v0000.09.09o-p1015",
+      "label": "V0000.09.09O.P1015",
       "model": "55A7KAU (internal 55U66GAVT)",
       "region": "AU (AUS; GetCountryCode AUS, SSDP region 6)",
       "soc": "MTK9602",
@@ -376,7 +389,8 @@
       }
     },
     {
-      "id": "V0000.09.60I.Q0813 (UK)",
+      "id": "v0000.09.60i-q0813-uk",
+      "label": "V0000.09.60I.Q0813 (UK)",
       "model": "75U8QTUK",
       "region": "UK (GBR; internal region EU_A)",
       "soc": "MTK9655 (aarch64 kernel; 32-bit ARM userland confirmed on-device: phoenix worker process.arch=arm, 2026-11-06)",
@@ -406,7 +420,8 @@
       }
     },
     {
-      "id": "V0000.09.60A.Q0707",
+      "id": "v0000.09.60a-q0707",
+      "label": "V0000.09.60A.Q0707",
       "model": "43A5LE (internal 43A60LEVS_0002)",
       "region": "EU_A (ITA)",
       "soc": "MTK9603",
@@ -430,7 +445,8 @@
       }
     },
     {
-      "id": "V0010.09.09A.P0930",
+      "id": "v0010.09.09a-p0930",
+      "label": "V0010.09.09A.P0930",
       "model": "43A5FE",
       "region": "EU",
       "soc": "MTK9602",
@@ -454,7 +470,8 @@
       }
     },
     {
-      "id": "V0000.09.09D.P1001 (UK)",
+      "id": "v0000.09.09d-p1001-uk",
+      "label": "V0000.09.09D.P1001 (UK)",
       "model": "55E7QTUK (internal 55E70QEVS_0002, serial type 55E7QE)",
       "region": "UK (GBR; bridge region EU_A; SSDP blob region=0)",
       "soc": "MTK9603",
@@ -478,7 +495,8 @@
       }
     },
     {
-      "id": "V0000.09.01O.P0814",
+      "id": "v0000.09.01o-p0814",
+      "label": "V0000.09.01O.P0814",
       "model": "32A35HUV",
       "region": "CAN",
       "soc": "MTK9602",
@@ -502,7 +520,8 @@
       }
     },
     {
-      "id": "V0000.06.12X.N1212",
+      "id": "v0000.06.12x-n1212",
+      "label": "V0000.06.12X.N1212",
       "model": "50A7HAU (internal 50A6GA)",
       "region": "AU (Australia)",
       "soc": "MTK9602",
@@ -526,7 +545,8 @@
       }
     },
     {
-      "id": "V0000.09.61B.Q0704",
+      "id": "v0000.09.61b-q0704",
+      "label": "V0000.09.61B.Q0704",
       "model": "55E75LEVS",
       "region": "EU_A (BIH)",
       "soc": "MTK9618 (mt5879; aarch64 kernel, armhf userland)",
@@ -557,7 +577,8 @@
       }
     },
     {
-      "id": "V0000.09.62C.Q0924",
+      "id": "v0000.09.62c-q0924",
+      "label": "V0000.09.62C.Q0924",
       "model": "55U61KEVS; 75E86GAVS (retail 75U8KQTUK); 75E7KQ Pro; 65U6KE",
       "region": "EU_A (DEU); EU_A (HUN); AT/EU",
       "soc": "MTK9618 (aarch64 kernel, armhf userland)",
@@ -590,7 +611,8 @@
       }
     },
     {
-      "id": "V0000.09.09C.P0930",
+      "id": "v0000.09.09c-p0930",
+      "label": "V0000.09.09C.P0930",
       "model": "43A6K (internal 43A53FEVS_0011)",
       "region": "EU_A (SSDP region 0)",
       "soc": "MTK9602 (DevKit platform MTK9602_EU_A; armv7l)",
@@ -626,7 +648,8 @@
       }
     },
     {
-      "id": "V0000.09.09H.P0930",
+      "id": "v0000.09.09h-p0930",
+      "label": "V0000.09.09H.P0930",
       "model": "65C350LE (Toshiba-branded)",
       "region": "?",
       "soc": "?",
@@ -655,7 +678,8 @@
       }
     },
     {
-      "id": "V0000.09.62N.Q0923",
+      "id": "v0000.09.62n-q0923",
+      "label": "V0000.09.62N.Q0923",
       "model": "50U7DSE (internal 50U73SEVS_01, serial type 50U7SE)",
       "region": "EU_A (DEU)",
       "soc": "MTK9618 (mt16587/mt5879; aarch64 kernel, armhf userland)",
@@ -688,7 +712,8 @@
       }
     },
     {
-      "id": "V0000.06.10S.N1222",
+      "id": "v0000.06.10s-n1222",
+      "label": "V0000.06.10S.N1222",
       "model": "VS1165UD1_0400 (Toshiba/Vestel; retail model unconfirmed)",
       "region": "EU_A (DevKit platform MT9602_EU_A; country unconfirmed)",
       "soc": "MTK9602 (MT9602_EU_A; armv7l)",
@@ -718,7 +743,8 @@
       }
     },
     {
-      "id": "V0000.09.60A.Q0602",
+      "id": "v0000.09.60a-q0602",
+      "label": "V0000.09.60A.Q0602",
       "model": "65A85QEVS",
       "region": "EU_A (Czech Republic)",
       "soc": "MTK9618 (aarch64 kernel, 32-bit ARM userland)",
@@ -750,7 +776,8 @@
       }
     },
     {
-      "id": "V0000.09.60A.Q0707 (55U67LEVS)",
+      "id": "v0000.09.60a-q0707-55u67levs",
+      "label": "V0000.09.60A.Q0707 (55U67LEVS)",
       "model": "55U67LEVS (55U6LE series)",
       "region": "EU_A",
       "soc": "MTK9603",
@@ -783,7 +810,8 @@
       }
     },
     {
-      "id": "V0000.09.09O.P0930",
+      "id": "v0000.09.09o-p0930",
+      "label": "V0000.09.09O.P0930",
       "model": "75U7KQ; 65E86GEVS; 65A67GEVS (75U63KAVS / 65E8GE / 65A67GEVS_0002)",
       "region": "EU_A (CZE); EM_B (65E86GEVS); EU_A (DEU) (65A67GEVS)",
       "soc": "MTK9618 (mt5879; aarch64 kernel, armhf userland)",
@@ -820,7 +848,8 @@
       }
     },
     {
-      "id": "V0000.09.60A.Q0707 (65A70LAVT)",
+      "id": "v0000.09.60a-q0707-65a70lavt",
+      "label": "V0000.09.60A.Q0707 (65A70LAVT)",
       "model": "65A70LAVT (serial type 65A7NA)",
       "region": "AU (EM_C, countryID AUS)",
       "soc": "MTK9603 (MT5896)",
@@ -853,7 +882,8 @@
       }
     },
     {
-      "id": "V0000.09.60A.Q0602 (55U65QEVS)",
+      "id": "v0000.09.60a-q0602-55u65qevs",
+      "label": "V0000.09.60A.Q0602 (55U65QEVS)",
       "model": "55U65QEVS (retail 55U7QTUK; serial type 55U6QE)",
       "region": "EU_A (Great Britain)",
       "soc": "MTK9618 (aarch64 kernel 5.4.302, 32-bit ARM userland; mt5879)",
@@ -884,7 +914,8 @@
       }
     },
     {
-      "id": "09.61B.Q0704",
+      "id": "09.61b-q0704",
+      "label": "09.61B.Q0704",
       "model": "65U7NQTUK",
       "region": "UK",
       "soc": "unknown",
@@ -912,7 +943,8 @@
       }
     },
     {
-      "id": "V0000.09.60I.Q0804",
+      "id": "v0000.09.60i-q0804",
+      "label": "V0000.09.60I.Q0804",
       "model": "65U70QEVS (65U7QE)",
       "region": "EU_A (ESP)",
       "soc": "MT9655 (aarch64 native — unlike 100U7Q which is 32-bit ARM)",
@@ -943,7 +975,8 @@
       }
     },
     {
-      "id": "V02.09.50U.Q0311",
+      "id": "v02.09.50u-q0311",
+      "label": "V02.09.50U.Q0311",
       "model": "100U7SAU (SSDP modelName 100U7QE)",
       "region": "AU (EUEM AUS)",
       "soc": "MT9655 (aarch64 kernel 5.15.180, aarch64 userland)",
@@ -974,7 +1007,8 @@
       }
     },
     {
-      "id": "V0000.09.60L.Q0623",
+      "id": "v0000.09.60l-q0623",
+      "label": "V0000.09.60L.Q0623",
       "model": "55A6NV (platform model 55A60QUV)",
       "region": "BRA (Hisense_GetRegion AM; SSDP region ?)",
       "soc": "MTK9603",
@@ -1003,7 +1037,8 @@
       }
     },
     {
-      "id": "V0000.09.62M.Q0921",
+      "id": "v0000.09.62m-q0921",
+      "label": "V0000.09.62M.Q0921",
       "model": "85U7SE",
       "region": "AU (owner-confirmed; AU presets in applist)",
       "soc": "MTK9655 (MT5896 die, mt5877 family)",
@@ -1032,7 +1067,8 @@
       }
     },
     {
-      "id": "V0000.09.60V.Q0618",
+      "id": "v0000.09.60v-q0618",
+      "label": "V0000.09.60V.Q0618",
       "model": "65UR9S",
       "region": "?",
       "soc": "MT9655 (32-bit ARM userland)",
@@ -1061,7 +1097,8 @@
       }
     },
     {
-      "id": "V0000.09.09G.P0930",
+      "id": "v0000.09.09g-p0930",
+      "label": "V0000.09.09G.P0930",
       "model": "43E7HQ (internal 43A56FEVS)",
       "region": "FR (EU)",
       "soc": "MTK9602 (armv7l)",
@@ -1097,7 +1134,8 @@
       }
     },
     {
-      "id": "V0000.09.61B.Q0704 (EU_B)",
+      "id": "v0000.09.61b-q0704-eu-b",
+      "label": "V0000.09.61B.Q0704 (EU_B)",
       "model": "85U75LEVS (serial type 85U7LE)",
       "region": "EU_B (RUS)",
       "soc": "MTK9618 (aarch64 kernel 5.4.302, armhf userland)",
@@ -1127,7 +1165,8 @@
       }
     },
     {
-      "id": "V0000.07.50T.N1222",
+      "id": "v0000.07.50t-n1222",
+      "label": "V0000.07.50T.N1222",
       "model": "55U61KEVS",
       "region": "EU_A (DNK)",
       "soc": "MTK9618",
@@ -1157,7 +1196,8 @@
       }
     },
     {
-      "id": "V0000.09.60B.Q0516",
+      "id": "v0000.09.60b-q0516",
+      "label": "V0000.09.60B.Q0516",
       "model": "55U77SL (internal 55U73SEVS_26, serial type 55U7SE)",
       "region": "EU_B (RUS)",
       "soc": "MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland)",
@@ -1210,11 +1250,26 @@
       "gitgost-sa2"
     ],
     "extra_github": [
-      {"github": "vrunk11", "note": "65UR9S / V0000.09.60V.Q0618"},
-      {"github": "guyiyu", "note": "native-alvidaa input hiding and dock reordering"},
-      {"github": "MaxonT", "note": "native-alvidaa saved favorites first-frame hold"},
-      {"github": "sinimiini", "note": "43A5FE local-launcher checks"},
-      {"github": "lobobg8-hub", "note": "50C350LS / V0000.09.09M.P1124"}
+      {
+        "github": "vrunk11",
+        "note": "65UR9S / V0000.09.60V.Q0618"
+      },
+      {
+        "github": "guyiyu",
+        "note": "native-alvidaa input hiding and dock reordering"
+      },
+      {
+        "github": "MaxonT",
+        "note": "native-alvidaa saved favorites first-frame hold"
+      },
+      {
+        "github": "sinimiini",
+        "note": "43A5FE local-launcher checks"
+      },
+      {
+        "github": "lobobg8-hub",
+        "note": "50C350LS / V0000.09.09M.P1124"
+      }
     ],
     "extra_reddit": [
       "LulzTigre",

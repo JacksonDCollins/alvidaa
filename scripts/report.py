@@ -53,15 +53,26 @@ def norm_model(s):
     return re.sub(r"[^a-z0-9]", "", s.lower())
 
 
+def make_slug(label):
+    s = label.strip().lower()
+    s = re.sub(r"[()/,;]+", " ", s)
+    s = re.sub(r"[^a-z0-9.]+", "-", s).strip("-")
+    s = re.sub(r"-{2,}", "-", s)
+    s = re.sub(r"\.([a-z]\d{4})\b", r"-\1", s)
+    return s
+
+
 def load_rows():
     inv = json.loads(INV.read_text(encoding="utf-8"))
     rows = []
     for f in inv["firmwares"]:
+        label = f.get("label", f["id"])
         rows.append({
-            "nid": norm_id(f["id"]),
-            "base": base_fw(f["id"]),
+            "slug": f["id"],
+            "nid": norm_id(label),
+            "base": base_fw(label),
             "nm": norm_model(f.get("model", "")),
-            "id": f["id"],
+            "id": label,
             "model": f.get("model", "?"),
         })
     return inv, rows
@@ -70,18 +81,19 @@ def load_rows():
 def duplicate_check(rows, firmware, model):
     """Return (blockers, warnings) for the proposed row."""
     nid, base, nm = norm_id(firmware), base_fw(firmware), norm_model(model)
+    slug = make_slug(firmware)
     blockers, warnings = [], []
     for r in rows:
-        if r["nid"] == nid:
-            blockers.append(f"firmware id {firmware!r} is already recorded as row "
-                            f"{r['id']!r} (model {r['model']!r})")
+        if r["nid"] == nid or r["slug"] == slug:
+            blockers.append(f"firmware {firmware!r} (slug {slug!r}) is already recorded as row "
+                            f"{r['id']!r} (slug {r['slug']!r}, model {r['model']!r})")
         elif r["base"] == base and nm and r["nm"] and (nm in r["nm"] or r["nm"] in nm):
             blockers.append(f"firmware {base!r} already has row {r['id']!r} whose model "
                             f"{r['model']!r} aliases {model!r} — same device?")
         elif r["base"] == base:
             warnings.append(f"firmware base {base!r} already exists as {r['id']!r} "
                             f"(model {r['model']!r}) — different model, keep the "
-                            f"qualifier that disambiguates the id")
+                            f"qualifier that disambiguates the label")
     return blockers, warnings
 
 
@@ -185,7 +197,8 @@ def main():
     print(f"==> index row added to docs/models/README.md")
 
     inv["firmwares"].append({
-        "id": firmware,
+        "id": make_slug(firmware),
+        "label": firmware,
         "model": model,
         "region": region,
         "soc": soc,
