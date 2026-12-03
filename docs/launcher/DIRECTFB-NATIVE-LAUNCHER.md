@@ -85,11 +85,11 @@ The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-run
 python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
   --output firmware/55a7kau-09.09o/arm-runtime
 
-# Cross-build the ARMv7 binaries (writes to gitignored firmware/directfb-launcher/):
+# Cross-build the ARMv7 binaries (writes to gitignored firmware/directfb-launcher/;
+# uses the bundled clean-room DirectFB ABI header in backends/directfb-launcher/dfb_abi):
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --native-ui \
-  --arm-runtime firmware/55a7kau-09.09o/arm-runtime \
-  --vendor-headers /path/to/private-vendor-directfb-headers
+  --arm-runtime firmware/55a7kau-09.09o/arm-runtime
 
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --supervisor \
@@ -103,7 +103,8 @@ python3 backends/directfb-launcher/tv-runner/run-fmtv.py \
 ```
 
 No vendor binaries, vendor headers, keys, or firmware dumps are included in the
-repository. All safety/recovery rules apply: no writes to read-only partitions,
+repository (`dfb_abi/include/directfb.h` is a clean-room MIT C ABI declaration).
+All safety/recovery rules apply: no writes to read-only partitions,
 no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
 
 ## Path to becoming the rooted default (graduation criteria)

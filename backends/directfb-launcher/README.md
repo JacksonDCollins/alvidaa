@@ -58,9 +58,11 @@ playback.
 
 The cross-build and supervised TV trial scripts live in `tv-runner/`:
 
-- `tv-runner/build-fmtv.py --native-ui --arm-runtime <dir> --vendor-headers <dir>`:
-  cross-builds the ARMv7 binary and runs the `runtime_compat/check_cxx_abi.py`
-  ABI gate. Outputs land under gitignored `firmware/directfb-launcher/`.
+- `tv-runner/build-fmtv.py --native-ui --arm-runtime <dir>`:
+  cross-builds the ARMv7 binary using the bundled clean-room `dfb_abi` DirectFB
+  C ABI header (override with `--vendor-headers <dir>` if needed) and runs the
+  `runtime_compat/check_cxx_abi.py` ABI gate (pass `--tv-libstdcxx <path>` on
+  non-55A7KAU models). Outputs land under gitignored `firmware/directfb-launcher/`.
 - `tv-runner/run-fmtv.py --execute --interactive --candidate <dir> --host <tv-ip> --port <ssh-port>`:
   stages the binary into TV tmpfs, temporarily stops stock `hisenseUI`, runs
   the DirectFB launcher, and restores stock `hisenseUI` on the same boot when

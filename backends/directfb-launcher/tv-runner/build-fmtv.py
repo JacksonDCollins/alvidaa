@@ -42,6 +42,9 @@ def check_glibc_versions(binary: Path, max_version: tuple[int, ...] = (2, 30)) -
 
 
 def resolve_runtime(archive: Path, vendor: Path, vendor_egl: Path | None) -> dict:
+    vendor_flags = ['-I' + str(vendor / 'include')]
+    if (vendor / 'lib').is_dir():
+        vendor_flags.append('-I' + str(vendor / 'lib'))
     egl_flags = ['-I' + str(vendor_egl)] if vendor_egl else []
     runtime_json = archive / 'runtime.json'
     if runtime_json.is_file():
@@ -63,8 +66,7 @@ def resolve_runtime(archive: Path, vendor: Path, vendor_egl: Path | None) -> dic
             use_cxa_shim = gcc_major >= 15
             common = [
                 '--sysroot=' + str(sysroot),
-                '-I' + str(vendor / 'include'),
-                '-I' + str(vendor / 'lib'),
+                *vendor_flags,
                 *egl_flags,
                 '-I' + str(deps / 'include/freetype2'),
                 '-I' + str(deps / 'include'),
@@ -102,8 +104,7 @@ def resolve_runtime(archive: Path, vendor: Path, vendor_egl: Path | None) -> dic
         '-B' + str(lib_dir) + '/',
         '-L' + str(lib_dir),
         '-L' + str(sysroot / 'lib/arm-linux-gnueabihf'),
-        '-I' + str(vendor / 'include'),
-        '-I' + str(vendor / 'lib'),
+        *vendor_flags,
         *egl_flags,
         '-I' + str(sysroot / 'usr/include/freetype2'),
         '-I' + str(hb / 'src'),
@@ -159,8 +160,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--arm-runtime', type=Path, default=Path(os.environ.get('ALVIDAA_ARM_RUNTIME', '')),
                         help='ARMv7 cross-toolchain/sysroot directory (or set ALVIDAA_ARM_RUNTIME)')
     parser.add_argument('--vendor-headers', type=Path,
-                        default=Path(os.environ.get('ALVIDAA_VENDOR_HEADERS', str(ROOT / 'firmware/55a7kau-09.09o/linux-gui-recon/vendor-source'))),
-                        help='Private vendor DirectFB headers directory (or set ALVIDAA_VENDOR_HEADERS)')
+                        default=Path(os.environ.get('ALVIDAA_VENDOR_HEADERS', str(SOURCE / 'dfb_abi'))),
+                        help='DirectFB headers directory (default: bundled clean-room dfb_abi; override via flag or ALVIDAA_VENDOR_HEADERS)')
     parser.add_argument('--vendor-egl-headers', type=Path, default=egl_default,
                         help='Optional vendor EGL/GLES2 headers directory (or set ALVIDAA_VENDOR_EGL_HEADERS)')
     parser.add_argument('--tv-libstdcxx', type=Path,
