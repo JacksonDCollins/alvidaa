@@ -34,6 +34,29 @@ int main(){
   device.st_mode=S_IFREG|0660;assert(!graphics_device_matches(i,device));
   device.st_mode=S_IFCHR|0600;assert(!graphics_device_matches(i,device));
  }
+ {
+  // Multi-model graphics device group resolution: MTK9602 (3010/3013/3016)
+  struct stat fusion={},fb={},mali={};
+  fusion.st_mode=S_IFCHR|0660;fusion.st_uid=0;fusion.st_gid=3010;
+  fb.st_mode=S_IFCHR|0660;fb.st_uid=0;fb.st_gid=3013;
+  mali.st_mode=S_IFCHR|0660;mali.st_uid=0;mali.st_gid=3016;
+  gid_t g[3]={};size_t n=0;
+  assert(resolve_graphics_groups(&fusion,&fb,&mali,g,n)&&n==3&&g[0]==3010&&g[1]==3013&&g[2]==3016);
+  // MTK9655 (dfb 3038, no fb0, mali 3040)
+  fusion.st_gid=3038;mali.st_gid=3040;
+  assert(resolve_graphics_groups(&fusion,nullptr,&mali,g,n)&&n==2&&g[0]==3038&&g[1]==3040);
+  // Deduplicates shared dfb group between fusion0 and fb0
+  fb.st_gid=3038;
+  assert(resolve_graphics_groups(&fusion,&fb,&mali,g,n)&&n==2&&g[0]==3038&&g[1]==3040);
+  // Rejects low GID, wrong UID, missing fusion0, or invalid fb0
+  fusion.st_gid=5;assert(!resolve_graphics_groups(&fusion,nullptr,nullptr,g,n));
+  fusion.st_gid=3038;fb.st_uid=311;assert(!resolve_graphics_groups(&fusion,&fb,nullptr,g,n));
+  assert(!resolve_graphics_groups(nullptr,nullptr,nullptr,g,n));
+  // Allowlisted process name
+  assert(!strcmp(resolve_process_name(nullptr),"hisenseUI"));
+  assert(!strcmp(resolve_process_name("SystemUI"),"SystemUI"));
+  assert(!strcmp(resolve_process_name("evil"),"hisenseUI"));
+ }
  int output=open("/dev/null",O_WRONLY);assert(output>=0);assert(dup2(output,3)==3);if(output!=3)close(output);
  {
   TrialApplication app;

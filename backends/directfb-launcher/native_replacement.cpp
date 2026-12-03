@@ -38,10 +38,36 @@ int alvidaa_loader_prepare_client(void);
 #include <unistd.h>
 
 using namespace hs::appmanager;
-static const gid_t graphics_groups[]={3010,3013};
-static bool graphics_device_matches(unsigned index,const struct stat& device) {
+static const gid_t graphics_groups[] __attribute__((unused))={3010,3013};
+static bool __attribute__((unused)) graphics_device_matches(unsigned index,const struct stat& device) {
     return index<2&&S_ISCHR(device.st_mode)&&device.st_uid==0&&
            device.st_gid==graphics_groups[index]&&(device.st_mode&0060)==0060;
+}
+static bool graphics_device_valid_gid(const struct stat& device,gid_t& gid_out) {
+    if(!S_ISCHR(device.st_mode)||device.st_uid!=0||device.st_gid<100||(device.st_mode&0060)!=0060)return false;
+    gid_out=device.st_gid;
+    return true;
+}
+static void append_unique_gid(gid_t out[3],size_t& count,gid_t gid) {
+    for(size_t i=0;i<count;++i)if(out[i]==gid)return;
+    if(count<3)out[count++]=gid;
+}
+static bool resolve_graphics_groups(const struct stat* fusion,const struct stat* fb,const struct stat* mali,
+                                    gid_t out[3],size_t& count) {
+    count=0;
+    gid_t gid=0;
+    if(!fusion||!graphics_device_valid_gid(*fusion,gid))return false;
+    append_unique_gid(out,count,gid);
+    if(fb){
+        if(!graphics_device_valid_gid(*fb,gid))return false;
+        append_unique_gid(out,count,gid);
+    }
+    if(mali&&graphics_device_valid_gid(*mali,gid))append_unique_gid(out,count,gid);
+    return count>0;
+}
+static const char* resolve_process_name(const char* preferred) {
+    if(preferred&&!strcmp(preferred,"SystemUI"))return "SystemUI";
+    return "hisenseUI";
 }
 static volatile sig_atomic_t stopping;
 static bool navigation_only=false;
@@ -1302,28 +1328,27 @@ int main(int argc,char** argv) {
     }
     pid_t parent=getppid();if(parent<=1||geteuid()!=0)return 125;
     struct rlimit core={0,0};if(setrlimit(RLIMIT_CORE,&core))return 125;
-    // The stock launcher belongs to fusion (3010). Clearing every group makes
-    // /dev/fusion0 (root:3010, 0660) inaccessible even while stock UI is alive.
-    // The next traced failure was /dev/fb0 EACCES (root:3013, 0660).
-    // Keep these two verified device groups, not stock's administrative caps.
+    // Keep verified graphics device groups dynamically (MTK9602: fusion 3010,
+    // fb 3013, mali 3016; MTK9655: dfb 3038, mali), never stock's admin caps.
+    gid_t groups[3]={};size_t group_count=0;
     if(!check){
-        const char* devices[]={"/dev/fusion0","/dev/fb0"};
-        for(unsigned i=0;i<2;++i){struct stat device={};if(lstat(devices[i],&device)||!graphics_device_matches(i,device))return 125;}
+        struct stat fusion={},fb={},mali={};
+        if(lstat("/dev/fusion0",&fusion))return 125;
+        const struct stat* fb_ptr=nullptr;
+        if(!lstat("/dev/fb0",&fb))fb_ptr=&fb;
+        else if(errno!=ENOENT)return 125;
+        const struct stat* mali_ptr=nullptr;
+        if(!lstat("/dev/mali0",&mali))mali_ptr=&mali;
+        if(!resolve_graphics_groups(&fusion,fb_ptr,mali_ptr,groups,group_count))return 125;
     }
-    // The Mali driver node is root:mali (3016, 0660); stock hisenseUI holds that group.
-    // The launcher is GPU-only: always keep group 3016 when /dev/mali0 matches. Without it
-    // eglInitialize fails (TV trial fmtv-20261201T051511Z) and the UI exits with the error.
-    gid_t groups[3]={graphics_groups[0],graphics_groups[1],3016};size_t group_count=2;
-    struct stat mali={};
-    if(!check&&!lstat("/dev/mali0",&mali)&&S_ISCHR(mali.st_mode)&&mali.st_uid==0&&
-       mali.st_gid==3016&&(mali.st_mode&0060)==0060)group_count=3;
     if(setgroups(check?0:group_count,check?nullptr:groups)||setgid(311)||setuid(311))return 125;
     __user_cap_header_struct cap_header={_LINUX_CAPABILITY_VERSION_3,0};
     __user_cap_data_struct caps[2]={};
     if(syscall(SYS_capget,&cap_header,caps)||caps[0].effective||caps[1].effective)return 125;
     if(!check)report("uid311-graphics-groups-no-effective-capabilities");
     if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))return 125;
-    if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":"hisenseUI",0,0,0))return 125;
+    const char* proc_name=resolve_process_name(getenv("ALVIDAA_PROC_NAME"));
+    if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":proc_name,0,0,0))return 125;
     if(!alvidaa_loader_prepare_client())return 125;
     struct sigaction sa={};sigemptyset(&sa.sa_mask);sa.sa_handler=deadline;
     if(sigaction(SIGALRM,&sa,nullptr))return 125;
@@ -1338,16 +1363,22 @@ int main(int argc,char** argv) {
     if(firmware_mode&&!capture_routes)return 125;
     boost::shared_ptr<TrialApplication> concrete(new TrialApplication);
     boost::shared_ptr<AppInterface> app=concrete;application=concrete.get();
-    for(const char* lib:{"/usr/local/lib/libframe.so","/usr/local/lib/libcsp-lmq-r2tcp.so","/usr/local/lib/libapp-manager-client.so"})
+    for(const char* lib:{"/usr/local/lib/libframe.so","/usr/local/lib/libapp-manager-client.so"})
         if(!dlopen(lib,RTLD_NOW|RTLD_GLOBAL)){report("load-failed");_exit(125);}
+    const auto queue_pref=native_model_abi::parse_queue_preference(getenv("ALVIDAA_IPC_QUEUE"));
+    const auto queue_family=native_model_abi::open_queue_library(queue_pref);
+    if(queue_family==native_model_abi::QueueFamily::Unknown){report("load-failed");_exit(125);}
+    const auto queue=native_model_abi::resolve_queue(native_model_abi::default_resolve,nullptr,queue_family);
+    if(!queue.valid()){report("ipc-transport-failed");_exit(125);}
+    if(dprintf(3,"{\"stage\":\"ipc-transport\",\"queue\":\"%s\"}\n",queue.family_name)<0)stopping=1;
     load_symbol<void(*)()>("cspOsalInitOnce")();load_symbol<void(*)()>("cspOsalInitThread")();load_symbol<void(*)()>("cspDebugInit")();
     alignas(8) unsigned char proxy[0x1078]={},process[8]={};
     const std::string host("127.0.0.1"),port("12321"),name("launcher");
-    load_symbol<void(*)(void*,const std::string&,const std::string&,bool)>("_ZN3lmq2r23tcp5ProxyC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESA_b")(proxy,host,port,false);
-    if(load_symbol<int(*)(void*)>("_ZN3lmq2r23tcp5Proxy10initializeEv")(proxy))_exit(126);
-    void* server=load_symbol<void*(*)(void*)>("_ZN3lmq2r23tcp5Proxy9getServerEv")(proxy);if(!server)_exit(126);
+    queue.proxy_ctor(proxy,host,port,false);
+    if(queue.proxy_init(proxy))_exit(126);
+    void* server=queue.proxy_get_server(proxy);if(!server)_exit(126);
     load_symbol<void(*)(void*)>("_ZN5frame7Process11getInstanceEv")(process);
-    load_symbol<void(*)(void*,void*)>("_ZN5frame7Process12setLmqServerEP17_lmqServer_struct")(process,server);
+    queue.process_set_server(process,server);
     load_symbol<void(*)(void*)>("_ZN5frame7Process5spawnEv")(process);
     load_symbol<void(*)()>("_ZN2hs9apmclient14ApmClientProxy21CreateAppManagerProxyEv")();
     void* client=load_symbol<void*(*)()>("_ZN2hs9apmclient16AppManagerClient11getInstanceEv")();if(!client)_exit(126);

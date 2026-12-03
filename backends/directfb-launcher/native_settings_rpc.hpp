@@ -22,40 +22,69 @@ public:
     // ABI injection is for host tests, never reachable through command metadata.
     struct Abi {
         void* root=nullptr;
+        native_model_abi::Family family=native_model_abi::Family::LoModelRpc;
         int (*type)(void*,const std::string&)=nullptr;
         int (*connect)(void*,const std::string&,lomodelapi::Observer*,void*&)=nullptr;
         void (*disconnect)(void*,const std::string&,lomodelapi::Observer*,void*)=nullptr;
+        int (*connect_ki)(void*,const std::string&,kimodelapi::Observer*,void*&)=nullptr;
+        void (*disconnect_ki)(void*,const std::string&,kimodelapi::Observer*,void*)=nullptr;
         int (*integer)(void*)=nullptr;int (*minimum)(void*)=nullptr;int (*maximum)(void*)=nullptr;
         void (*string)(void*,std::string&)=nullptr;
         void (*size)(void*,int&)=nullptr;void (*vector)(void*,std::vector<std::string>&)=nullptr;
         void (*intSize)(void*,int&)=nullptr;void (*intVector)(void*,std::vector<int>&)=nullptr;
         int (*setInteger)(void*,int)=nullptr;void (*setString)(void*,const std::string&)=nullptr;
         void (*invoke)(void*,unsigned&,const std::vector<lomodelapi::Argument>&)=nullptr;
+        void (*invoke_ki)(void*,unsigned&,const std::vector<kimodelapi::Argument>&)=nullptr;
     };
 private:
-    struct Action final:lomodelapi::ObserverAction {
+    struct Action final:native_model_abi::ActionSink {
         std::mutex mutex;std::deque<Observation> events;Tag tag;unsigned request=0;bool invalid=false;
-        void invalidated()override{std::lock_guard<std::mutex> l(mutex);invalid=true;}
-        void result(unsigned id,const std::vector<lomodelapi::Argument>& values)override{
+        native_model_abi::DualObserverAction dual;
+        Action():dual(*this){}
+        void on_invalidated()override{std::lock_guard<std::mutex> l(mutex);invalid=true;}
+        void on_result(unsigned id,const std::vector<lomodelapi::Argument>& values)override{
             // Never copy result strings: a verdict schema is not yet qualified.
-            if(values.size()>32){invalidated();return;}
+            if(values.size()>32){on_invalidated();return;}
             push(id,false,int(values.size()));
         }
-        void error(unsigned id,int code)override{push(id,true,code);}
+        void on_error(unsigned id,int code)override{push(id,true,code);}
         void push(unsigned id,bool error,int code){std::lock_guard<std::mutex> l(mutex);if(events.size()>=32){invalid=true;return;}Observation e;e.tag=tag;e.request=id;e.error=error;e.code=code;events.push_back(e);}
     };
     Abi abi_;std::recursive_mutex& gate_;NativeModelService* model_=nullptr;
     std::unique_ptr<Action> action_;void* actionAccess_=nullptr;std::string actionKey_;
     uint64_t lastAdmissionWallMs_=0;
-    bool attach(const char* key,int type,lomodelapi::Observer* observer,void*& access){
-        if(!abi_.root||!abi_.type||!abi_.connect||!abi_.disconnect||abi_.type(abi_.root,key)!=type)return false;
-        if(abi_.connect(abi_.root,key,observer,access)<0||!access)return false;
+    bool isKi()const{return abi_.family==native_model_abi::Family::KiModelRpc;}
+    bool hasInvoke()const{return isKi()?(abi_.invoke_ki!=nullptr):(abi_.invoke!=nullptr);}
+    void invokeAction(void* access,unsigned& requestId,const std::vector<lomodelapi::Argument>& args){
+        if(isKi()){
+            std::vector<kimodelapi::Argument> ki;ki.reserve(args.size());
+            for(const auto& a:args){kimodelapi::Argument ka(a.index,a.value);ka.reserved_type=a.reserved_type;ka.reserved_flags=a.reserved_flags;ki.push_back(ka);}
+            abi_.invoke_ki(access,requestId,ki);
+        }else{
+            abi_.invoke(access,requestId,args);
+        }
+    }
+    bool attachObserver(const char* key,int type,Action* act,void*& access){
+        if(!abi_.root||!abi_.type||abi_.type(abi_.root,key)!=type)return false;
+        if(isKi()){
+            if(!abi_.connect_ki||!abi_.disconnect_ki)return false;
+            if(abi_.connect_ki(abi_.root,key,act?&act->dual.ki:nullptr,access)<0||!access)return false;
+        }else{
+            if(!abi_.connect||!abi_.disconnect)return false;
+            if(abi_.connect(abi_.root,key,act?&act->dual.lo:nullptr,access)<0||!access)return false;
+        }
         return (*reinterpret_cast<const std::ptrdiff_t* const*>(access))[-2]==0;
+    }
+    bool attach(const char* key,int type,void* unused,void*& access){(void)unused;return attachObserver(key,type,nullptr,access);}
+    void disconnectKey(const char* key,Action* act,void* access){
+        if(!access)return;
+        if(isKi()){if(abi_.disconnect_ki)abi_.disconnect_ki(abi_.root,key,act?&act->dual.ki:nullptr,access);}
+        else{if(abi_.disconnect)abi_.disconnect(abi_.root,key,act?&act->dual.lo:nullptr,access);}
     }
     struct Connection {
         NativeSettingsRpc& owner;const char* key;void* access=nullptr;
         Connection(NativeSettingsRpc& o,const char* k):owner(o),key(k){}
-        ~Connection(){if(access)owner.abi_.disconnect(owner.abi_.root,key,nullptr,access);}
+        ~Connection(){owner.disconnectKey(key,nullptr,access);}
     };
     bool number(const char* key,int& value){Connection c(*this,key);if(!abi_.integer||!attach(key,1,nullptr,c.access))return false;value=abi_.integer(c.access);return true;}
     bool text(const char* key,std::string& value,size_t bound){Connection c(*this,key);if(!abi_.string||!attach(key,2,nullptr,c.access))return false;abi_.string(c.access,value);if(value.size()>bound){value.clear();return false;}return true;}
@@ -85,7 +114,7 @@ private:
         if(v<std::numeric_limits<int>::min()||v>std::numeric_limits<int>::max())return false;
         out=int(v);return true;
     }
-    void disconnectAction(){if(actionAccess_)abi_.disconnect(abi_.root,actionKey_,action_.get(),actionAccess_);actionAccess_=nullptr;action_.reset();actionKey_.clear();}
+    void disconnectAction(){if(actionAccess_)disconnectKey(actionKey_.c_str(),action_.get(),actionAccess_);actionAccess_=nullptr;action_.reset();actionKey_.clear();}
     bool gateAllowed(const native_settings::CapabilityGate& g){
         if(!g.key)return true;
         if(!abi_.root||!abi_.type)return false;
@@ -263,18 +292,26 @@ public:
     NativeSettingsRpc(Abi abi,std::recursive_mutex& gate):abi_(abi),gate_(gate){}
     explicit NativeSettingsRpc(NativeModelService& model):gate_(model.rpc_mutex_),model_(&model){
         std::lock_guard<std::recursive_mutex> l(gate_);
-        abi_.root=model.root_;abi_.type=model.type_;abi_.connect=model.connect_;abi_.disconnect=model.disconnect_;
-        abi_.integer=model.integer_;abi_.string=model.get_;abi_.invoke=model.invoke_;
-#define RPC(field,type,name) abi_.field=reinterpret_cast<type>(dlsym(RTLD_DEFAULT,name))
-        RPC(minimum,int(*)(void*),"_ZN10lomodelrpc24AccessNumericIntegerImpl6getMinEv");
-        RPC(maximum,int(*)(void*),"_ZN10lomodelrpc24AccessNumericIntegerImpl6getMaxEv");
-        RPC(setInteger,int(*)(void*,int),"_ZN10lomodelrpc24AccessNumericIntegerImpl8setValueEi");
-        RPC(setString,void(*)(void*,const std::string&),"_ZN10lomodelrpc16AccessStringImpl8setValueERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
-        RPC(size,void(*)(void*,int&),"_ZN10lomodelrpc22AccessVectorStringImpl7getSizeERi");
-        RPC(vector,void(*)(void*,std::vector<std::string>&),"_ZN10lomodelrpc22AccessVectorStringImpl9getVectorERSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS7_EE");
-        RPC(intSize,void(*)(void*,int&),"_ZN10lomodelrpc30AccessVectorNumericIntegerImpl7getSizeERi");
-        RPC(intVector,void(*)(void*,std::vector<int>&),"_ZN10lomodelrpc30AccessVectorNumericIntegerImpl9getVectorERSt6vectorIiSaIiEE");
-#undef RPC
+        const auto& s=model.symbols_;
+        abi_.root=model.root_;
+        abi_.family=s.family;
+        abi_.type=s.get_object_type;
+        abi_.connect=s.connect_lo;
+        abi_.disconnect=s.disconnect_lo;
+        abi_.connect_ki=s.connect_ki;
+        abi_.disconnect_ki=s.disconnect_ki;
+        abi_.integer=s.get_int;
+        abi_.minimum=s.get_min;
+        abi_.maximum=s.get_max;
+        abi_.string=s.get_string;
+        abi_.size=s.get_vstr_size;
+        abi_.vector=s.get_vstr_vector;
+        abi_.intSize=s.get_vint_size;
+        abi_.intVector=s.get_vint_vector;
+        abi_.setInteger=s.set_int;
+        abi_.setString=s.set_string;
+        abi_.invoke=s.invoke_action_lo;
+        abi_.invoke_ki=s.invoke_action_ki;
     }
     ~NativeSettingsRpc(){std::lock_guard<std::recursive_mutex> l(gate_);disconnectAction();}
     NativeSettingsRpc(const NativeSettingsRpc&)=delete;NativeSettingsRpc& operator=(const NativeSettingsRpc&)=delete;
@@ -511,11 +548,11 @@ public:
             return true;
         }
         const bool isSourceAdmission=s.type==StepType::SourceAdmission&&std::strcmp(s.key,"kilby.sl2.action.source.channel.search")==0;
-        if((s.type!=StepType::Action&&!isSourceAdmission)||!abi_.invoke||action_)return false;
+        if((s.type!=StepType::Action&&!isSourceAdmission)||!hasInvoke()||action_)return false;
         // StringThenIntegers remains disabled: textual Argument ABI does not
         // establish the SDK's typed mixed-argument conversion contract.
         action_.reset(new Action);action_->tag=tag;actionKey_=s.key;
-        if(!attach(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
+        if(!attachObserver(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
         std::vector<lomodelapi::Argument> args;
         if(isSourceAdmission){
             uint64_t wallMs=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -528,7 +565,7 @@ public:
         }
         unsigned requestId=0;
         if(!admit()){disconnectAction();return false;}
-        abi_.invoke(actionAccess_,requestId,args);
+        invokeAction(actionAccess_,requestId,args);
         {std::lock_guard<std::mutex> eventLock(action_->mutex);action_->request=requestId;}
         return true; // Submission only. An action result is not settlement.
     }
@@ -550,14 +587,14 @@ public:
         const bool isBtPair=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.bluetooth.pair.choose")==0&&s.arguments.size()==1&&(s.arguments[0]=="0"||s.arguments[0]=="1");
         const bool isTuneStop=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.channel.search.stop")==0&&s.arguments.empty();
         const bool isTuneFinish=s.type==StepType::Action&&std::strcmp(s.key,"kilby.sl2.action.channel.search.finish")==0&&s.arguments.empty();
-        if((!isBtStop&&!isBtPair&&!isTuneStop&&!isTuneFinish)||!abi_.invoke||action_)return false;
+        if((!isBtStop&&!isBtPair&&!isTuneStop&&!isTuneFinish)||!hasInvoke()||action_)return false;
         action_.reset(new Action);action_->tag=tag;actionKey_=s.key;
-        if(!attach(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
+        if(!attachObserver(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
         std::vector<lomodelapi::Argument> args;
         for(size_t i=0;i<s.arguments.size();++i)args.emplace_back(int8_t(i),s.arguments[i]);
         unsigned requestId=0;
         if(!admit()){disconnectAction();return false;}
-        abi_.invoke(actionAccess_,requestId,args);
+        invokeAction(actionAccess_,requestId,args);
         {std::lock_guard<std::mutex> eventLock(action_->mutex);action_->request=requestId;}
         return true;
     }
