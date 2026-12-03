@@ -128,20 +128,42 @@ without a device observation stays labelled as a claim.
       Tracked in [DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md)
       and [FUTURE-WANTS.md](backends/directfb-launcher/FUTURE-WANTS.md) before
       making Lane 4 the default rooted launcher:
-      - Compress static assets on flash (PNG/JPEG decoded at load or `/dev/shm`,
-        bringing `/var/local` install size from ~47.4 MiB down to <8 MiB).
-      - Extract 55A7KAU P1015 constants (`secure_exec`/JS hashes, UIDs/GIDs,
-        paths, hotkey table) into a model profile and test on a second SoC
-        family (MTK9618 or MTK9655 `SystemUI`).
-      - Add a temporary stock TV Settings escape hatch for Wi-Fi / Bluetooth /
-        Channels / PIN / Atmos without needing SSH.
-      - Port remaining Lane 3 (`native-alvidaa.js`) UI/prefs to `alvidaa/shell.cpp`:
+      - [x] Compress static assets on flash (`FRA2` zlib-compressed `.rgba` rasters;
+        standard `/var/local` install drops from ~47.4 MiB to 5.97 MiB).
+      - [x] Add a temporary stock TV Settings escape hatch (`Open stock TV Settings
+        (temporary)` row + read-only physical Home-key return in `alvidaa-supervisor`).
+      - [x] Port remaining Lane 3 (`native-alvidaa.js`) UI/prefs to `alvidaa/shell.cpp`:
         gallery backdrops + `alvidaa_wallpaper` switcher, 16 studio hardware/door
         PNGs (`tools/launcher-host/input-art/png/`), `alvidaa_hidden_inputs`,
         `alvidaa_input_order`, and `alvidaa_boot_input`.
-      - Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
+      - [x] Native TV settings parity with runtime capability discovery
+        (`native_settings_capabilities.hpp`): Picture/Sound/HDMI-CEC/Accessibility/
+        System/Parental scalars, dynamic language/timezone/age tables, MEMC/Atmos/
+        AudioOutput hardware gates, InputLocks, Wi-Fi/Ethernet, Bluetooth,
+        ResetPicture/ResetSound, and Australian DVB-T tuning (verified via unit
+        tests, ARMv7 build, and read-only live 55A7KAU RPC probe).
+      - [ ] Live 55A7KAU in-person verification of mutating native settings writes
+        (Wi-Fi connect, Ethernet switch, Bluetooth pairing, picture/sound resets,
+        DVB-T tuning) and physical-remote Home-key return from the stock Settings
+        escape hatch.
+      - [ ] Remaining non-everyday native TV settings (covered by the stock Settings
+        escape hatch in the meantime):
+        - Channel list / favourites editing (`ChannelEdit` / `ChannelAttributeSet`):
+          recover `lomodelrpc::AccessTableImpl::createIterator` ABI and verify
+          mixed-type `StepType::StringThenIntegers` `Argument` marshaling on device.
+        - Parental PIN unlock/change (`PinConfirm` / `ChangePin` + writable
+          `ParentalLock`): requires a vendor auth-verdict path without violating the
+          no-stored-PIN-read safety boundary.
+        - Non-Australian broadcast tuning profiles (DVB-C, DVB-S, ATSC, ISDB).
+        - Niche / pro sub-menus: 5-band audio EQ, 2/20-point white balance / CMS,
+          and custom input renaming.
+      - [ ] Extract 55A7KAU P1015 constants (`secure_exec`/JS hashes, UIDs/GIDs,
+        paths, hotkey table) into a model profile and validate on a second SoC
+        family (MTK9618 or MTK9655 `SystemUI`), including multi-model runtime
+        settings capability probing.
+      - [ ] Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
         Lane 3 (`tools/launcher-host/native-alvidaa.js`).
-      - Retire legacy on-TV Node (`phoenix`) supervisor scripts once Group 3
+      - [ ] Retire legacy on-TV Node (`phoenix`) supervisor scripts once Group 3
         (`alvidaa-supervisor`) is live-verified on 55A7KAU.
 
 ## Next — from the Android TV launchers
