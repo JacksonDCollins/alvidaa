@@ -15,6 +15,7 @@ import io
 import json
 import os
 import posixpath
+import secrets
 import shlex
 import shutil
 import stat
@@ -391,6 +392,22 @@ class LocalRootBackend:
         return {'skipped': True, 'reason': 'offline local-root backend'}
 
 
+BUSYBOX = '/usr/local/bin/busybox'
+
+
+def remote_applet(name: str) -> str:
+    return (f'tv_{name}() {{ if command -v {name} >/dev/null; then {name} "$@"; '
+            f'else {shlex.quote(BUSYBOX)} {name} "$@"; fi; }}; ')
+
+
+def private_staging_dir(parent: str) -> str:
+    path = posixpath.join(parent, '.alvidaa-' + secrets.token_hex(16))
+    # Arm cleanup only after exclusive creation; never touch a colliding name.
+    return (remote_applet('rmdir') + f'd={shlex.quote(path)}; umask 077; mkdir "$d" || exit 1; '
+            "trap 'rc=$?; rm -f \"$d/file\" && tv_rmdir \"$d\" || exit 1; exit \"$rc\"' 0; "
+            "trap 'exit 1' HUP INT TERM; ")
+
+
 class SshBackend:
     """Executes checked commands on a live TV over key-only SSH (only with --execute)."""
 
@@ -421,8 +438,8 @@ class SshBackend:
     def check_rollback_paths(self, paths: list[str]) -> None:
         # Check parents first. No less-privileged process can replace the next component.
         names = ' '.join(shlex.quote(p) for p in rollback_components(self.guard, paths))
-        cmd = ('for p in ' + names + '; do [ ! -L "$p" ] || exit 1; [ -e "$p" ] || continue; '
-               'set -- $(stat -c "%u %a %h" "$p") || exit 1; [ "$#" = 3 ] && [ "$1" = 0 ] && '
+        cmd = (remote_applet('stat') + 'for p in ' + names + '; do [ ! -L "$p" ] || exit 1; [ -e "$p" ] || continue; '
+               'attrs=$(tv_stat -c "%u %a %h" "$p") || exit 1; set -- $attrs; [ "$#" = 3 ] && [ "$1" = 0 ] && '
                '[ $((0$2 & 022)) = 0 ] && { [ -d "$p" ] || { [ -f "$p" ] && [ "$3" = 1 ]; }; } || exit 1; done')
         if self._run(cmd, check=False).returncode != 0:
             raise RuntimeError('Untrusted rollback path; keep files and recover manually')
@@ -436,11 +453,11 @@ class SshBackend:
         # Linking physically leaves the original in place and never traverses a final symlink.
         backup = posixpath.join(posixpath.dirname(posixpath.dirname(path)), 'backup')
         cmd = (f'p={shlex.quote(self.guard.normalize_tv_path(path))}; [ ! -L "$p" ] || exit 1; '
-               f'[ -e "$p" ] || exit 3; d=$(mktemp -d {shlex.quote(backup + "/prefs.XXXXXX")}) || exit 1; '
-               "trap 'rm -f \"$d/file\"; rmdir \"$d\"' EXIT; "
+               '[ -e "$p" ] || exit 3; ' + private_staging_dir(backup) + remote_applet('stat') +
                'ln -P "$p" "$d/file" && [ ! -L "$d/file" ] && [ -f "$d/file" ] && '
-               '[ "$(stat -c %u "$d/file")" = "$(stat -c %u "${p%/*}")" ] && '
-               '[ "$(stat -c %h "$d/file")" = 2 ] && cat "$d/file"')
+               'owner=$(tv_stat -c %u "$d/file") && parent_owner=$(tv_stat -c %u "${p%/*}") && '
+               '[ -n "$owner" ] && [ "$owner" = "$parent_owner" ] && '
+               'links=$(tv_stat -c %h "$d/file") && [ "$links" = 2 ] && cat "$d/file" || exit 1')
         r = self._run(cmd, check=False)
         if r.returncode == 3:
             return None
@@ -468,11 +485,9 @@ class SshBackend:
         norm = self.guard.assert_allowed(tv_path)
         parent = posixpath.dirname(norm)
         self.guard.assert_allowed(parent)
-        template = shlex.quote(norm + '.tmp.XXXXXX')
-        cmd = (
-            f'mkdir -p {shlex.quote(parent)} && '
-            f'tmp=$(mktemp {template}) && cat > "$tmp" && chmod {oct(mode)[2:]} "$tmp" && mv -f "$tmp" {shlex.quote(norm)}'
-        )
+        cmd = (f'mkdir -p {shlex.quote(parent)} || exit 1; ' + private_staging_dir(parent) +
+               f'cat > "$d/file" && chmod {mode:o} "$d/file" && [ ! -d {shlex.quote(norm)} ] && '
+               f'mv -f "$d/file" {shlex.quote(norm)}')
         self._run(cmd, stdin_bytes=data)
 
     def write_assets_tree(self, tv_assets_dir: str, assets: list[dict]) -> None:

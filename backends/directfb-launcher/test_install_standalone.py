@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 INSTALLER_PATH = HERE / 'tv-runner/install-standalone.py'
@@ -483,6 +484,144 @@ class InstallStandaloneTests(unittest.TestCase):
         # The owner's in-place profile needs no flag.
         in_place = mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')
         mod.require_reboot_consent('/var/local/alvidaa/directfb', backend, in_place, False, 'disable')
+
+
+class SshStagingTests(unittest.TestCase):
+    """Run the emitted shell locally with only the named TV commands available."""
+
+    def setUp(self):
+        self.mod = load_installer()
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name) / "TV's files"
+        self.root.mkdir()
+        self.tools = Path(td.name) / 'tools'
+        self.tools.mkdir()
+        for name in ('mkdir', 'chmod', 'cat', 'mv', 'ln', 'rm'):
+            (self.tools / name).symlink_to(Path('/usr/bin') / name)
+        busybox = patch.object(self.mod, 'BUSYBOX', str(self.tools / 'busybox'))
+        busybox.start()
+        self.addCleanup(busybox.stop)
+        self.script('busybox', 'case "$1" in stat|rmdir) tool=$1; shift; exec /usr/bin/"$tool" "$@";; *) exit 127;; esac')
+        self.backend = object.__new__(self.mod.SshBackend)
+        self.backend.guard = self.mod.NeverTouchGuard()
+        self.backend._run = lambda cmd, stdin_bytes=None, check=True, **kw: subprocess.run(
+            ['/bin/sh', '-c', cmd], input=stdin_bytes, check=check,
+            env={'PATH': str(self.tools), 'TV_ROOT': str(self.root)}, capture_output=True, **kw)
+
+    def script(self, name, body):
+        path = self.tools / name
+        path.unlink(missing_ok=True)
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o755)
+
+    def test_write_bytes_private_then_rename(self):
+        dest = self.root / 'dest'
+        dest.write_bytes(b'old')
+        old_inode = dest.stat().st_ino
+        self.script('chmod', '[ "$(/usr/bin/stat -c %a "${2%/*}")" = 700 ] && exec /bin/chmod "$@"')
+        self.backend.write_bytes(str(dest), b'\x00new', 0o755)
+        self.assertEqual(dest.read_bytes(), b'\x00new')
+        self.assertNotEqual(dest.stat().st_ino, old_inode)
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
+        for tool in ('mv', 'chmod', 'cat'):
+            with self.subTest(tool=tool):
+                self.script(tool, 'exit 17')
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.backend.write_bytes(str(dest), b'bad', 0o600)
+                self.assertEqual(dest.read_bytes(), b'\x00new')
+                self.assertEqual(list(self.root.iterdir()), [dest])
+                (self.tools / tool).unlink()
+                (self.tools / tool).symlink_to(Path('/usr/bin') / tool)
+
+    def test_collisions_are_neither_used_nor_cleaned(self):
+        backup = self.root / 'backup'
+        backup.mkdir()
+        state = self.root / 'state'
+        state.mkdir()
+        prefs = state / 'prefs'
+        prefs.write_bytes(b'prefs')
+        dest = backup / 'dest'
+        dest.write_bytes(b'old')
+        collision = backup / '.alvidaa-fixed'
+        collision.symlink_to(state, target_is_directory=True)
+        sentinel = state / 'file'
+        sentinel.write_bytes(b'untouched')
+        with patch.object(self.mod.secrets, 'token_hex', return_value='fixed'):
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.backend.write_bytes(str(dest), b'new', 0o600)
+            with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+                self.backend.read_prefs(str(prefs))
+        self.assertEqual(dest.read_bytes(), b'old')
+        self.assertEqual(prefs.read_bytes(), b'prefs')
+        self.assertTrue(collision.is_symlink())
+        self.assertEqual(sentinel.read_bytes(), b'untouched')
+
+    def test_status_and_uninstall_on_applet_only_toolbox(self):
+        # Model root ownership and trusted ancestors for this unprivileged host scratch tree.
+        self.script('busybox', '''tool=$1; shift
+if [ "$tool" = stat ] && [ "$2" = '%u %a %h' ]; then
+    case "$3" in
+        "$TV_ROOT"|"$TV_ROOT"/*) exec /usr/bin/stat -c '0 %a %h' "$3";;
+        *) echo '0 755 2'; exit 0;;
+    esac
+fi
+case "$tool" in stat|rmdir) exec /usr/bin/"$tool" "$@";; *) exit 127;; esac''')
+        install = self.root / 'install'
+        for name in ('bin', 'backup', 'state', 'runtime'):
+            (install / name).mkdir(parents=True)
+        supervisor = install / 'bin/alvidaa-supervisor'
+        supervisor.write_text('#!/bin/sh\necho \'{"result":{"ok":true,"overrideRemoved":true}}\'\n')
+        supervisor.chmod(0o755)
+        (install / 'manifest.json').write_text(json.dumps({'installDir': str(install), 'files': [
+            {'tvPath': str(supervisor), 'sha256': self.mod.sha256_file(supervisor)}]}))
+        (install / 'state/alvidaa-prefs.json').write_bytes(b'prefs')
+        status = self.mod.do_status(str(install), self.backend)
+        self.assertTrue(status['filesIntact'])
+        self.assertEqual(status['supervisor']['rc'], 0)
+        self.script('ln', 'exit 3')  # An ln without -P must not turn a failed pin into absent prefs.
+        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+            self.mod.do_uninstall(str(install), self.backend, keep_prefs=True)
+        self.assertEqual((install / 'state/alvidaa-prefs.json').read_bytes(), b'prefs')
+        self.assertTrue((install / 'disabled').is_file())
+        (self.tools / 'ln').unlink()
+        (self.tools / 'ln').symlink_to('/usr/bin/ln')
+        un = self.mod.do_uninstall(str(install), self.backend, keep_prefs=True)
+        self.assertFalse(install.exists())
+        saved = Path(un['prefsBackup'])
+        self.assertEqual(saved.read_bytes(), b'prefs')
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_preference_pin_and_rollback_stat_with_sparse_toolboxes(self):
+        backup = self.root / 'backup'
+        backup.mkdir()
+        prefs = self.root / 'state' / 'prefs'
+        prefs.parent.mkdir()
+        prefs.write_bytes(b'prefs')
+        self.root.chmod(0o777)
+        for toolbox in ('applets only', 'PATH only'):
+            with self.subTest(toolbox=toolbox):
+                if toolbox == 'PATH only':
+                    Path(self.mod.BUSYBOX).unlink()
+                    for name in ('stat', 'rmdir'):
+                        (self.tools / name).symlink_to(Path('/usr/bin') / name)
+                self.assertEqual(self.backend.read_prefs(str(prefs)), b'prefs')
+                self.assertEqual(list(backup.iterdir()), [])
+                self.backend.check_rollback_paths(['/usr'])
+                with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+                    self.backend.check_rollback_paths([str(self.root)])
+
+        self.script('stat', 'echo 2; exit 3')
+        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+            self.backend.read_prefs(str(prefs))
+        self.assertEqual(list(backup.iterdir()), [])
+        self.assertEqual(prefs.stat().st_nlink, 1)
+        self.assertEqual(prefs.read_bytes(), b'prefs')
+        (self.tools / 'stat').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths(['/usr'])
 
 
 if __name__ == '__main__':
