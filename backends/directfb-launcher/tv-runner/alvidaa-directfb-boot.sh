@@ -36,11 +36,22 @@ PID_FILE="$RUNTIME_DIR/supervisor.pid"
 mkdir -p "$RUNTIME_DIR" 2>/dev/null || exit 0
 chmod 711 "$RUNTIME_DIR" 2>/dev/null || true
 
+read_link() {
+    if command -v readlink >/dev/null 2>&1; then
+        readlink "$1" 2>/dev/null || true
+        return
+    fi
+    line=$(ls -ld "$1" 2>/dev/null || true)
+    case "$line" in
+        *' -> '*) printf '%s\n' "${line#* -> }" ;;
+    esac
+}
+
 has_exe() {
     target=$1
     for p in "$PROC"/[0-9]*; do
         [ -L "$p/exe" ] || continue
-        link=$(readlink "$p/exe" 2>/dev/null || true)
+        link=$(read_link "$p/exe")
         if [ "$link" = "$target" ]; then
             return 0
         fi

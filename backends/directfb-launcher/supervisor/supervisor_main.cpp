@@ -119,6 +119,7 @@ struct CliOptions {
     std::string model_rpc;
     std::string proc_name;
     std::string ld_library_path;
+    std::string hotkey_config_path;
     std::vector<std::string> extra_env;
     uint64_t stock_return_grace_ms;
     bool gpu_finish;
@@ -277,6 +278,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         opt.model_rpc = prof.model_rpc;
         opt.proc_name = prof.proc_name;
         opt.ld_library_path = prof.ld_library_path;
+        opt.hotkey_config_path = prof.hotkey_config_path;
         opt.extra_env = prof.extra_env;
     }
 
@@ -298,6 +300,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--state") { if (!need_val(opt.state_dir)) return false; }
         else if (a == "--boot-state") { if (!need_val(opt.guard.boot_state_dir)) return false; }
         else if (a == "--runtime-dir") { if (!need_val(opt.guard.runtime_dir)) return false; }
+        else if (a == "--hotkey-config") { if (!need_val(opt.hotkey_config_path)) return false; }
         else if (a == "--stop-file") { if (!need_val(opt.guard.stop_file)) return false; }
         else if (a == "--return-file") { if (!need_val(opt.return_file)) return false; }
         else if (a == "--pid-file") { if (!need_val(opt.guard.pid_file)) return false; }
@@ -418,6 +421,7 @@ int run_status(const CliOptions& opt) {
     if (!opt.profile_id.empty()) o["profileId"] = picojson::value(opt.profile_id);
     if (!opt.ipc_queue.empty()) o["ipcQueue"] = picojson::value(opt.ipc_queue);
     if (!opt.model_rpc.empty()) o["modelRpc"] = picojson::value(opt.model_rpc);
+    if (!opt.hotkey_config_path.empty()) o["hotkeyConfigPath"] = picojson::value(opt.hotkey_config_path);
     o["runtimeDir"] = picojson::value(opt.guard.runtime_dir);
     o["bootId"] = picojson::value(boot_id);
     o["stockRunning"] = picojson::value(!guis.empty());
@@ -548,6 +552,7 @@ void run_watchdog_child(int read_fd,
     if (res.ok) {
         unlink(plan.override_path.c_str());
         unlink(plan.restart_claim_path.c_str());
+        unlink((stage_dir + "/hotkeys.ini").c_str());
         unlink((stage_dir + "/watchdog.json").c_str());
         rmdir(stage_dir.c_str());
     }
@@ -780,6 +785,31 @@ int run_supervisor(const CliOptions& opt) {
             emit_json(co);
         }
 
+        // Stage read-only copy of the model profile's APM hotkey INI for UID-311 UI.
+        std::string staged_hotkeys_path;
+        if (!opt.hotkey_config_path.empty()) {
+            FileReadPolicy hk_pol;
+            hk_pol.max_bytes = 128u * 1024u;
+            hk_pol.forbidden_mode_bits = 0022;
+            hk_pol.require_utf8 = false;
+            hk_pol.reject_nul = true;
+            std::string hk_raw;
+            bool hk_ok = read_file_checked(opt.hotkey_config_path, hk_pol, hk_raw) && !hk_raw.empty();
+            if (hk_ok) {
+                std::string candidate_hk = stage_dir + "/hotkeys.ini";
+                if (write_atomic_file(candidate_hk, hk_raw, 0444)) {
+                    staged_hotkeys_path = candidate_hk;
+                } else {
+                    hk_ok = false;
+                }
+            }
+            picojson::object ho;
+            ho["stage"] = picojson::value(std::string("hotkey-config"));
+            ho["available"] = picojson::value(hk_ok);
+            if (hk_ok) ho["bytes"] = picojson::value(double(hk_raw.size()));
+            emit_json(ho);
+        }
+
         // Open FD 7 (42_config.json), FD 9 (assets), FD 10 (state) + pipes 1,2,3,4,6,8.
         int p1[2] = {-1, -1}, p2[2] = {-1, -1}, p3[2] = {-1, -1};
         int p4[2] = {-1, -1}, p6[2] = {-1, -1}, p8[2] = {-1, -1};
@@ -806,6 +836,17 @@ int run_supervisor(const CliOptions& opt) {
         }
         int assets_fd = open(opt.assets_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         int state_fd = open(opt.state_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (assets_fd >= 0 && opt.guard.require_ui_uid311) {
+            struct stat ast = {};
+            if (fstat(assets_fd, &ast) != 0 || ast.st_uid != 0 || (ast.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+                close(profile_fd);
+                close(assets_fd);
+                if (state_fd >= 0) close(state_fd);
+                is_failure = true;
+                failure_reason = "assets dir must be owned by root (uid 0) and not group/world writable";
+                break;
+            }
+        }
         bool pipes_ok = assets_fd >= 0 && state_fd >= 0 &&
                         make_pipe_cloexec(p1) && make_pipe_cloexec(p2) &&
                         make_pipe_cloexec(p3) && make_pipe_cloexec(p4) &&
@@ -871,6 +912,9 @@ int run_supervisor(const CliOptions& opt) {
             }
             if (!opt.proc_name.empty()) {
                 env_strs.push_back("ALVIDAA_PROC_NAME=" + opt.proc_name);
+            }
+            if (!staged_hotkeys_path.empty()) {
+                env_strs.push_back("ALVIDAA_HOTKEY_CONFIG=" + staged_hotkeys_path);
             }
             if (!opt.gpu_swap_interval.empty()) {
                 env_strs.push_back("ALVIDAA_GPU_SWAP_INTERVAL=" + opt.gpu_swap_interval);
@@ -1244,6 +1288,7 @@ int run_supervisor(const CliOptions& opt) {
     if (restored.ok) {
         unlink(override_path.c_str());
         unlink(plan.restart_claim_path.c_str());
+        unlink((stage_dir + "/hotkeys.ini").c_str());
         unlink((stage_dir + "/watchdog.json").c_str());
         rmdir(stage_dir.c_str());
     }

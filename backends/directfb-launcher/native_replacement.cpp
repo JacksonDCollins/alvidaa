@@ -1351,6 +1351,10 @@ int main(int argc,char** argv) {
     if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))return 125;
     const char* proc_name=resolve_process_name(getenv("ALVIDAA_PROC_NAME"));
     if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":proc_name,0,0,0))return 125;
+    if(const char* hk_cfg=getenv("ALVIDAA_HOTKEY_CONFIG")){
+        const size_t hk_count=native_hotkeys::load_apm_ini_file(hk_cfg);
+        if(dprintf(3,"{\"stage\":\"hotkey-config-loaded\",\"count\":%u}\n",unsigned(hk_count))<0)stopping=1;
+    }
     if(!alvidaa_loader_prepare_client())return 125;
     struct sigaction sa={};sigemptyset(&sa.sa_mask);sa.sa_handler=deadline;
     if(sigaction(SIGALRM,&sa,nullptr))return 125;

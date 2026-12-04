@@ -298,6 +298,7 @@ def prepare_assets(
     output_dir: Path,
     *,
     cjk_dir: Path | None = None,
+    no_cjk: bool = False,
     converter_pref: str = 'auto',
 ) -> dict:
     rsvg = check_rsvg_convert()
@@ -339,18 +340,19 @@ def prepare_assets(
         if lic is not None:
             write_file(output_dir / 'OFL-Noto.txt', lic.read_bytes())
 
-    cjk_env = os.environ.get('FMTV_CJK_FONT_DIR', '')
-    cjk_explicit = cjk_dir is not None or bool(cjk_env)
-    resolved_cjk = cjk_dir if cjk_dir is not None else (
-        Path(cjk_env) if cjk_env else (Path.home() / '.cache/alvidaa/fmtv-fonts')
-    )
-    if cjk_explicit or all((resolved_cjk / name).is_file() for name, _ in CJK_PINS):
-        for name, expected_pin in CJK_PINS:
-            data = (resolved_cjk / name).read_bytes()
-            if sha256_bytes(data) != expected_pin:
-                raise SystemExit(f'Fallback CJK font pin mismatch: {name}')
-            write_file(output_dir / name, data)
-        fonts.append('NotoSansCJKsc-Regular.otf')
+    if not no_cjk:
+        cjk_env = os.environ.get('FMTV_CJK_FONT_DIR', '')
+        cjk_explicit = cjk_dir is not None or bool(cjk_env)
+        resolved_cjk = cjk_dir if cjk_dir is not None else (
+            Path(cjk_env) if cjk_env else (Path.home() / '.cache/alvidaa/fmtv-fonts')
+        )
+        if cjk_explicit or all((resolved_cjk / name).is_file() for name, _ in CJK_PINS):
+            for name, expected_pin in CJK_PINS:
+                data = (resolved_cjk / name).read_bytes()
+                if sha256_bytes(data) != expected_pin:
+                    raise SystemExit(f'Fallback CJK font pin mismatch: {name}')
+                write_file(output_dir / name, data)
+            fonts.append('NotoSansCJKsc-Regular.otf')
 
     write_file(output_dir / 'fonts.list', ('\n'.join(fonts) + '\n').encode('utf-8'))
 
@@ -447,6 +449,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help='Optional directory containing pinned NotoSansCJKsc-Regular.otf + OFL-CJK.txt',
     )
     parser.add_argument(
+        '--no-cjk',
+        action='store_true',
+        help='Omit optional 16.4 MiB NotoSansCJKsc-Regular.otf even if cached locally',
+    )
+    parser.add_argument(
         '--converter',
         choices=('auto', 'go', 'pillow'),
         default='auto',
@@ -460,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = prepare_assets(
         args.output.resolve(),
         cjk_dir=args.cjk_dir.resolve() if args.cjk_dir else None,
+        no_cjk=args.no_cjk,
         converter_pref=args.converter,
     )
     print(json.dumps(summary, indent=2))

@@ -178,7 +178,11 @@ def verify_build_candidate(build_dir: Path, expected_binary: str, expected_role:
 
 def collect_assets(assets_dir: Path) -> list[dict]:
     if not assets_dir.is_dir():
-        raise SystemExit(f'Assets directory not found: {assets_dir}')
+        raise SystemExit(
+            f'Assets directory not found: {assets_dir}\n'
+            f'Generate it with: python3 backends/directfb-launcher/tv-runner/prepare-assets.py '
+            f'--output {assets_dir} --no-cjk'
+        )
     entries = []
     for p in sorted(assets_dir.rglob('*')):
         if p.is_symlink():
@@ -195,7 +199,11 @@ def collect_assets(assets_dir: Path) -> list[dict]:
                 'sha256': sha256_file(p),
             })
     if not entries:
-        raise SystemExit(f'Assets directory is empty: {assets_dir}')
+        raise SystemExit(
+            f'Assets directory is empty: {assets_dir}\n'
+            f'Generate it with: python3 backends/directfb-launcher/tv-runner/prepare-assets.py '
+            f'--output {assets_dir} --no-cjk'
+        )
     return entries
 
 
@@ -336,6 +344,16 @@ class LocalRootBackend:
         _ = (supervisor_tv_path, args)
         return {'skipped': True, 'reason': 'offline local-root backend'}
 
+    def write_assets_tree(self, tv_assets_dir: str, assets: list[dict]) -> None:
+        self.mkdir(tv_assets_dir, 0o755, '0:0')
+        for a in assets:
+            tv_path = f'{tv_assets_dir}/{a["rel"]}'
+            self.write_bytes(tv_path, Path(a['src']).read_bytes(), 0o644)
+
+    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int) -> dict:
+        _ = (trial_dir, duration_s, first_frame_timeout_ms)
+        return {'skipped': True, 'reason': 'offline local-root backend'}
+
 
 class SshBackend:
     """Executes checked commands on a live TV over key-only SSH (only with --execute)."""
@@ -354,13 +372,14 @@ class SshBackend:
             f'root@{host}',
         ]
 
-    def _run(self, cmd: str, stdin_bytes: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    def _run(self, cmd: str, stdin_bytes: bytes | None = None, check: bool = True,
+             timeout: int = 60) -> subprocess.CompletedProcess:
         return subprocess.run(
             self.ssh_base + [cmd],
             input=stdin_bytes,
             capture_output=True,
             check=check,
-            timeout=60,
+            timeout=timeout,
         )
 
     def exists(self, tv_path: str) -> bool:
@@ -390,13 +409,34 @@ class SshBackend:
         )
         self._run(cmd, stdin_bytes=data)
 
+    def write_assets_tree(self, tv_assets_dir: str, assets: list[dict]) -> None:
+        norm = self.guard.assert_allowed(tv_assets_dir)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w') as tf:
+            for a in assets:
+                self.guard.assert_allowed(f'{norm}/{a["rel"]}')
+                data = Path(a['src']).read_bytes()
+                if sha256_bytes(data) != a['sha256']:
+                    raise RuntimeError(f'Asset changed during staging: {a["src"]}')
+                ti = tarfile.TarInfo(name=a['rel'])
+                ti.size = len(data)
+                ti.mode = 0o644
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = 'root'
+                ti.gname = 'root'
+                tf.addfile(ti, io.BytesIO(data))
+        q = shlex.quote(norm)
+        cmd = f'mkdir -p {q} && tar -C {q} -xf - && chown -R 0:0 {q} && chmod 755 {q}'
+        self._run(cmd, stdin_bytes=buf.getvalue(), timeout=120)
+
     def remove_file(self, tv_path: str) -> None:
         norm = self.guard.assert_allowed(tv_path)
         self._run(f'rm -f {shlex.quote(norm)}')
 
     def remove_tree(self, tv_path: str) -> None:
         norm = self.guard.assert_allowed(tv_path)
-        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa', '/APPS', '/APPS/alvidaa'):
+        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa', '/APPS', '/APPS/alvidaa', '/dev', '/dev/shm'):
             raise NeverTouchError(f'Refusing broad recursive delete of {norm}')
         self._run(f'rm -rf {shlex.quote(norm)}')
 
@@ -409,6 +449,80 @@ class SshBackend:
             return {'rc': r.returncode, 'json': json.loads(out.splitlines()[-1]) if out else None}
         except json.JSONDecodeError:
             return {'rc': r.returncode, 'stdout': out, 'stderr': r.stderr.decode('utf-8', errors='replace')}
+
+    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int) -> dict:
+        norm = self.guard.assert_allowed(trial_dir)
+        q = shlex.quote(norm)
+        script = (
+            f'set -u; ROOT={q}; '
+            'rm -f "$ROOT/stop" "$ROOT/run.log" "$ROOT/runtime/supervisor.pid" "$ROOT/boot-state/fallback.json"; '
+            'cleanup() { touch "$ROOT/stop" 2>/dev/null || true; }; trap cleanup EXIT; '
+            '"$ROOT/bin/alvidaa-supervisor" --run '
+            '--profile "$ROOT/model-profile.json" '
+            '--ui "$ROOT/bin/alvidaa-ui" '
+            '--assets "$ROOT/assets" '
+            '--state "$ROOT/state" '
+            '--boot-state "$ROOT/boot-state" '
+            '--stop-file "$ROOT/stop" '
+            '--pid-file "$ROOT/runtime/supervisor.pid" '
+            f'--first-frame-timeout-ms {int(first_frame_timeout_ms)} '
+            '>"$ROOT/run.log" 2>&1 & '
+            'SUP_PID=$!; '
+            f'elapsed=0; limit={int(duration_s)}; '
+            'while [ "$elapsed" -lt "$limit" ]; do '
+            '  if ! kill -0 "$SUP_PID" 2>/dev/null; then break; fi; '
+            '  sleep 1; elapsed=$((elapsed + 1)); '
+            'done; '
+            'touch "$ROOT/stop"; '
+            'wait "$SUP_PID"; SUP_RC=$?; '
+            'sleep 2; '
+            'echo "__ALVIDAA_RC__=$SUP_RC"; '
+            'echo "__ALVIDAA_STATUS__"; '
+            '"$ROOT/bin/alvidaa-supervisor" --status --profile "$ROOT/model-profile.json" '
+            '--boot-state "$ROOT/boot-state" --pid-file "$ROOT/runtime/supervisor.pid"; '
+            'echo "__ALVIDAA_LOG__"; '
+            'cat "$ROOT/run.log"'
+        )
+        r = self._run(script, check=False, timeout=max(90, int(duration_s) + 60))
+        raw = r.stdout.decode('utf-8', errors='replace')
+        sup_rc = r.returncode
+        status_json = None
+        events = []
+        raw_log_lines = []
+        section = 'pre'
+        for line in raw.splitlines():
+            if line.startswith('__ALVIDAA_RC__='):
+                try:
+                    sup_rc = int(line.split('=', 1)[1].strip())
+                except ValueError:
+                    pass
+                continue
+            if line == '__ALVIDAA_STATUS__':
+                section = 'status'
+                continue
+            if line == '__ALVIDAA_LOG__':
+                section = 'log'
+                continue
+            if section == 'status' and line.strip():
+                try:
+                    status_json = json.loads(line.strip())
+                except json.JSONDecodeError:
+                    pass
+            elif section == 'log' and line.strip():
+                raw_log_lines.append(line.strip())
+                try:
+                    events.append(json.loads(line.strip()))
+                except json.JSONDecodeError:
+                    pass
+        first_frame = any(ev.get('stage') == 'first-frame' for ev in events if isinstance(ev, dict))
+        return {
+            'supervisorRc': sup_rc,
+            'firstFrame': first_frame,
+            'events': events,
+            'rawLogLines': raw_log_lines if not events else [],
+            'postRestoreStatus': status_json,
+            'stderr': r.stderr.decode('utf-8', errors='replace').strip(),
+        }
 
 
 # --- Core operations ---
@@ -666,12 +780,191 @@ def do_status(install_dir: str, backend) -> dict:
     return out
 
 
+def default_trial_dir(profile: dict) -> str:
+    rt = profile.get('runtimeDir')
+    if isinstance(rt, str) and rt.startswith('/') and rt != '/dev/shm':
+        return posixpath.normpath(f'{rt}/alvidaa-trial')
+    return '/dev/shm/alvidaa-trial'
+
+
+def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
+              profile: dict, guard: NeverTouchGuard) -> dict:
+    checks = []
+    ok = True
+
+    def record(name: str, passed: bool, detail: dict | str) -> None:
+        nonlocal ok
+        if not passed:
+            ok = False
+        checks.append({'check': name, 'ok': passed, 'detail': detail})
+
+    # 1. Never-touch guard (already self-tested in NeverTouchGuard.__init__).
+    try:
+        norm_install = guard.assert_allowed(install_dir)
+        norm_trial = guard.assert_allowed(default_trial_dir(profile))
+        record('neverTouch', True, {'installDir': norm_install, 'defaultTrialDir': norm_trial})
+    except NeverTouchError as e:
+        record('neverTouch', False, str(e))
+
+    # 2. Model profile summary.
+    record('modelProfile', True, {
+        'id': profile.get('id'),
+        'status': profile.get('status'),
+        'soc': profile.get('soc'),
+        'ipcQueue': profile.get('ipcQueue'),
+        'modelRpc': profile.get('modelRpc'),
+        'installDir': install_dir,
+        'runtimeDir': profile.get('runtimeDir', '/dev/shm'),
+        'hotkeyConfigPath': profile.get('hotkeyConfigPath'),
+    })
+
+    # 3. UI build candidate.
+    ui_bytes = 0
+    try:
+        ui = verify_build_candidate(ui_dir, 'native-replacement-fmtv')
+        ui_bytes = ui['bytes']
+        record('uiBuild', True, {
+            'binary': str(ui['binary']),
+            'bytes': ui['bytes'],
+            'sha256': ui['sha256'],
+            'cxxAbi': ui['manifest'].get('cxxAbi', {}).get('status'),
+            'glibcVersions': ui['manifest'].get('glibcVersions', []),
+        })
+    except SystemExit as e:
+        record('uiBuild', False, str(e))
+
+    # 4. Supervisor build candidate.
+    sup_bytes = 0
+    try:
+        sup = verify_build_candidate(supervisor_dir, 'alvidaa-supervisor', expected_role='alvidaa-supervisor')
+        sup_bytes = sup['bytes']
+        record('supervisorBuild', True, {
+            'binary': str(sup['binary']),
+            'bytes': sup['bytes'],
+            'sha256': sup['sha256'],
+            'cxxAbi': sup['manifest'].get('cxxAbi', {}).get('status'),
+            'glibcVersions': sup['manifest'].get('glibcVersions', []),
+        })
+    except SystemExit as e:
+        record('supervisorBuild', False, str(e))
+
+    # 5. Assets bundle completeness + CJK footprint breakdown.
+    assets_bytes = 0
+    try:
+        assets = collect_assets(assets_dir)
+        rels = {a['rel'] for a in assets}
+        required = {'fonts.list', 'Inter.ttf', 'wallpaper.rgba'}
+        missing = sorted(required - rels)
+        assets_bytes = sum(a['bytes'] for a in assets)
+        cjk_bytes = sum(a['bytes'] for a in assets if a['rel'] == 'NotoSansCJKsc-Regular.otf')
+        record('assets', len(missing) == 0, {
+            'dir': str(assets_dir),
+            'fileCount': len(assets),
+            'totalBytes': assets_bytes,
+            'hasCjkFont': cjk_bytes > 0,
+            'cjkBytes': cjk_bytes,
+            'missingRequired': missing,
+        })
+    except SystemExit as e:
+        record('assets', False, str(e))
+
+    # 6. Boot script POSIX syntax check.
+    try:
+        boot_bytes = BOOT_SCRIPT_SRC.read_bytes()
+        subprocess.run(['sh', '-n'], input=boot_bytes, check=True, capture_output=True)
+        record('bootScript', True, {'path': str(BOOT_SCRIPT_SRC), 'bytes': len(boot_bytes)})
+    except Exception as e:
+        record('bootScript', False, str(e))
+
+    total_bytes = ui_bytes + sup_bytes + assets_bytes
+    recommended_free = total_bytes + 32 * 1024 * 1024
+    return {
+        'action': 'doctor',
+        'ok': ok,
+        'footprint': {
+            'totalBytes': total_bytes,
+            'totalMiB': round(total_bytes / (1024 * 1024), 2),
+            'recommendedFreeBytes': recommended_free,
+            'recommendedFreeMiB': round(recommended_free / (1024 * 1024), 2),
+        },
+        'checks': checks,
+    }
+
+
+def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
+             profile: dict, backend, guard: NeverTouchGuard,
+             duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool) -> dict:
+    trial_dir = guard.assert_allowed(trial_dir)
+    ui = verify_build_candidate(ui_dir, 'native-replacement-fmtv')
+    sup = verify_build_candidate(supervisor_dir, 'alvidaa-supervisor', expected_role='alvidaa-supervisor')
+    assets = collect_assets(assets_dir)
+
+    ui_uid = int(profile.get('uiUid', 311))
+    staged_profile = dict(profile)
+    staged_profile['installDir'] = trial_dir
+    if staged_profile.get('runtimeDir') and staged_profile['runtimeDir'] != '/dev/shm':
+        staged_profile['runtimeDir'] = guard.assert_allowed(f'{trial_dir}/runtime')
+    profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
+
+    # Pre-check every ephemeral target path against never-touch.json before writing.
+    dirs = [
+        (trial_dir, 0o755, '0:0'),
+        (f'{trial_dir}/bin', 0o755, '0:0'),
+        (f'{trial_dir}/assets', 0o755, '0:0'),
+        (f'{trial_dir}/state', 0o700, f'{ui_uid}:{ui_uid}'),
+        (f'{trial_dir}/boot-state', 0o700, '0:0'),
+        (f'{trial_dir}/runtime', 0o711, '0:0'),
+    ]
+    for p, _, _ in dirs:
+        guard.assert_allowed(p)
+    for rel in ('bin/alvidaa-ui', 'bin/alvidaa-supervisor', 'model-profile.json', 'stop', 'run.log'):
+        guard.assert_allowed(f'{trial_dir}/{rel}')
+
+    for p, mode, owner in dirs:
+        backend.mkdir(p, mode, owner)
+    backend.write_bytes(f'{trial_dir}/bin/alvidaa-supervisor', Path(sup['binary']).read_bytes(), 0o755)
+    backend.write_bytes(f'{trial_dir}/bin/alvidaa-ui', Path(ui['binary']).read_bytes(), 0o755)
+    backend.write_bytes(f'{trial_dir}/model-profile.json', profile_bytes, 0o644)
+    backend.write_assets_tree(f'{trial_dir}/assets', assets)
+
+    try:
+        run_res = backend.run_ephemeral_trial(trial_dir, duration_s, first_frame_timeout_ms)
+    finally:
+        if not keep_trial_dir:
+            backend.remove_tree(trial_dir)
+
+    ok = True
+    if not run_res.get('skipped'):
+        post = run_res.get('postRestoreStatus') or {}
+        ok = (
+            run_res.get('supervisorRc') == 0
+            and bool(run_res.get('firstFrame'))
+            and bool(post.get('stockRunning'))
+            and not bool(post.get('overrideMounted'))
+        )
+    return {
+        'action': 'trial',
+        'ok': ok,
+        'trialDir': trial_dir,
+        'cleanedUp': not keep_trial_dir,
+        'modelProfile': {
+            'id': staged_profile.get('id'),
+            'soc': staged_profile.get('soc'),
+            'runtimeDir': staged_profile.get('runtimeDir', '/dev/shm'),
+        },
+        'uiSha256': ui['sha256'],
+        'supervisorSha256': sup['sha256'],
+        'assetCount': len(assets),
+        'run': run_res,
+    }
+
+
 def make_backend(args, guard: NeverTouchGuard):
     if args.local_root:
         return LocalRootBackend(args.local_root, guard)
     if args.host:
         if not args.execute:
-            raise SystemExit('Live TV operations require --execute (use `plan` or `--local-root` for offline dry-run)')
+            raise SystemExit('Live TV operations require --execute (use `plan`, `doctor`, or `--local-root` for offline dry-run)')
         if not args.key or not args.known_hosts:
             raise SystemExit('Live TV operations require --key and --known-hosts')
         return SshBackend(args.host, args.port, args.key, args.known_hosts, guard)
@@ -681,19 +974,27 @@ def make_backend(args, guard: NeverTouchGuard):
 def main(argv: list[str] | None = None) -> int:
     guard = NeverTouchGuard()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['plan', 'install', 'disable', 'enable', 'uninstall', 'status'])
+    parser.add_argument('action', choices=['plan', 'doctor', 'trial', 'install', 'disable', 'enable', 'uninstall', 'status'])
     parser.add_argument('--model-profile', default=DEFAULT_MODEL_PROFILE,
                         help='Model profile ID from models.json (default: mtk9602-hisenseui)')
     parser.add_argument('--models-json', type=Path, default=MODELS_JSON_PATH,
                         help='Path to models.json registry')
     parser.add_argument('--install-dir', default=None,
                         help='Persistent install directory on TV (defaults to model profile installDir)')
+    parser.add_argument('--trial-dir', default=None,
+                        help='Ephemeral staging directory for `trial` (defaults to /dev/shm/alvidaa-trial or <runtimeDir>/alvidaa-trial)')
+    parser.add_argument('--trial-seconds', type=int, default=15,
+                        help='Bounded duration in seconds before `trial` triggers clean stop-file restore (default: 15)')
+    parser.add_argument('--first-frame-timeout-ms', type=int, default=20000,
+                        help='Startup first-frame deadline in ms for `trial` (default: 20000)')
+    parser.add_argument('--keep-trial-dir', action='store_true',
+                        help='Keep the ephemeral trial directory after `trial` completes (for debugging)')
     parser.add_argument('--ui-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7',
                         help='Build directory containing native-replacement-fmtv + build.json')
     parser.add_argument('--supervisor-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7',
                         help='Build directory containing alvidaa-supervisor + build.json')
-    parser.add_argument('--assets-dir', type=Path, default=ROOT / 'firmware/55a7kau-09.09o/directfb-launcher/assets',
-                        help='Static assets directory to install')
+    parser.add_argument('--assets-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/assets',
+                        help='Static assets directory (generate via tv-runner/prepare-assets.py)')
     parser.add_argument('--hook-script', default=None, help='Optional shell boot script on TV to hook reversibly')
     parser.add_argument('--ipk-path', default=None, help='Optional boot IPK archive on TV (e.g. /APPS/installer.ipk) to hook reversibly')
     parser.add_argument('--no-enable', action='store_true', help='Stage install without creating enabled flag')
@@ -710,6 +1011,11 @@ def main(argv: list[str] | None = None) -> int:
     profile = load_model_profile(args.models_json, args.model_profile)
     install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
 
+    if args.action == 'doctor':
+        res = do_doctor(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir, profile, guard)
+        print(json.dumps(res, indent=2))
+        return 0 if res['ok'] else 1
+
     if args.action == 'plan':
         plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
                                   args.hook_script, args.ipk_path, guard, model_profile=profile)
@@ -722,6 +1028,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     backend = make_backend(args, guard)
+    if args.action == 'trial':
+        trial_dir = args.trial_dir or default_trial_dir(profile)
+        res = do_trial(
+            trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+            profile, backend, guard,
+            duration_s=max(3, args.trial_seconds),
+            first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
+            keep_trial_dir=args.keep_trial_dir,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res['ok'] else 1
     if args.action == 'install':
         plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
                                   args.hook_script, args.ipk_path, guard, model_profile=profile)
