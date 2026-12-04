@@ -121,13 +121,16 @@ struct CliOptions {
     std::string ld_library_path;
     std::string hotkey_config_path;
     std::vector<std::string> extra_env;
+    bool defer_reboot = false;
+    bool apm_arrow_keys;
+    std::vector<std::string> resident_idle_status;
     uint64_t stock_return_grace_ms;
     bool gpu_finish;
     GuardConfig guard;
     AppPaths app_paths;
     CatalogPaths catalog_paths;
 
-    CliOptions() : stock_return_grace_ms(1500), gpu_finish(false) {}
+    CliOptions() : apm_arrow_keys(false), stock_return_grace_ms(1500), gpu_finish(false) {}
 };
 
 // Wait while stock hisenseUI owns the TV during a temporary stock TV Settings
@@ -280,6 +283,8 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         opt.ld_library_path = prof.ld_library_path;
         opt.hotkey_config_path = prof.hotkey_config_path;
         opt.extra_env = prof.extra_env;
+        opt.apm_arrow_keys = prof.apm_arrow_keys;
+        opt.resident_idle_status = prof.resident_idle_status;
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -291,6 +296,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         };
         if (a == "--run") opt.mode = "run";
         else if (a == "--restore") opt.mode = "restore";
+        else if (a == "--defer-reboot") opt.defer_reboot = true;
         else if (a == "--status") opt.mode = "status";
         else if (a == "--self-check") opt.mode = "self-check";
         else if (a == "--profile") { std::string unused; if (!need_val(unused)) return false; }
@@ -337,6 +343,12 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.guard.stock_ui_exes.clear();
         }
         else if (a == "--test-sim-mount") { if (!need_val(opt.guard.sim_mount_file)) return false; }
+        else if (a == "--test-sim-reboot") { if (!need_val(opt.guard.sim_reboot_file)) return false; }
+        else if (a == "--test-diag-shm-dir") { if (!need_val(opt.guard.diag_shm_dir)) return false; }
+        else if (a == "--test-reboot-observe-ms") {
+            std::string v;
+            if (!need_val(v) || !parse_u64_strict(v, opt.guard.reboot_observe_ms)) return false;
+        }
         else if (a == "--test-input-event") { if (!need_val(opt.test_input_event)) return false; }
         else if (a == "--test-app-root") {
             std::string root;
@@ -351,6 +363,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.app_paths.channel_a_root = root + "/channelA";
             opt.catalog_paths.cloud_path = root + "/AllAppsData";
             opt.catalog_paths.installed_path = root + "/Appinfo.json";
+            opt.app_paths.installed_apps_path = root + "/Appinfo.json";
             opt.catalog_paths.backup_path = root + "/brugerInfo.json";
             opt.catalog_paths.locked_path = root + "/lockedAppsData";
             opt.catalog_paths.hotel_path = root + "/hotelLockedApp.txt";
@@ -364,11 +377,12 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             opt.app_paths.enforce_ownership = false;
             opt.app_paths.skip_firmware_pins = true;
             opt.catalog_paths.enforce_ownership = false;
+            opt.guard.trusted_path_uid = getuid();
         } else {
             return false;
         }
     }
-    return !opt.mode.empty();
+    return !opt.mode.empty() && (!opt.defer_reboot || opt.mode == "restore");
 }
 
 int run_self_check() {
@@ -435,14 +449,56 @@ int run_status(const CliOptions& opt) {
         o["lastFallbackReason"] = picojson::value(marker.reason);
         o["lastFallbackRecovered"] = picojson::value(marker.recovered);
     }
+    o["restoreStrategy"] = picojson::value(std::string(opt.guard.restore_reboot ? "reboot" : "in-place"));
+    RebootMarker reboot_marker = read_reboot_marker(opt.guard);
+    if (reboot_marker.valid) {
+        o["lastRebootBootId"] = picojson::value(reboot_marker.boot_id);
+        o["lastRebootReason"] = picojson::value(reboot_marker.reason);
+        o["lastRebootFailure"] = picojson::value(reboot_marker.failure);
+        o["lastRebootConsumedBootId"] = picojson::value(reboot_marker.consumed_boot_id);
+    }
     o["supervisorRunning"] = picojson::value(sup_alive);
     if (sup_pid > 0) o["supervisorPid"] = picojson::value(double(sup_pid));
     emit_json(o);
     return 0;
 }
 
+// restoreStrategy "reboot": a restore that stopped before the reboot decision (the
+// override would not unmount, or the original script's hash changed) leaves no GUI,
+// and stock cannot start in place. No second automatic reboot path: say it plainly.
+void report_manual_power_cycle(const GuardConfig& cfg, const RestoreResult& res) {
+    if (!cfg.restore_reboot || res.ok || res.reboot_required) return;
+    emit_stage("manual-power-cycle-required",
+               "restore failed before the reboot step (" + res.error +
+                   "); stock GUI cannot start in place: power-cycle the TV by hand");
+}
+
+// The same open-file-description lock stays with the forked watchdog until rollback
+// ends. Concurrent restores cannot race the marker or delete a still-active stage.
+struct BootStateLock {
+    int fd = -1;
+    ~BootStateLock() { if (fd >= 0) close(fd); }
+    bool acquire(const GuardConfig& cfg) {
+        if (cfg.boot_state_dir.empty()) return false;
+        mkdir(cfg.boot_state_dir.c_str(), 0700);
+        fd = open(cfg.boot_state_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st = {};
+        return fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
+               flock(fd, LOCK_EX | LOCK_NB) == 0;
+    }
+};
+
 int run_restore(const CliOptions& opt) {
-    // Stop recorded supervisor first if still alive.
+    std::string verified, path_error;
+    for (const std::string& path : {opt.guard.boot_state_dir, opt.guard.runtime_dir, opt.guard.pid_file}) {
+        if (!path.empty() && !resolve_trusted_path(path, opt.guard.trusted_path_uid, verified, path_error)) {
+            emit_stage("manual-recovery-required", path_error + "; keep files and power-cycle manually");
+            return 1;
+        }
+    }
+    bool supervisor_was_running = false;
+    // Stop recorded supervisor first if still alive.  A supervisor stopped by a
+    // signal never reboots (the signal may be system shutdown); this command does.
     if (!opt.guard.pid_file.empty()) {
         std::string raw;
         if (read_proc_file(opt.guard.pid_file, raw, 4096)) {
@@ -457,12 +513,27 @@ int run_restore(const CliOptions& opt) {
                     sup.pid = static_cast<pid_t>(pid_u);
                     sup.start = start;
                     sup.exe = exe;
-                    stop_owned_process(opt.guard.proc_root, sup, 6000, 2000);
+                    supervisor_was_running = same_identity(read_proc_identity(opt.guard.proc_root, sup.pid), sup);
+                    if (supervisor_was_running && (sup.exe != read_proc_identity(opt.guard.proc_root, getpid()).exe ||
+                        !stop_owned_process(opt.guard.proc_root, sup, 6000, 2000))) {
+                        emit_stage("manual-recovery-required", "cannot verify/stop launcher supervisor; keep files, power-cycle manually");
+                        return 1;
+                    }
                 }
             }
         }
     }
 
+    BootStateLock lock;
+    if (!lock.acquire(opt.guard)) {
+        emit_stage("manual-recovery-required", "boot state busy or untrusted; keep files and retry after a manual power cycle");
+        return 1;
+    }
+    if (opt.defer_reboot && (opt.ui_binary.empty() ||
+            !scan_processes_by_exes(opt.guard.proc_root, opt.guard.path_aliases(opt.ui_binary)).empty())) {
+        emit_stage("manual-recovery-required", "replacement UI not verified stopped; keep files and retry after a manual power cycle");
+        return 1;
+    }
     mkdir(opt.guard.runtime_dir.c_str(), 0711);
     RestorePlan plan;
     plan.boot_id = read_boot_id(opt.guard.boot_id_path);
@@ -470,12 +541,49 @@ int run_restore(const CliOptions& opt) {
                               std::to_string(static_cast<long>(getpid()));
     if (opt.guard.require_lower_baseline) {
         for (size_t i = 0; i < opt.guard.lower_exes.size(); ++i) {
-            std::vector<ProcIdentity> found = scan_processes_by_exe(opt.guard.proc_root, opt.guard.lower_exes[i]);
+            std::vector<ProcIdentity> found =
+                scan_processes_by_exes(opt.guard.proc_root, opt.guard.path_aliases(opt.guard.lower_exes[i]));
             if (found.size() == 1) plan.lower.push_back(found[0]);
+        }
+    }
+    plan.takeover = supervisor_was_running || is_override_mounted(opt.guard);
+    {
+        std::string baseline;
+        int error = 0;
+        FileReadPolicy policy;
+        policy.check_uid = true;
+        policy.uid = geteuid();
+        policy.forbidden_mode_bits = 0022;
+        policy.max_bytes = 256;
+        if (read_file_checked(opt.guard.boot_state_dir + "/startgui-baseline", policy, baseline, &error)) {
+            const size_t nl = baseline.find('\n');
+            if (nl == std::string::npos || nl == 0 || baseline.size() != nl + 65 ||
+                baseline.find_first_not_of("0123456789abcdef", nl + 1) != std::string::npos) {
+                emit_stage("manual-recovery-required", "invalid rollback baseline; keep files and power-cycle manually");
+                return 1;
+            }
+            if (baseline.substr(0, nl) == plan.boot_id) plan.original_hash = baseline.substr(nl + 1);
+        } else if (error != ENOENT) {
+            emit_stage("manual-recovery-required", "cannot verify rollback baseline; keep files and power-cycle manually");
+            return 1;
+        }
+        if (plan.boot_id.empty() || (plan.takeover && plan.original_hash.empty())) {
+            emit_stage("manual-recovery-required", "no verified rollback baseline; keep files and power-cycle manually");
+            return 1;
         }
     }
     RestoreResult res = restore_stock_gui(opt.guard, plan);
     unlink(plan.restart_claim_path.c_str());
+    report_manual_power_cycle(opt.guard, res);
+    if (res.reboot_required && opt.defer_reboot) {
+        res.ok = true;  // unmount and hash verified; let uninstall finish before manual power cycling
+        res.error.clear();
+    } else if (res.reboot_required) {
+        emit_stage("controlled-reboot", "restore-command");
+        std::string err;
+        res.ok = controlled_reboot(opt.guard, plan, "restore-command", picojson::object(), err, &g_stop_signal);
+        res.error = err;
+    }
 
     picojson::value rv;
     parse_json(res.to_json(), rv);
@@ -518,6 +626,7 @@ void run_watchdog_child(int read_fd,
                         disarmed = true;
                         break;
                     }
+                    if (line == "TAKEOVER") plan.takeover = true;
                     if (line.compare(0, 4, "ARM ") == 0) {
                         std::istringstream ss(line.substr(4));
                         long pid_l = 0;
@@ -549,6 +658,15 @@ void run_watchdog_child(int read_fd,
     RestoreResult res = restore_stock_gui(cfg, plan);
     write_fallback_marker(cfg, plan.boot_id, "supervisor-exited", res.ok);
     write_atomic_file(stage_dir + "/watchdog.json", res.to_json() + "\n", 0600);
+    report_manual_power_cycle(cfg, res);
+    if (res.reboot_required) {
+        unlink(plan.override_path.c_str());
+        unlink((stage_dir + "/hotkeys.ini").c_str());
+        res.error = "supervisor loss may be standby: not rebooting; power-cycle manually if stock stays dark";
+        emit_stage("manual-power-cycle-required", res.error);
+        write_atomic_file(stage_dir + "/watchdog.json", res.to_json() + "\n", 0600);
+        _exit(1);
+    }
     if (res.ok) {
         unlink(plan.override_path.c_str());
         unlink(plan.restart_claim_path.c_str());
@@ -575,6 +693,15 @@ int run_supervisor(const CliOptions& opt) {
         return 1;
     }
 
+    BootStateLock lock;
+    if (!lock.acquire(opt.guard)) {
+        emit_stage("preparation-error", "boot state busy or untrusted; takeover refused");
+        return 1;
+    }
+    if (file_exists(opt.guard.boot_state_dir + "/uninstalling")) {
+        emit_stage("disabled", "uninstall in progress");
+        return 0;
+    }
     // Boot-loop prevention: if fallback already triggered on this boot, stay on stock.
     FallbackMarker prev_fb = read_fallback_marker(opt.guard);
     if (prev_fb.valid && prev_fb.boot_id == boot_id) {
@@ -586,11 +713,45 @@ int run_supervisor(const CliOptions& opt) {
         return 0;
     }
 
+    if (opt.guard.restore_reboot) {
+        // Probe the persistent boot-state dir: without a writable marker a restore
+        // could not reboot safely, so never take over.
+        const std::string probe = opt.guard.boot_state_dir + "/.write-probe";
+        mkdir(opt.guard.boot_state_dir.c_str(), 0700);
+        if (opt.guard.boot_state_dir.empty() || !write_atomic_file(probe, "probe\n", 0600) || unlink(probe.c_str()) != 0) {
+            emit_stage("preparation-error", "restoreStrategy reboot needs a writable persistent --boot-state");
+            return 1;
+        }
+        RebootMarker marker;
+        RebootGate gate = consume_reboot_marker(opt.guard, boot_id, marker);
+        if (gate == kRebootGateCooldown || gate == kRebootGatePending) {
+            picojson::object o;
+            o["stage"] = picojson::value(std::string(gate == kRebootGateCooldown ? "reboot-restore-cooldown"
+                                                                              : "reboot-restore-pending"));
+            o["bootId"] = picojson::value(boot_id);
+            o["rebootBootId"] = picojson::value(marker.boot_id);
+            o["reason"] = picojson::value(marker.reason);
+            emit_json(o);
+            return 0;
+        }
+        if (gate == kRebootGateSettingsReturn) {
+            // Rebooted into stock TV Settings: stay out until the viewer asks to come back.
+            emit_stage("stock-settings-active", "after-reboot");
+            std::string trigger;
+            if (!wait_for_stock_settings_return(opt, trigger)) {
+                emit_stage("stock-settings-exit", trigger);
+                return 0;
+            }
+            emit_stage("stock-settings-return", trigger);
+        }
+    }
+
     // Baseline verification before touching anything.
     std::vector<ProcIdentity> lower_baseline;
     if (opt.guard.require_lower_baseline) {
         for (size_t i = 0; i < opt.guard.lower_exes.size(); ++i) {
-            std::vector<ProcIdentity> found = scan_processes_by_exe(opt.guard.proc_root, opt.guard.lower_exes[i]);
+            std::vector<ProcIdentity> found =
+                scan_processes_by_exes(opt.guard.proc_root, opt.guard.path_aliases(opt.guard.lower_exes[i]));
             if (found.size() != 1) {
                 emit_stage("preparation-error", "missing or duplicate lower service: " + opt.guard.lower_exes[i]);
                 return 1;
@@ -624,8 +785,13 @@ int run_supervisor(const CliOptions& opt) {
     }
 
     std::string original_startgui_hash;
-    if (!sha256_file(opt.guard.startgui_path, original_startgui_hash, 1024u * 1024u)) {
+    if (!sha256_file(opt.guard.startgui_real_path(), original_startgui_hash, 1024u * 1024u)) {
         emit_stage("preparation-error", "cannot hash startgui.sh");
+        return 1;
+    }
+    if (!write_atomic_file(opt.guard.boot_state_dir + "/startgui-baseline",
+                           boot_id + "\n" + original_startgui_hash, 0600)) {
+        emit_stage("preparation-error", "cannot save rollback baseline");
         return 1;
     }
     if (opt.guard.pin_secure_exec) {
@@ -716,7 +882,16 @@ int run_supervisor(const CliOptions& opt) {
 
     bool is_failure = false;
     std::string failure_reason;
+    std::string stop_cause;
+    bool settings_reboot = false;
     RestoreResult restored;
+    // Tail of the UI's stdout/stderr, kept for the restore diagnostics only.
+    std::string ui_output_tail;
+    auto keep_ui_output = [&](const char* data, size_t n) {
+        if (!opt.guard.restore_reboot) return;
+        ui_output_tail.append(data, n);
+        if (ui_output_tail.size() > 4096) ui_output_tail.erase(0, ui_output_tail.size() - 4096);
+    };
 
     while (true) {
         unlink(plan.restart_claim_path.c_str());
@@ -768,6 +943,10 @@ int run_supervisor(const CliOptions& opt) {
             failure_reason = "stock identity changed before stop";
             break;
         }
+        write_graphics_diagnostics(opt.guard, "pre-takeover");
+        // From here on a stock GUI that shows up is a respawn, not the stock we stopped.
+        plan.takeover = true;
+        write_all_best_effort(wd_pipe[1], "TAKEOVER\n");
         if (!stop_owned_process(opt.guard.proc_root, stock_gui, 3000, 2000) ||
             !scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
             is_failure = true;
@@ -775,6 +954,7 @@ int run_supervisor(const CliOptions& opt) {
             break;
         }
         emit_stage("stock-owner-stopped");
+        write_graphics_diagnostics(opt.guard, "stock-stopped");
 
         // Publish fresh catalog metadata before launching UI.
         bool cat_ok = catalog.refresh();
@@ -782,6 +962,9 @@ int run_supervisor(const CliOptions& opt) {
             picojson::object co;
             co["stage"] = picojson::value(std::string("native-catalog"));
             co["available"] = picojson::value(cat_ok);
+            co["skippedRows"] = picojson::value(double(catalog.skipped_rows()));
+            co["sideLoadedTiles"] = picojson::value(double(catalog.side_loaded_tiles()));
+            co["sideLoadedTilesRefused"] = picojson::value(double(catalog.side_loaded_tiles_refused()));
             emit_json(co);
         }
 
@@ -922,6 +1105,18 @@ int run_supervisor(const CliOptions& opt) {
             if (opt.gpu_finish) {
                 env_strs.push_back("ALVIDAA_GPU_FINISH=1");
             }
+            if (opt.profile_id == "mtk9655-systemui") env_strs.push_back("ALVIDAA_EXTRA_GRAPHICS_NODES=1");
+            if (opt.apm_arrow_keys) {
+                env_strs.push_back("ALVIDAA_APM_ARROWS=1");
+            }
+            if (!opt.resident_idle_status.empty()) {
+                std::string joined;
+                for (size_t i = 0; i < opt.resident_idle_status.size(); ++i) {
+                    if (i) joined += ",";
+                    joined += opt.resident_idle_status[i];
+                }
+                env_strs.push_back("ALVIDAA_RESIDENT_IDLE=" + joined);
+            }
             std::vector<char*> envp;
             for (size_t i = 0; i < env_strs.size(); ++i) envp.push_back(const_cast<char*>(env_strs[i].c_str()));
             envp.push_back(nullptr);
@@ -952,8 +1147,9 @@ int run_supervisor(const CliOptions& opt) {
             failure_reason = "ui child exited immediately after fork";
             break;
         }
-        // Exec may still be in progress; bind expected exe to ui_binary.
-        ui_id.exe = opt.ui_binary;
+        // Exec may still be in progress; bind expected exe to ui_binary as the
+        // kernel will report it (resolved in main()).
+        ui_id.exe = opt.guard.resolved_path(opt.ui_binary);
         plan.ui_child = ui_id;
         {
             std::ostringstream arm;
@@ -1001,10 +1197,12 @@ int run_supervisor(const CliOptions& opt) {
         while (!child_exited) {
             if (g_stop_signal != 0) {
                 emit_stage("stop-signal", std::to_string(static_cast<int>(g_stop_signal)));
+                stop_cause = "stop-signal";
                 break;
             }
             if (!opt.guard.stop_file.empty() && file_exists(opt.guard.stop_file)) {
                 emit_stage("stop-file-detected");
+                stop_cause = "stop-file";
                 break;
             }
 
@@ -1094,10 +1292,12 @@ int run_supervisor(const CliOptions& opt) {
             if (idx1 >= 0 && (pfds[idx1].revents & (POLLIN | POLLHUP))) {
                 ssize_t n = read(fd1_r, drain_buf, sizeof(drain_buf));
                 if (n == 0) { close(fd1_r); fd1_r = -1; }
+                if (n > 0) keep_ui_output(drain_buf, static_cast<size_t>(n));
             }
             if (idx2 >= 0 && (pfds[idx2].revents & (POLLIN | POLLHUP))) {
                 ssize_t n = read(fd2_r, drain_buf, sizeof(drain_buf));
                 if (n == 0) { close(fd2_r); fd2_r = -1; }
+                if (n > 0) keep_ui_output(drain_buf, static_cast<size_t>(n));
             }
             if (idx3 >= 0 && (pfds[idx3].revents & (POLLIN | POLLHUP))) {
                 ssize_t n = read(fd3_r, drain_buf, sizeof(drain_buf));
@@ -1238,6 +1438,7 @@ int run_supervisor(const CliOptions& opt) {
     kill(wd_pid, SIGTERM);
     waitpid(wd_pid, &wd_st, 0);
 
+    if (stock_settings_handoff && !is_failure && restored.reboot_required) settings_reboot = true;
     if (stock_settings_handoff && !is_failure && restored.ok) {
         picojson::object active_ev;
         active_ev["stage"] = picojson::value(std::string("stock-settings-active"));
@@ -1285,7 +1486,7 @@ int run_supervisor(const CliOptions& opt) {
     }
 
     // Clean ephemeral stage and pid file.
-    if (restored.ok) {
+    if (restored.ok || restored.reboot_required) {
         unlink(override_path.c_str());
         unlink(plan.restart_claim_path.c_str());
         unlink((stage_dir + "/hotkeys.ini").c_str());
@@ -1304,6 +1505,36 @@ int run_supervisor(const CliOptions& opt) {
     if (!failure_reason.empty()) summary["reason"] = picojson::value(failure_reason);
     summary["recovery"] = rv;
     emit_json(summary);
+    report_manual_power_cycle(opt.guard, restored);
+
+    if (restored.reboot_required) {
+        // restoreStrategy "reboot". A stop signal may be the system shutting down, so it
+        // never reboots: whoever sent it (alvidaa-supervisor --restore) does that. This
+        // holds even when the UI died first (the system may stop it before us).
+        std::string reason = g_stop_signal != 0 ? std::string()
+                           : is_failure ? std::string()
+                           : settings_reboot ? std::string("stock-settings")
+                           : stop_cause == "stop-file" ? std::string("stop-file") : std::string();
+        if (reason.empty()) {
+            emit_stage("controlled-reboot-skipped", g_stop_signal != 0 ? std::string("stop-signal")
+                                                    : is_failure ? "ambiguous failure: no reboot; power-cycle manually if stock stays dark" : stop_cause);
+            return 1;
+        }
+        picojson::object o;
+        o["stage"] = picojson::value(std::string("controlled-reboot"));
+        o["reason"] = picojson::value(reason);
+        o["failure"] = picojson::value(is_failure);
+        emit_json(o);
+        picojson::object extra;
+        extra["uiOutputTail"] = picojson::value(ui_output_tail);
+        std::string err;
+        if (controlled_reboot(opt.guard, plan, reason, extra, err, &g_stop_signal)) {
+            emit_stage("controlled-reboot-requested", reason);
+            return 0;
+        }
+        emit_stage("controlled-reboot-refused", err);
+        return 1;
+    }
     return (is_failure || !restored.ok) ? 1 : 0;
 }
 
@@ -1320,6 +1551,30 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.mode == "self-check") return run_self_check();
+    {
+        std::string err;
+        if (!resolve_guard_paths(opt.guard, err)) {
+            if (opt.mode == "status") {
+                picojson::object status;
+                status["stage"] = picojson::value(std::string("status"));
+                status["pathsVerified"] = picojson::value(false);
+                status["error"] = picojson::value(err);
+                emit_json(status);
+                return 1;
+            }
+            emit_stage(opt.mode == "restore" ? "manual-recovery-required" : "preparation-error",
+                       err + "; no action taken: disable launcher autostart and power-cycle manually");
+            return 1;
+        }
+        if ((opt.mode == "run" || opt.defer_reboot) && !opt.ui_binary.empty()) {
+            std::string real;
+            if (!resolve_trusted_path(opt.ui_binary, opt.guard.trusted_path_uid, real, err)) {
+                emit_stage("preparation-error", err);
+                return 1;
+            }
+            opt.guard.resolved_paths[opt.ui_binary] = real;
+        }
+    }
     if (opt.mode == "status") return run_status(opt);
     if (opt.mode == "restore") return run_restore(opt);
     if (opt.mode == "run") return run_supervisor(opt);

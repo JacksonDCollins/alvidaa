@@ -17,6 +17,7 @@ import os
 import posixpath
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -48,7 +49,7 @@ def load_model_profile(models_path: Path, profile_id: str | None) -> dict:
             if not isinstance(entry.get('installDir'), str) or not entry['installDir'].startswith('/'):
                 raise SystemExit(f'Model profile {wanted!r} has invalid installDir')
             return entry
-    available = [e.get('id') for e in raw['profiles'] if isinstance(e, dict) and e.get('id')]
+    available = [str(e['id']) for e in raw['profiles'] if isinstance(e, dict) and e.get('id')]
     raise SystemExit(f'Unknown model profile {wanted!r}; available: {", ".join(available)}')
 
 
@@ -295,6 +296,17 @@ def patch_ipk_postinst(ipk_data: bytes, fragment: bytes, remove: bool = False) -
 
 # --- Target filesystem backends (offline local-root vs SSH) ---
 
+def rollback_components(guard, paths: list[str]) -> list[str]:
+    components = set()
+    for path in paths:
+        if path.startswith('//') or guard.assert_allowed(path) != path:
+            raise RuntimeError('Noncanonical rollback path; manual recovery required')
+        while path != '/':
+            components.add(path)
+            path = posixpath.dirname(path)
+    return sorted(components, key=lambda p: (p.count('/'), p))
+
+
 class LocalRootBackend:
     """Maps TV absolute paths under a local root directory for offline staging & tests."""
 
@@ -309,6 +321,30 @@ class LocalRootBackend:
         if resolved != self.root and self.root not in resolved.parents:
             raise NeverTouchError(f'Path escaped local_root: {tv_path!r}')
         return resolved
+
+    def check_rollback_paths(self, paths: list[str]) -> None:
+        for path in rollback_components(self.guard, paths):
+            try:
+                st = (self.root / path.lstrip('/')).lstat()
+            except FileNotFoundError:
+                continue
+            if (not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
+                    or st.st_uid != os.geteuid() or st.st_mode & 0o022):
+                raise RuntimeError(f'Untrusted rollback path {path}; manual recovery required')
+
+    def is_real_dir(self, path: str) -> bool:
+        return stat.S_ISDIR((self.root / path.lstrip('/')).lstat().st_mode)
+
+    def read_prefs(self, path: str) -> bytes | None:
+        # State belongs to the UI; its file names are not privileged references.
+        try:
+            with os.fdopen(os.open(self.root / path.lstrip('/'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
+                    raise RuntimeError('Untrusted preferences file; manual recovery required')
+                return f.read()
+        except FileNotFoundError:
+            return None
 
     def exists(self, tv_path: str) -> bool:
         return self._host_path(tv_path, for_write=False).exists()
@@ -382,6 +418,36 @@ class SshBackend:
             timeout=timeout,
         )
 
+    def check_rollback_paths(self, paths: list[str]) -> None:
+        # Check parents first. No less-privileged process can replace the next component.
+        names = ' '.join(shlex.quote(p) for p in rollback_components(self.guard, paths))
+        cmd = ('for p in ' + names + '; do [ ! -L "$p" ] || exit 1; [ -e "$p" ] || continue; '
+               'set -- $(stat -c "%u %a %h" "$p") || exit 1; [ "$#" = 3 ] && [ "$1" = 0 ] && '
+               '[ $((0$2 & 022)) = 0 ] && { [ -d "$p" ] || { [ -f "$p" ] && [ "$3" = 1 ]; }; } || exit 1; done')
+        if self._run(cmd, check=False).returncode != 0:
+            raise RuntimeError('Untrusted rollback path; keep files and recover manually')
+
+    def is_real_dir(self, path: str) -> bool:
+        p = shlex.quote(self.guard.normalize_tv_path(path))
+        return self._run(f'test ! -L {p} && test -d {p}', check=False).returncode == 0
+
+    def read_prefs(self, path: str) -> bytes | None:
+        # Pin the UI-controlled name in a root-only directory before inspecting or reading it.
+        # Linking physically leaves the original in place and never traverses a final symlink.
+        backup = posixpath.join(posixpath.dirname(posixpath.dirname(path)), 'backup')
+        cmd = (f'p={shlex.quote(self.guard.normalize_tv_path(path))}; [ ! -L "$p" ] || exit 1; '
+               f'[ -e "$p" ] || exit 3; d=$(mktemp -d {shlex.quote(backup + "/prefs.XXXXXX")}) || exit 1; '
+               "trap 'rm -f \"$d/file\"; rmdir \"$d\"' EXIT; "
+               'ln -P "$p" "$d/file" && [ ! -L "$d/file" ] && [ -f "$d/file" ] && '
+               '[ "$(stat -c %u "$d/file")" = "$(stat -c %u "${p%/*}")" ] && '
+               '[ "$(stat -c %h "$d/file")" = 2 ] && cat "$d/file"')
+        r = self._run(cmd, check=False)
+        if r.returncode == 3:
+            return None
+        if r.returncode != 0:
+            raise RuntimeError('Cannot safely read preferences; files retained for manual recovery')
+        return r.stdout
+
     def exists(self, tv_path: str) -> bool:
         norm = self.guard.normalize_tv_path(tv_path)
         r = self._run(f'test -e {shlex.quote(norm)}', check=False)
@@ -402,10 +468,10 @@ class SshBackend:
         norm = self.guard.assert_allowed(tv_path)
         parent = posixpath.dirname(norm)
         self.guard.assert_allowed(parent)
-        tmp = f'{norm}.tmp.$$'
+        template = shlex.quote(norm + '.tmp.XXXXXX')
         cmd = (
             f'mkdir -p {shlex.quote(parent)} && '
-            f'cat > {tmp} && chmod {oct(mode)[2:]} {tmp} && mv -f {tmp} {shlex.quote(norm)}'
+            f'tmp=$(mktemp {template}) && cat > "$tmp" && chmod {oct(mode)[2:]} "$tmp" && mv -f "$tmp" {shlex.quote(norm)}'
         )
         self._run(cmd, stdin_bytes=data)
 
@@ -600,7 +666,6 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         guard.assert_allowed(f'{install_dir}/{extra}')
 
     total_bytes = sum(f['bytes'] for f in planned_files)
-    profile_flag = f' --profile {install_dir}/model-profile.json' if model_profile is not None else ''
     return {
         'schema': 1,
         'installDir': install_dir,
@@ -614,7 +679,7 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
         'uiSha256': ui['sha256'],
         'supervisorSha256': sup['sha256'],
         'rollback': {
-            'disable': f'touch {install_dir}/disabled && rm -f {install_dir}/enabled && {install_dir}/bin/alvidaa-supervisor --restore --boot-state {install_dir}/runtime --pid-file {install_dir}/runtime/supervisor.pid{profile_flag}',
+            'disable': f'install-standalone.py disable --install-dir {shlex.quote(install_dir)}',
             'uninstall': f'install-standalone.py uninstall --install-dir {install_dir}',
         },
     }
@@ -652,6 +717,8 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
         else:
             patched = patch_ipk_postinst(orig_bytes, fragment, remove=False)
             backend.write_bytes(target, patched, 0o644)
+        backend.write_bytes(f'{install_dir}/backup/hook-target.json',
+                            json.dumps([plan['hookType'], target]).encode(), 0o600)
         hook_record = {
             'type': plan['hookType'],
             'target': target,
@@ -684,42 +751,90 @@ def _profile_args(install_dir: str, backend) -> list[str]:
     return []
 
 
-def do_disable(install_dir: str, backend) -> dict:
+def require_reboot_consent(install_dir: str, backend, profile: dict, allow_reboot: bool, action: str) -> None:
+    """restoreStrategy "reboot" (the CLI profile or the one installed on the TV): --restore may reboot."""
+    if allow_reboot:
+        return
+    installed = f'{install_dir}/model-profile.json'
+    reboot = restore_strategy(profile) == 'reboot' or (
+        backend.exists(installed) and restore_strategy(json.loads(backend.read_bytes(installed))) == 'reboot')
+    if reboot:
+        raise SystemExit(f'The model profile restores stock by rebooting the TV (restoreStrategy "reboot"): '
+                         f'`{action}` requires --allow-reboot (uninstall defers to a manual power cycle).')
+
+
+def do_disable(install_dir: str, backend, profile: dict | None = None, allow_reboot: bool = False) -> dict:
+    backend.check_rollback_paths([f'{install_dir}/{name}' for name in (
+        'model-profile.json', 'bin/alvidaa-supervisor', 'runtime/supervisor.pid', 'enabled', 'disabled')])
+    require_reboot_consent(install_dir, backend, profile or {}, allow_reboot, 'disable')
     backend.remove_file(f'{install_dir}/enabled')
     backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
-    restore = backend.run_supervisor_cmd(
+    restore = _run_restore(install_dir, backend)
+    if restore.get('rc', 0) != 0:
+        raise RuntimeError('Launcher disabled but rollback not confirmed; keep files and power-cycle manually')
+    return {'action': 'disable', 'ok': True, 'restore': restore}
+
+
+def _run_restore(install_dir: str, backend, *, defer_reboot: bool = False) -> dict:
+    return backend.run_supervisor_cmd(
         f'{install_dir}/bin/alvidaa-supervisor',
         ['--restore', '--boot-state', f'{install_dir}/runtime', '--pid-file', f'{install_dir}/runtime/supervisor.pid']
-        + _profile_args(install_dir, backend),
+        + (['--defer-reboot', '--ui', f'{install_dir}/bin/alvidaa-ui'] if defer_reboot else []) + _profile_args(install_dir, backend),
     )
-    return {'action': 'disable', 'ok': True, 'restore': restore}
 
 
 def do_enable(install_dir: str, backend, clear_fallback: bool) -> dict:
     if not backend.exists(f'{install_dir}/manifest.json'):
         raise RuntimeError(f'Not installed at {install_dir}')
+    if backend.exists(f'{install_dir}/runtime/uninstalling'):
+        raise RuntimeError('Uninstall incomplete; keep disabled and retry uninstall')
     backend.remove_file(f'{install_dir}/disabled')
     if clear_fallback:
         backend.remove_file(f'{install_dir}/runtime/fallback.json')
+        # restoreStrategy "reboot": also lift the stock-only cooldown after a failure reboot.
+        backend.remove_file(f'{install_dir}/runtime/reboot-restore.json')
     backend.write_bytes(f'{install_dir}/enabled', b'enabled\n', 0o644)
     return {'action': 'enable', 'ok': True, 'clearedFallback': clear_fallback}
 
 
-def do_uninstall(install_dir: str, backend, keep_prefs: bool) -> dict:
-    restore = do_disable(install_dir, backend)['restore']
+def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | None = None,
+                 allow_reboot: bool = False, hook_script: str | None = None, ipk_path: str | None = None) -> dict:
+    if hook_script and ipk_path:
+        raise RuntimeError('Ambiguous hook target; manual recovery required')
+    backup_path = f'{install_dir}/backup/hook.orig'
+    hook_target_path = f'{install_dir}/backup/hook-target.json'
+    backend.check_rollback_paths([f'{install_dir}/{name}' for name in (
+        'manifest.json', 'model-profile.json', 'bin/alvidaa-supervisor', 'bin/alvidaa-ui', 'runtime/uninstalling',
+        'runtime/supervisor.pid', 'enabled', 'disabled')] + [backup_path, hook_target_path])
+    require_reboot_consent(install_dir, backend, profile or {}, allow_reboot, 'uninstall')
+    backend.write_bytes(f'{install_dir}/runtime/uninstalling', b'uninstalling\n', 0o600)
+    backend.remove_file(f'{install_dir}/enabled')
+    backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
+    # Restore and verify the hook while all backups are still present.
     manifest_path = f'{install_dir}/manifest.json'
     hook_restored = False
     prefs_backup = None
 
     if backend.exists(manifest_path):
         manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
+        if manifest.get('installDir') != install_dir:
+            raise RuntimeError('Install directory identity mismatch; files retained for manual recovery')
         hook = manifest.get('hook')
+        if not hook and (backend.exists(backup_path) or backend.exists(hook_target_path) or hook_script or ipk_path):
+            raise RuntimeError('Hook identity missing from manifest; manual recovery required')
         if hook:
-            backup_path = hook['backupPath']
+            expected = (['shell', hook_script] if hook_script else ['ipk', ipk_path])
+            if not hook_script and not ipk_path and backend.exists(hook_target_path):
+                expected = json.loads(backend.read_bytes(hook_target_path))
+            if [hook['type'], hook['target']] != expected or hook['backupPath'] != backup_path:
+                raise RuntimeError('Unverified hook target/backup; confirm original --hook-script or --ipk-path for manual recovery')
             target = hook['target']
+            backend.check_rollback_paths([target])
             orig_bytes = backend.read_bytes(backup_path)
             if sha256_bytes(orig_bytes) != hook['originalSha256']:
                 raise RuntimeError('Hook backup SHA-256 mismatch; refusing unsafe uninstall')
+            if sha256_bytes(backend.read_bytes(target)) not in (hook['originalSha256'], hook['patchedSha256']):
+                raise RuntimeError('Hook target changed; disabled files retained for manual recovery')
             mode = 0o755 if hook['type'] == 'shell' else 0o644
             backend.write_bytes(target, orig_bytes, mode)
             verify_sha = sha256_bytes(backend.read_bytes(target))
@@ -727,10 +842,25 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool) -> dict:
                 raise RuntimeError('Restored hook target SHA-256 verification failed')
             hook_restored = True
 
+    else:
+        raise RuntimeError('Cannot verify hook without manifest; disabled files retained for manual recovery')
+
+    restore = _run_restore(install_dir, backend, defer_reboot=True)
+    result = (restore.get('json') or {}).get('result', {})
+    offline = isinstance(backend, LocalRootBackend) and restore.get('skipped') is True
+    if not offline and (restore.get('rc') != 0 or result.get('ok') is not True or result.get('overrideRemoved') is not True):
+        raise RuntimeError('Rollback not verified; disabled files retained. Power-cycle manually and retry uninstall.')
     prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
-    if keep_prefs and backend.exists(prefs_path):
-        prefs_backup = posixpath.normpath(f'{install_dir}/../directfb-prefs.backup.json')
-        backend.write_bytes(prefs_backup, backend.read_bytes(prefs_path), 0o600)
+    if keep_prefs:
+        # The state directory itself cannot be replaced by the UI (root owns its parent).
+        state_path = f'{install_dir}/state'
+        if not backend.is_real_dir(state_path):
+            raise RuntimeError('Untrusted state directory; files retained for manual recovery')
+        prefs = backend.read_prefs(prefs_path)
+        if prefs is not None:
+            prefs_backup = posixpath.normpath(f'{install_dir}/../directfb-prefs.backup.json')
+            backend.check_rollback_paths([prefs_backup])
+            backend.write_bytes(prefs_backup, prefs, 0o600)
 
     backend.remove_tree(install_dir)
     return {
@@ -739,6 +869,7 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool) -> dict:
         'restore': restore,
         'hookRestored': hook_restored,
         'prefsBackup': prefs_backup,
+        'manualPowerCycleRequired': result.get('rebootRequired') is True,
     }
 
 
@@ -752,6 +883,7 @@ def do_status(install_dir: str, backend) -> dict:
         'enabled': backend.exists(f'{install_dir}/enabled'),
         'disabled': backend.exists(f'{install_dir}/disabled'),
         'fallbackMarkerPresent': backend.exists(f'{install_dir}/runtime/fallback.json'),
+        'rebootMarkerPresent': backend.exists(f'{install_dir}/runtime/reboot-restore.json'),
         'filesIntact': False,
         'hookIntact': None,
     }
@@ -778,6 +910,10 @@ def do_status(install_dir: str, backend) -> dict:
              '--pid-file', f'{install_dir}/runtime/supervisor.pid'] + _profile_args(install_dir, backend),
         )
     return out
+
+
+def restore_strategy(profile: dict) -> str:
+    return 'reboot' if profile.get('restoreStrategy') == 'reboot' else 'in-place'
 
 
 def default_trial_dir(profile: dict) -> str:
@@ -816,6 +952,8 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
         'installDir': install_dir,
         'runtimeDir': profile.get('runtimeDir', '/dev/shm'),
         'hotkeyConfigPath': profile.get('hotkeyConfigPath'),
+        'restoreStrategy': restore_strategy(profile),
+        'sideLoadedTiles': profile.get('sideLoadedTiles', 'off'),
     })
 
     # 3. UI build candidate.
@@ -893,8 +1031,15 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
 
 def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
              profile: dict, backend, guard: NeverTouchGuard,
-             duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool) -> dict:
+             duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool,
+             allow_reboot: bool = False) -> dict:
     trial_dir = guard.assert_allowed(trial_dir)
+    reboot = restore_strategy(profile) == 'reboot'
+    if reboot and not allow_reboot:
+        raise SystemExit(f'Model profile {profile.get("id")!r} restores stock by rebooting the TV '
+                         '(restoreStrategy "reboot"): the trial ends in a reboot. Re-run with --allow-reboot.')
+    # The reboot cuts the SSH session: keep the stage so run.log and diag-*.json can be read afterwards.
+    keep_trial_dir = keep_trial_dir or reboot
     ui = verify_build_candidate(ui_dir, 'native-replacement-fmtv')
     sup = verify_build_candidate(supervisor_dir, 'alvidaa-supervisor', expected_role='alvidaa-supervisor')
     assets = collect_assets(assets_dir)
@@ -934,7 +1079,10 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
             backend.remove_tree(trial_dir)
 
     ok = True
-    if not run_res.get('skipped'):
+    if reboot and not run_res.get('skipped'):
+        # Inconclusive by design: the verdict is in the kept stage after the TV is back.
+        ok = None
+    elif not run_res.get('skipped'):
         post = run_res.get('postRestoreStatus') or {}
         ok = (
             run_res.get('supervisorRc') == 0
@@ -947,6 +1095,7 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
         'ok': ok,
         'trialDir': trial_dir,
         'cleanedUp': not keep_trial_dir,
+        'rebootExpected': reboot,
         'modelProfile': {
             'id': staged_profile.get('id'),
             'soc': staged_profile.get('soc'),
@@ -989,6 +1138,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='Startup first-frame deadline in ms for `trial` (default: 20000)')
     parser.add_argument('--keep-trial-dir', action='store_true',
                         help='Keep the ephemeral trial directory after `trial` completes (for debugging)')
+    parser.add_argument('--allow-reboot', action='store_true',
+                        help='Allow `trial`, `disable` and `uninstall` on a restoreStrategy "reboot" profile: '
+                             'uninstall defers to a manual power cycle; trial/disable may reboot (trial exit code 3: inconclusive until the kept '
+                             'stage is read after the reboot)')
     parser.add_argument('--ui-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7',
                         help='Build directory containing native-replacement-fmtv + build.json')
     parser.add_argument('--supervisor-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7',
@@ -998,7 +1151,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--hook-script', default=None, help='Optional shell boot script on TV to hook reversibly')
     parser.add_argument('--ipk-path', default=None, help='Optional boot IPK archive on TV (e.g. /APPS/installer.ipk) to hook reversibly')
     parser.add_argument('--no-enable', action='store_true', help='Stage install without creating enabled flag')
-    parser.add_argument('--clear-fallback', action='store_true', help='Clear per-boot fallback marker on enable')
+    parser.add_argument('--clear-fallback', action='store_true',
+                        help='Clear the per-boot fallback marker and the reboot-restore cooldown marker on enable')
     parser.add_argument('--keep-prefs', action='store_true', help='Backup alvidaa-prefs.json before uninstall')
     parser.add_argument('--local-root', type=Path, default=None, help='Offline local root directory representing TV /')
     parser.add_argument('--host', default=None, help='TV LAN IP for live SSH deployment')
@@ -1036,19 +1190,23 @@ def main(argv: list[str] | None = None) -> int:
             duration_s=max(3, args.trial_seconds),
             first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
             keep_trial_dir=args.keep_trial_dir,
+            allow_reboot=args.allow_reboot,
         )
         print(json.dumps(res, indent=2))
+        if res['ok'] is None:
+            return 3
         return 0 if res['ok'] else 1
     if args.action == 'install':
         plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
                                   args.hook_script, args.ipk_path, guard, model_profile=profile)
         res = do_install(plan, backend, enable=not args.no_enable)
     elif args.action == 'disable':
-        res = do_disable(install_dir, backend)
+        res = do_disable(install_dir, backend, profile, allow_reboot=args.allow_reboot)
     elif args.action == 'enable':
         res = do_enable(install_dir, backend, clear_fallback=args.clear_fallback)
     elif args.action == 'uninstall':
-        res = do_uninstall(install_dir, backend, keep_prefs=args.keep_prefs)
+        res = do_uninstall(install_dir, backend, keep_prefs=args.keep_prefs, profile=profile,
+                           allow_reboot=args.allow_reboot, hook_script=args.hook_script, ipk_path=args.ipk_path)
     elif args.action == 'status':
         res = do_status(install_dir, backend)
     else:

@@ -67,7 +67,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Standalone C++ supervisor & reversible boot-time install | Implemented, ARMv7 cross-compiled & offline-tested ([finding 149](../models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)); live 55A7KAU staging & cold-boot verification pending |
 | Native TV settings parity, runtime capability probing & stock Settings escape hatch | Implemented, ARMv7 cross-compiled, host-tested & read-only RPC-verified on 55A7KAU; live mutating writes & physical Home-key return pending |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
-| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` 24/24 `kmq`/`kimodelrpc` symbols + `startgui.sh`/env confirmed on 100U7SAU `V02.09.50U.Q0311`, live run pending) |
+| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
 Related research included in this PR:
 
@@ -118,7 +118,15 @@ both `installDir` (`/APPS/alvidaa/directfb`) and `runtimeDir`
 No vendor binaries, vendor headers, keys, or firmware dumps are included in the
 repository (`dfb_abi/include/directfb.h` is a clean-room MIT C ABI declaration).
 All safety/recovery rules apply: no writes to read-only partitions,
-no reboot-based resets, explicit stock `hisenseUI` restoration on exit.
+no factory resets, explicit stock `hisenseUI` restoration on exit. Where the
+stock UI cannot be restarted in place (MTK9655 SystemUI), the profile opts in to
+`restoreStrategy: "reboot"` for deliberate, marker-guarded restores only.
+It is refused for `mtk9602-hisenseui`. UI/parent loss or a stop signal may be
+standby; verified cleanup never turns that ambiguity into a reboot. A dark
+screen or unverified rollback needs manual recovery. `trial`, `disable` and
+`uninstall` on a reboot profile require `--allow-reboot`; uninstall defers the
+power cycle until after verified hook restoration and file removal. See the
+[teardown precautions](../../backends/directfb-launcher/README.md).
 
 ## Path to becoming the rooted default (graduation criteria)
 
@@ -149,10 +157,11 @@ hardware-only validation:
      `alvidaa-supervisor` + reversible boot-time install (including forced
      fallback drill and cold boot), mutating native settings writes, and
      physical Home-key return from stock Settings (see [TODO.md](../../TODO.md)).
-   - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** All 24
-     `kmq`/`kimodelrpc` symbols + `startgui.sh`/env/groups are confirmed against
-     100U7SAU `V02.09.50U.Q0311` ELF `.dynsym`; live `/APPS/alvidaa/directfb`
-     staging + `SystemUI` takeover on hardware remains to be tested.
+   - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** a
+     contributor ran Lane 4 on 100U7SAU `V02.09.50U.Q0311` with a field patch
+     (takeover, GPU, remote, catalogue, Netflix/YouTube launch and Home return).
+     The integrated form, the reboot restore and the boot hook still need a run
+     there; MTK9618 is untested.
    - **Retire legacy on-TV Node (`phoenix`) supervisor scripts** once Group 3
      is hardware-verified and trials migrate to `alvidaa-supervisor`.
 

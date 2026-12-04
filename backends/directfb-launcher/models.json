@@ -71,7 +71,7 @@
     {
       "id": "mtk9655-systemui",
       "status": "provisional",
-      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311: 24/24 kmq/kimodelrpc symbols, SELinux enforcing on /dev/shm & /var/local, /APPS hs_apps_file exec + override staging, APM restore_time_when_crash=10 confirmed; live takeover pending)",
+      "description": "MTK9655 / VIDAA U8/U9 SystemUI stack (100U7SAU V02.09.50U.Q0311: 24/24 kmq/kimodelrpc symbols, SELinux enforcing on /dev/shm & /var/local, /APPS hs_apps_file exec + override staging, APM restore_time_when_crash=10 confirmed). Shown on hardware by rtype-cpu with his field patch: takeover, GPU first frame, remote navigation (arrows via APM), 50-app catalogue, Netflix and YouTube launch and return on Home, side-loaded tiles. Not shown: this profile as committed (symlink resolution, decoder rule, tile ids, idle and key rules are re-implementations), the reboot restore, the boot hook, the Exit key. Stock SystemUI does not restart in place on this TV, so restores end in a controlled reboot.",
       "soc": "MTK9655",
       "installDir": "/APPS/alvidaa/directfb",
       "runtimeDir": "/APPS/alvidaa/directfb/runtime",
@@ -80,8 +80,7 @@
       "procName": "SystemUI",
       "startguiPath": "/opt/hisenseUI/startgui.sh",
       "stockUiExes": [
-        "/opt/hisenseUI/bin/SystemUI",
-        "/mnt/tvroot/opt/hisenseUI/bin/SystemUI"
+        "/opt/hisenseUI/bin/SystemUI"
       ],
       "lowerExes": [
         "/usr/local/bin/systemserver",
@@ -100,6 +99,13 @@
       "plexProfileSha256": "",
       "browserFirmwarePins": [],
       "hotkeyConfigPath": "/usr/local/etc/apm/application-config.ini",
+      "restoreStrategy": "reboot",
+      "apmArrowKeys": true,
+      "residentIdleStatus": [
+        "browser:background",
+        "AirPlayBridge:paused"
+      ],
+      "sideLoadedTiles": "local",
       "ldLibraryPath": "/usr/local/lib:/opt/hisenseUI/lib:/basic/lib:/mnt/vendor/linux_rootfs/tvs_rootfs/usr/lib:/opt/mmlib:/lib:/basic:/vendor/lib:/3rd/playreadypk:/vendor/lib/appipc:/vendor/lib/utopia:/vendor/lib/utopia/mi_ipc_client:/vendor/lib/directfb:/3rd/widevine_eme:/mslib:/mslib/utopia:/std_lib/lib:/tvservice/conflictlib:/system/lib:/opt/libs:/opt/cobalt/lib",
       "extraEnv": [
         "UI_IGNORE_DFB_WAIT=true",

@@ -284,6 +284,40 @@ class InstallStandaloneTests(unittest.TestCase):
         args_str2 = called.read_text(encoding='utf-8')
         self.assertIn('--profile ' + str(d / 'model-profile.json'), args_str2)
 
+    def test_boot_script_log_falls_back_to_runtime_dir_when_shm_is_denied(self) -> None:
+        # MTK9655: SELinux denies /dev/shm, so the default log path cannot be opened.
+        d = self.root / 'boot_log'
+        for sub in ('bin', 'assets', 'state', 'runtime'):
+            (d / sub).mkdir(parents=True)
+        sup = d / 'bin/alvidaa-supervisor'
+        sup.write_text('#!/bin/sh\necho supervisor-ran\n', encoding='utf-8')
+        sup.chmod(0o755)
+        (d / 'bin/alvidaa-ui').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (d / 'bin/alvidaa-ui').chmod(0o755)
+        (d / 'enabled').write_text('enabled\n', encoding='utf-8')
+        env = {**os.environ, 'ALVIDAA_DIRECTFB_ROOT': str(d), 'ALVIDAA_BOOT_WAIT_SEC': '2',
+               'ALVIDAA_MIN_UPTIME_SEC': '0', 'ALVIDAA_BOOT_SKIP_BASELINE': '1',
+               'ALVIDAA_LOG_FILE': str(d / 'no-such-dir/boot.log')}
+        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
+        self.assertEqual((d / 'runtime/supervisor.log').read_text(encoding='utf-8'), 'supervisor-ran\n')
+
+    def test_trial_on_reboot_restore_profile_requires_allow_reboot(self) -> None:
+        profile = self.mod.load_model_profile(HERE / 'models.json', 'mtk9655-systemui')
+        self.assertEqual(self.mod.restore_strategy(profile), 'reboot')
+        self.assertEqual(self.mod.restore_strategy(self.mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')),
+                         'in-place')
+        guard = self.mod.NeverTouchGuard()
+        backend = self.mod.LocalRootBackend(self.local_tv, guard)
+        trial_dir = self.mod.default_trial_dir(profile)
+        with self.assertRaises(SystemExit) as ctx:
+            self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                              duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False)
+        self.assertIn('--allow-reboot', str(ctx.exception))
+        res = self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                                duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False, allow_reboot=True)
+        self.assertTrue(res['rebootExpected'])
+        self.assertFalse(res['cleanedUp'], 'the stage is kept for reading after the reboot')
+
     def test_model_profile_mtk9655_install_status_and_rollback(self) -> None:
         hook_rel = 'APPS/boot-hook.sh'
         hook_host = self.local_tv / hook_rel
@@ -340,10 +374,115 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(st_res['hookIntact'])
         self.assertEqual(st_res['modelProfile']['id'], 'mtk9655-systemui')
 
-        un = subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True)
+        # restoreStrategy "reboot": disable and uninstall may reboot, so they need --allow-reboot.
+        for action in ('disable', 'uninstall'):
+            refused = subprocess.run(common + [action], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('--allow-reboot', refused.stderr)
+        self.assertTrue((self.local_tv / 'APPS/alvidaa/directfb/enabled').exists(), 'a refusal changes nothing')
+        self.assertEqual(hook_host.read_text(encoding='utf-8'), patched_hook)
+
+        un = subprocess.run(common + ['uninstall', '--allow-reboot'], check=True, capture_output=True, text=True)
         self.assertTrue(json.loads(un.stdout)['hookRestored'])
         self.assertEqual(hook_host.read_bytes(), orig_hook)
         self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb').exists())
+
+    def test_uninstall_prefs_snapshot_never_follows_ui_links(self) -> None:
+        # Execute only the file-copy helper in a host scratch tree; never instantiate SSH.
+        backend = object.__new__(self.mod.SshBackend)
+        backend.guard = self.mod.NeverTouchGuard()
+        backend._run = lambda cmd, **kw: subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, **kw)
+        root = self.local_tv
+        (root / 'backup').mkdir(parents=True)
+        (root / 'state').mkdir()
+        path = root / 'state/alvidaa-prefs.json'
+        self.assertIsNone(backend.read_prefs(str(path)))
+        target = root / 'untouched'
+        target.write_bytes(b'original')
+        path.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+            backend.read_prefs(str(path))
+        path.unlink()
+        path.hardlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+            backend.read_prefs(str(path))
+        path.unlink()
+        path.write_bytes(b'prefs')
+        self.assertEqual(backend.read_prefs(str(path)), b'prefs')
+        self.assertEqual(target.read_bytes(), b'original')
+        self.assertEqual(list((root / 'backup').iterdir()), [])
+
+    def test_uninstall_defers_reboot_and_retains_backup_until_verified(self) -> None:
+        mod = self.mod
+        guard = mod.NeverTouchGuard()
+        hook_host = self.local_tv / 'APPS/boot-hook.sh'
+        hook_host.parent.mkdir(parents=True)
+        orig_hook = b'#!/bin/sh\necho hook\n'
+        hook_host.write_bytes(orig_hook)
+        profile = mod.load_model_profile(HERE / 'models.json', 'mtk9655-systemui')
+        backend = mod.LocalRootBackend(self.local_tv, guard)
+        plan = mod.build_install_plan('/APPS/alvidaa/directfb', self.ui_dir, self.sup_dir, self.assets_dir,
+                                      '/APPS/boot-hook.sh', None, guard, model_profile=profile)
+        mod.do_install(plan, backend, enable=True)
+
+        install = self.local_tv / 'APPS/alvidaa/directfb'
+        events = []
+
+        def restore_cmd(path, args):
+            self.assertIn('--defer-reboot', args)
+            self.assertTrue((install / 'runtime/uninstalling').is_file())
+            events.append(('restore', args[0], hook_host.read_bytes() == orig_hook,
+                           (self.local_tv / 'APPS/alvidaa/directfb/disabled').exists()))
+            return {'rc': 0, 'json': {'result': dict(ok=True, overrideRemoved=True, rebootRequired=True)}}
+
+        backend.run_supervisor_cmd = restore_cmd
+        with self.assertRaises(SystemExit):
+            mod.do_disable('/APPS/alvidaa/directfb', backend, profile)
+        with self.assertRaises(SystemExit):
+            mod.do_uninstall('/APPS/alvidaa/directfb', backend, keep_prefs=False, profile=profile)
+        self.assertEqual(events, [])
+        def uninstall():
+            return mod.do_uninstall('/APPS/alvidaa/directfb', backend, keep_prefs=False,
+                                    profile=profile, allow_reboot=True)
+
+        manifest_path = install / 'manifest.json'
+        original_manifest = manifest_path.read_bytes()
+        backup = install / 'backup/hook.orig'
+        patched = hook_host.read_bytes()
+        for name, redirected in [('target', '/APPS/other-hook'), ('backupPath', '/APPS/other-backup')]:
+            changed = json.loads(original_manifest)
+            changed['hook'][name] = redirected
+            manifest_path.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(RuntimeError, 'Unverified hook target/backup'):
+                uninstall()
+            self.assertEqual(hook_host.read_bytes(), patched)
+        manifest_path.write_bytes(original_manifest)
+        hook_host.unlink()
+        hook_host.symlink_to(backup)
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted rollback path'):
+            uninstall()
+        self.assertEqual(backup.read_bytes(), orig_hook)
+        hook_host.unlink()
+        hook_host.write_bytes(b'operator edit')
+        with self.assertRaisesRegex(RuntimeError, 'Hook target changed'):
+            uninstall()
+        self.assertEqual(hook_host.read_bytes(), b'operator edit')
+        hook_host.write_bytes(patched)
+        backend.run_supervisor_cmd = lambda *_: {'rc': 1}
+        with self.assertRaisesRegex(RuntimeError, 'files retained'):
+            uninstall()
+        self.assertTrue(backup.exists())
+        self.assertEqual(hook_host.read_bytes(), orig_hook)
+        backend.run_supervisor_cmd = restore_cmd
+        res = mod.do_uninstall('/APPS/alvidaa/directfb', backend, keep_prefs=False, profile=profile, allow_reboot=True)
+        self.assertTrue(res['hookRestored'])
+        self.assertEqual(events, [('restore', '--restore', True, True)])
+        self.assertTrue(res['manualPowerCycleRequired'])
+        self.assertFalse(install.exists())
+
+        # The owner's in-place profile needs no flag.
+        in_place = mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')
+        mod.require_reboot_consent('/var/local/alvidaa/directfb', backend, in_place, False, 'disable')
 
 
 if __name__ == '__main__':

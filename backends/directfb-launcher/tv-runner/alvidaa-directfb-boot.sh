@@ -47,12 +47,15 @@ read_link() {
     esac
 }
 
+# The kernel reports the real path; on MTK9655 /opt and /usr/local/bin are
+# symlinks into /mnt/tvroot. -ef compares device and inode (BusyBox test has it);
+# where it is missing the string comparison still covers the plain case.
 has_exe() {
     target=$1
     for p in "$PROC"/[0-9]*; do
         [ -L "$p/exe" ] || continue
         link=$(read_link "$p/exe")
-        if [ "$link" = "$target" ]; then
+        if [ "$link" = "$target" ] || [ "$p/exe" -ef "$target" ] 2>/dev/null; then
             return 0
         fi
     done
@@ -77,8 +80,7 @@ baseline_ready() {
     has_exe "/usr/local/bin/tvmain" || return 1
     has_exe "/basic/app_man" || return 1
     has_exe "/opt/hisenseUI/bin/hisenseUI" || \
-        has_exe "/opt/hisenseUI/bin/SystemUI" || \
-        has_exe "/mnt/tvroot/opt/hisenseUI/bin/SystemUI" || return 1
+        has_exe "/opt/hisenseUI/bin/SystemUI" || return 1
     return 0
 }
 
@@ -94,6 +96,15 @@ done
 
 [ -f "$ENABLED_FLAG" ] && [ ! -e "$DISABLED_FLAG" ] || exit 0
 baseline_ready || exit 0
+
+# SELinux on MTK9655 denies /dev/shm to us: log beside the runtime state instead
+# (persistent there, so keep one rotated copy).
+if ! ( : >>"$LOG_FILE" ) 2>/dev/null; then
+    LOG_FILE="$RUNTIME_DIR/supervisor.log"
+    if [ -f "$LOG_FILE" ] && [ "$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+    fi
+fi
 
 # Supervisor itself enforces the per-boot fallback marker, startup first-frame
 # timeout, independent watchdog restore, and stock UI fallback.

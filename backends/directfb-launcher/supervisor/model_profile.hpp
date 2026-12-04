@@ -55,6 +55,13 @@ struct ModelProfile {
     std::string ld_library_path;
     std::vector<std::string> extra_env;
 
+    // Per-model behaviour switches; the defaults are the verified MTK9602 behaviour.
+    bool restore_reboot;          // restoreStrategy "reboot" (default "in-place")
+    std::string reboot_command;   // rebootCommand (default /sbin/reboot)
+    int side_loaded_tiles;        // sideLoadedTiles "off" | "local"
+    bool apm_arrow_keys;          // apmArrowKeys: arrows arrive only via APM KeyArrive
+    std::vector<std::string> resident_idle_status;  // residentIdleStatus "target:status"
+
     ModelProfile()
         : valid(false),
           ipc_queue("auto"),
@@ -66,7 +73,11 @@ struct ModelProfile {
           ads_gid(311),
           secure_exec_arg("hisenseUI"),
           pin_secure_exec(false),
-          skip_firmware_pins(false) {}
+          skip_firmware_pins(false),
+          restore_reboot(false),
+          reboot_command("/sbin/reboot"),
+          side_loaded_tiles(kSideLoadedTilesOff),
+          apm_arrow_keys(false) {}
 };
 
 inline bool is_safe_abs_path(const std::string& p, size_t max_len = 256) {
@@ -153,6 +164,21 @@ inline bool is_safe_extra_env_entry(const std::string& entry, std::string& key_o
         if (c < 0x20u || c > 0x7eu) return false;
     }
     key_out = key;
+    return true;
+}
+
+// "<target>:<status>": an app status the UI's idle check may treat as not owning
+// the screen. Targets are the two apps the UI polls (browser, AirPlayBridge).
+inline bool is_resident_idle_status(const std::string& entry) {
+    size_t colon = entry.find(':');
+    if (colon == std::string::npos) return false;
+    const std::string target = entry.substr(0, colon), status = entry.substr(colon + 1);
+    if (target != "browser" && target != "AirPlayBridge") return false;
+    if (status.empty() || status.size() > 32 || status == "started") return false;
+    for (size_t i = 0; i < status.size(); ++i) {
+        char c = status[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_')) return false;
+    }
     return true;
 }
 
@@ -351,6 +377,58 @@ inline bool parse_model_profile_object(const picojson::object& o, ModelProfile& 
         }
     }
 
+    picojson::object::const_iterator rs_it = o.find("restoreStrategy");
+    if (rs_it != o.end()) {
+        if (!rs_it->second.is<std::string>() ||
+            (rs_it->second.get<std::string>() != "in-place" && rs_it->second.get<std::string>() != "reboot")) {
+            err = "restoreStrategy must be \"in-place\" or \"reboot\"";
+            return false;
+        }
+        p.restore_reboot = rs_it->second.get<std::string>() == "reboot";
+        if (p.restore_reboot && p.id == "mtk9602-hisenseui") {
+            err = "mtk9602-hisenseui requires in-place restore";
+            return false;
+        }
+    }
+    picojson::object::const_iterator rc_it = o.find("rebootCommand");
+    if (rc_it != o.end()) {
+        if (!rc_it->second.is<std::string>() || !is_safe_abs_path(rc_it->second.get<std::string>())) {
+            err = "invalid rebootCommand";
+            return false;
+        }
+        p.reboot_command = rc_it->second.get<std::string>();
+    }
+    picojson::object::const_iterator tiles_it = o.find("sideLoadedTiles");
+    if (tiles_it != o.end() &&
+        (!tiles_it->second.is<std::string>() ||
+         !parse_side_loaded_tile_policy(tiles_it->second.get<std::string>(), p.side_loaded_tiles))) {
+        err = "sideLoadedTiles must be \"off\" or \"local\"";
+        return false;
+    }
+    picojson::object::const_iterator arrows_it = o.find("apmArrowKeys");
+    if (arrows_it != o.end()) {
+        if (!arrows_it->second.is<bool>()) {
+            err = "apmArrowKeys must be a boolean";
+            return false;
+        }
+        p.apm_arrow_keys = arrows_it->second.get<bool>();
+    }
+    picojson::object::const_iterator idle_it = o.find("residentIdleStatus");
+    if (idle_it != o.end()) {
+        if (!idle_it->second.is<picojson::array>() || idle_it->second.get<picojson::array>().size() > 4) {
+            err = "residentIdleStatus must be an array of at most 4 entries";
+            return false;
+        }
+        const picojson::array& arr = idle_it->second.get<picojson::array>();
+        for (size_t i = 0; i < arr.size(); ++i) {
+            if (!arr[i].is<std::string>() || !is_resident_idle_status(arr[i].get<std::string>())) {
+                err = "invalid residentIdleStatus entry";
+                return false;
+            }
+            p.resident_idle_status.push_back(arr[i].get<std::string>());
+        }
+    }
+
     p.valid = true;
     out = p;
     return true;
@@ -420,6 +498,10 @@ inline void apply_model_profile(const ModelProfile& p,
     guard.secure_exec_arg = p.secure_exec_arg;
     guard.secure_exec_sha256 = p.secure_exec_sha256;
     guard.pin_secure_exec = p.pin_secure_exec;
+    guard.restore_reboot = p.restore_reboot;
+    guard.reboot_command = p.reboot_command;
+    app_paths.side_loaded_tiles = p.side_loaded_tiles;
+    app_paths.installed_apps_alt_owner = p.id == "mtk9655-systemui";
 
     app_paths.webengine_config_uid = p.webengine_config_uid;
     app_paths.ads_uid = p.ads_uid;

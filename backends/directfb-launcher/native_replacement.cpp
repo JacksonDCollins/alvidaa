@@ -43,27 +43,72 @@ static bool __attribute__((unused)) graphics_device_matches(unsigned index,const
     return index<2&&S_ISCHR(device.st_mode)&&device.st_uid==0&&
            device.st_gid==graphics_groups[index]&&(device.st_mode&0060)==0060;
 }
-static bool graphics_device_valid_gid(const struct stat& device,gid_t& gid_out) {
-    if(!S_ISCHR(device.st_mode)||device.st_uid!=0||device.st_gid<100||(device.st_mode&0060)!=0060)return false;
-    gid_out=device.st_gid;
+// The UI keeps only the groups of these root-owned, group-rw graphics nodes, found
+// by probing what exists (never stock's admin caps, never a per-model gid list).
+// MTK9602: fusion 3010, fb 3013, mali 3016. MTK9655 (rtype-cpu): dfb 3038, mali;
+// DirectFBCreate needs the fusion shm file (root:mi 3010 0660) and surface Lock
+// maps dmabufs through /dev/iommu_mtkd (root:iommu 3037). Those two "extra" nodes are
+// probed only when the profile is mtk9655-systemui (ALVIDAA_EXTRA_GRAPHICS_NODES=1),
+// so other models keep exactly the fusion0/fb0/mali0 groups.
+struct GraphicsNode { const char* path; bool regular_file; bool required; bool invalid_is_fatal; bool extra; };
+static const char graphics_shm_dir[]="/dev/shm/shm_tmp";
+static const GraphicsNode graphics_nodes[]={
+    {"/dev/fusion0",false,true,true,false},
+    {"/dev/fb0",false,false,true,false},
+    {"/dev/mali0",false,false,false,false},
+    {"/dev/iommu_mtkd",false,false,false,true},
+    {"/dev/shm/shm_tmp/fusion.0",true,false,false,true},
+};
+static constexpr size_t graphics_node_count=sizeof(graphics_nodes)/sizeof(graphics_nodes[0]);
+// Extra nodes must also not be world-writable. The tmpfs file must have one link (no
+// hard link of some other root file) in a root-owned directory that others cannot
+// write, or can only write with the sticky bit set (so they cannot replace root's file).
+static bool graphics_node_valid_gid(const struct stat& node,const GraphicsNode& spec,
+                                    const struct stat* shm_dir,gid_t& gid_out) {
+    if(!(spec.regular_file?S_ISREG(node.st_mode):S_ISCHR(node.st_mode))||node.st_uid!=0||node.st_gid<100||
+       (node.st_mode&0060)!=0060)return false;
+    if(spec.extra&&((node.st_mode&0002)||node.st_gid!=(spec.regular_file?3010u:3037u)))return false;
+    if(spec.regular_file&&(node.st_nlink!=1||!shm_dir||!S_ISDIR(shm_dir->st_mode)||shm_dir->st_uid!=0||
+       ((shm_dir->st_mode&0022)&&!(shm_dir->st_mode&S_ISVTX))))return false;
+    gid_out=node.st_gid;
     return true;
 }
-static void append_unique_gid(gid_t out[3],size_t& count,gid_t gid) {
-    for(size_t i=0;i<count;++i)if(out[i]==gid)return;
-    if(count<3)out[count++]=gid;
-}
-static bool resolve_graphics_groups(const struct stat* fusion,const struct stat* fb,const struct stat* mali,
-                                    gid_t out[3],size_t& count) {
+// nodes[i] is the lstat of graphics_nodes[i], or null when the node is absent; shm_dir is
+// the lstat of graphics_shm_dir or null. Extra nodes count only when extra_nodes is set.
+static bool resolve_graphics_groups(const struct stat* const nodes[graphics_node_count],bool extra_nodes,
+                                    const struct stat* shm_dir,gid_t out[graphics_node_count],size_t& count) {
     count=0;
-    gid_t gid=0;
-    if(!fusion||!graphics_device_valid_gid(*fusion,gid))return false;
-    append_unique_gid(out,count,gid);
-    if(fb){
-        if(!graphics_device_valid_gid(*fb,gid))return false;
-        append_unique_gid(out,count,gid);
+    for(size_t i=0;i<graphics_node_count;++i){
+        gid_t gid=0;
+        if(graphics_nodes[i].extra&&!extra_nodes)continue;
+        if(!nodes[i]){if(graphics_nodes[i].required)return false;continue;}
+        if(!graphics_node_valid_gid(*nodes[i],graphics_nodes[i],shm_dir,gid)){
+            if(graphics_nodes[i].invalid_is_fatal)return false;
+            continue;
+        }
+        bool seen=false;
+        for(size_t j=0;j<count;++j)seen=seen||out[j]==gid;
+        if(!seen)out[count++]=gid;
     }
-    if(mali&&graphics_device_valid_gid(*mali,gid))append_unique_gid(out,count,gid);
     return count>0;
+}
+// Arrow keys delivered only through APM KeyArrive (MTK9655, profile apmArrowKeys).
+static bool apm_arrow_keys=false;
+// App statuses the idle check treats as not owning the screen besides stopped/failed:
+// "target:status" entries from the profile's residentIdleStatus (MTK9655 with
+// SystemUI gone: browser:background, AirPlayBridge:paused).
+static std::string resident_idle_status;
+static bool idle_app_status(const char* target,const std::string& value) {
+    if(value=="stopped"||value=="failed")return true;
+    const std::string entry=std::string(target)+":"+value;
+    size_t pos=0;
+    while(pos<=resident_idle_status.size()){
+        size_t comma=resident_idle_status.find(',',pos);
+        if(comma==std::string::npos)comma=resident_idle_status.size();
+        if(resident_idle_status.compare(pos,comma-pos,entry)==0&&comma-pos==entry.size())return true;
+        pos=comma+1;
+    }
+    return false;
 }
 static const char* resolve_process_name(const char* preferred) {
     if(preferred&&!strcmp(preferred,"SystemUI"))return "SystemUI";
@@ -357,6 +402,9 @@ public:
         case DIKS_ENTER:case DIKS_OK:case DIKS_SELECT:
         case DIKS_BACK:case DIKS_HOME:case DIKS_EXIT:case DIKS_ESCAPE:
             return input(event,KeyPath::Apm)?0:-1;
+        case DIKS_CURSOR_UP:case DIKS_CURSOR_DOWN:case DIKS_CURSOR_LEFT:case DIKS_CURSOR_RIGHT:
+            // MTK9655 (rtype-cpu): arrows never arrive as DirectFB window events.
+            return apm_arrow_keys&&input(event,KeyPath::Apm)?0:-1;
         default:return -1;
         }
     }
@@ -1330,19 +1378,23 @@ int main(int argc,char** argv) {
     }
     pid_t parent=getppid();if(parent<=1||geteuid()!=0)return 125;
     struct rlimit core={0,0};if(setrlimit(RLIMIT_CORE,&core))return 125;
-    // Keep verified graphics device groups dynamically (MTK9602: fusion 3010,
-    // fb 3013, mali 3016; MTK9655: dfb 3038, mali), never stock's admin caps.
-    gid_t groups[3]={};size_t group_count=0;
+    // Keep the groups of the verified graphics nodes (graphics_nodes), never stock's admin caps.
+    gid_t groups[graphics_node_count]={};size_t group_count=0;
     if(!check){
-        struct stat fusion={},fb={},mali={};
-        if(lstat("/dev/fusion0",&fusion))return 125;
-        const struct stat* fb_ptr=nullptr;
-        if(!lstat("/dev/fb0",&fb))fb_ptr=&fb;
-        else if(errno!=ENOENT)return 125;
-        const struct stat* mali_ptr=nullptr;
-        if(!lstat("/dev/mali0",&mali))mali_ptr=&mali;
-        if(!resolve_graphics_groups(&fusion,fb_ptr,mali_ptr,groups,group_count))return 125;
+        const bool extra_nodes=getenv("ALVIDAA_EXTRA_GRAPHICS_NODES")&&!strcmp(getenv("ALVIDAA_EXTRA_GRAPHICS_NODES"),"1");
+        struct stat node_stats[graphics_node_count]={},shm_dir_stat={};
+        const struct stat* nodes[graphics_node_count]={};
+        for(size_t i=0;i<graphics_node_count;++i){
+            if(graphics_nodes[i].extra&&!extra_nodes)continue;
+            if(!lstat(graphics_nodes[i].path,&node_stats[i]))nodes[i]=&node_stats[i];
+            else if(graphics_nodes[i].invalid_is_fatal&&errno!=ENOENT)return 125;
+        }
+        const bool shm_dir_found=extra_nodes&&!lstat(graphics_shm_dir,&shm_dir_stat);
+        if(!resolve_graphics_groups(nodes,extra_nodes,shm_dir_found?&shm_dir_stat:nullptr,groups,group_count))return 125;
     }
+    apm_arrow_keys=getenv("ALVIDAA_APM_ARROWS")&&!strcmp(getenv("ALVIDAA_APM_ARROWS"),"1");
+    if(const char* resident=getenv("ALVIDAA_RESIDENT_IDLE"))
+        if(strlen(resident)<=256)resident_idle_status=resident;
     if(setgroups(check?0:group_count,check?nullptr:groups)||setgid(311)||setuid(311))return 125;
     __user_cap_header_struct cap_header={_LINUX_CAPABILITY_VERSION_3,0};
     __user_cap_data_struct caps[2]={};
@@ -1473,7 +1525,7 @@ int main(int argc,char** argv) {
                     capture_route("app-status",target,value,std::to_string(status));
                     // "failed" is also not running: the TV reported browser/failed in
                     // owner session fmtv-20261118T093824Z and refused every app.
-                    idle=idle&&status==0&&(value=="stopped"||value=="failed");
+                    idle=idle&&status==0&&idle_app_status(target,value);
                 }
                 return idle&&!stopping;
             });
