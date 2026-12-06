@@ -49,6 +49,7 @@
 | V0000.09.61B.Q0704 (EU_B) (85U75LEVS (serial type 85U7LE), EU_B (RUS)) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | open | open | untested | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
 | V0000.07.50T.N1222 (55U61KEVS, EU_A (DNK)) | MTK9618 | open | open | n-a | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 | V0000.09.60B.Q0516 (55U77SL (internal 55U73SEVS_26, serial type 55U7SE), EU_B (RUS)) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | untested | open | untested | untested | achieved | [@Malifer1](https://github.com/Malifer1) |
+| V0000.09.09R.Q0107 (VS1140FE2_0407 (Toshiba-Vestel, brand tve), EU (tve)) | Novatek NT72690 (aarch64 kernel, armhf userland) | open | open | n-a | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
 <!-- INVENTORY:END -->
 
 **Read of the table:** the July EU_A reporter observed `fileWrite` rejected
