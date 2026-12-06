@@ -201,6 +201,14 @@ class TrialApplication final : public AppInterface {
     pthread_mutex_t mutex_;
     pthread_cond_t released_;
     bool active_=false, quit_=false, paused_=false, clean_=true, focused_=false;
+    bool str_suspended_=false, str_focus_lost_=false;
+    std::atomic<bool> str_reacquire_focus_{false};
+    std::atomic<bool> str_redraw_{false};
+    using NotifyStatusFn = int(*)(void*,const std::string&,int);
+    void* apm_client_=nullptr;
+    NotifyStatusFn notify_status_=nullptr;
+    static constexpr int kStrSuspendReason=2;
+    static constexpr int kAppStatusFinishSuspend=8;
     pthread_t renderer_={};
     struct Key { enum launcher_key key; int down; } queue_[64];
     unsigned head_=0, count_=0;
@@ -294,9 +302,14 @@ public:
     bool resume_owned() {
         pthread_mutex_lock(&mutex_);
         bool ok=!quit_&&!stopping&&!active_&&clean_;
-        if(ok){paused_=false;focused_=false;head_=0;count_=0;reset_press_paths();}
+        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);head_=0;count_=0;reset_press_paths();}
         pthread_mutex_unlock(&mutex_);return ok;
     }
+    void set_apm_status_client(void* client,NotifyStatusFn fn) {
+        pthread_mutex_lock(&mutex_);apm_client_=client;notify_status_=fn;pthread_mutex_unlock(&mutex_);
+    }
+    bool take_str_reacquire_focus() { return str_reacquire_focus_.exchange(false); }
+    bool take_str_redraw() { return str_redraw_.exchange(false); }
     bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
     int stop_graphics(bool terminal=false) {
         pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
@@ -328,22 +341,69 @@ public:
     int take_cec_vol_delta() { return cec_vol_delta_.exchange(0); }
     int onRunning(std::string a,std::string b) override { capture_route("running",a,b);report("running-notification");return alive()?0:-1; }
     int onGetFocus() override {
-        pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;if(ok)focused_=true;
+        pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;
+        if(ok){focused_=true;str_suspended_=false;str_focus_lost_=false;}
         pthread_mutex_unlock(&mutex_);report("focus-gained");return ok?0:-1;
     }
-    int onLostFocus() override { report("focus-lost");return stop_graphics(); }
+    int onLostFocus() override {
+        pthread_mutex_lock(&mutex_);
+        const bool in_str=str_suspended_;
+        if(in_str)str_focus_lost_=true;
+        const bool ok=!quit_&&!stopping;
+        pthread_mutex_unlock(&mutex_);
+        if(in_str){report("str-focus-lost");return ok?0:-1;}
+        report("focus-lost");return stop_graphics();
+    }
     int onResourceReady() override { report("resources-ready");return alive()?0:-1; }
     int onReleaseResource() override { report("release-request");return stop_graphics(); }
-    int onDestroy(std::string,std::string) override { return stop_graphics(true); }
-    int onDestroyEx(std::string,std::string) override { return stop_graphics(true); }
-    int onSuspend(std::string,std::string) override { return stop_graphics(); }
-    int onSuspendEx(std::string,std::string) override { return stop_graphics(); }
+    int onDestroy(std::string,std::string) override { report("destroy-cb");return stop_graphics(true); }
+    int onDestroyEx(std::string,std::string) override { report("destroy-ex-cb");return stop_graphics(true); }
+    int onSuspend(std::string,std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-suspend-cb":"suspend-cb");return in_str?(ok?0:-1):stop_graphics();
+    }
+    int onSuspendEx(std::string,std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-suspend-ex-cb":"suspend-ex-cb");return in_str?(ok?0:-1):stop_graphics();
+    }
     int onResume(std::string a,std::string b) override { capture_route("resume",a,b);return alive()?0:-1; }
     int onResumeEx(std::string a,std::string b) override { capture_route("resume-ex",a,b);return alive()?0:-1; }
-    int onSTRSuspending(std::string,APMSuspendReason_t) override { return stop_graphics(); }
-    int onSTRSuspend(std::string,APMSuspendReason_t) override { return stop_graphics(); }
-    int onSTRResume(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
-    int onSTRResuming(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
+    int onSTRSuspending(std::string,APMSuspendReason_t reason) override {
+        report_result("str-suspending",int(reason));
+        if(int(reason)==kStrSuspendReason){pthread_mutex_lock(&mutex_);str_suspended_=true;pthread_mutex_unlock(&mutex_);}
+        return alive()?0:-1;
+    }
+    int onSTRSuspend(std::string app_name,APMSuspendReason_t reason) override {
+        report_result("str-suspend",int(reason));
+        if(int(reason)==kStrSuspendReason){
+            void* c=nullptr;NotifyStatusFn fn=nullptr;
+            pthread_mutex_lock(&mutex_);str_suspended_=true;c=apm_client_;fn=notify_status_;pthread_mutex_unlock(&mutex_);
+            // Stock hisenseUI keeps DirectFB open across STR and reports APP_STATUS_FINISH_SUSPEND (8).
+            if(c&&fn)fn(c,app_name.empty()?getName():app_name,kAppStatusFinishSuspend);
+        }
+        return alive()?0:-1;
+    }
+    int finish_str_resume(APMResumeReason_t reason) {
+        pthread_mutex_lock(&mutex_);
+        const bool was_str=str_suspended_||int(reason)==kStrSuspendReason;
+        if(was_str){
+            str_suspended_=false;
+            if(str_focus_lost_){str_focus_lost_=false;str_reacquire_focus_.store(true);}
+        }
+        const bool ok=!quit_&&!stopping;
+        pthread_mutex_unlock(&mutex_);
+        if(was_str)str_redraw_.store(true);
+        return ok?0:-1;
+    }
+    int onSTRResume(std::string,APMResumeReason_t reason) override {
+        report_result("str-resume",int(reason));
+        return finish_str_resume(reason);
+    }
+    int onSTRResuming(std::string,APMResumeReason_t reason) override {
+        // Short standby (AppCurator IdleState -> WorkingState) sends onSTRSuspending -> onSTRResuming without onSTRResume.
+        report_result("str-resuming",int(reason));
+        return finish_str_resume(reason);
+    }
     int onUIAppStatusNotify(std::string a,std::string b) override { capture_route("status",a,b);report("status-notification");return 0; }
     int notifyAppEventMessage(std::string a,std::string event,std::string c) override {
         capture_route("event",a,event,c);
@@ -355,7 +415,10 @@ public:
         report(event=="register_ok"?"registration-notification":"app-notification");return 0;
     }
     int onGetAppStatus(std::string,std::string,std::string) override { return -1; }
-    int notifyClientSuspend(std::string) override { return stop_graphics(); }
+    int notifyClientSuspend(std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-client-suspend":"client-suspend");return in_str?(ok?0:-1):stop_graphics();
+    }
     int notifyClientReady(std::string) override { return alive()?0:-1; }
     bool enqueue_hotkey(const DFBInputEvent* event,KeyPath path) {
         if(navigation_only||!event||source_home_armed.load())return false;
@@ -1105,10 +1168,20 @@ static DFBResult source_osd_draw(IDirectFBSurface* surface,int width,int height,
     }
     return result;
 }
+static void* apm_client=nullptr;
+static int (*apm_request_focus)(void*,const std::string&)=nullptr;
 static int source_osd_poll(void* context) {
+    if(application&&application->take_str_reacquire_focus()&&apm_client&&apm_request_focus){
+        const std::string name("launcher");
+        int focus=-1;
+        {SourceDeadline bound;focus=apm_request_focus(apm_client,name);}
+        report_result("str-focus-reacquired",focus);
+        if(!application->accept_launcher_focus(focus))return -1;
+    }
+    const bool wake_redraw=application&&application->take_str_redraw();
     const int changed=source_osd_launcher.poll(context);
     if(changed<0||changed>1)return changed;
-    if(!source_osd_hold())return source_osd.shown?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home: redraw the launcher.
+    if(!source_osd_hold())return (wake_redraw||source_osd.shown)?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home or STR wake: redraw the launcher.
     if(!source_osd.shown)return 1;
     if(!source_osd.released&&session->state()==NativeSession::Releasing){
         // The window is hidden and graphics stay ours: this is the source's
@@ -1441,6 +1514,10 @@ int main(int argc,char** argv) {
     load_symbol<void(*)(void*)>("_ZN5frame7Process5spawnEv")(process);
     load_symbol<void(*)()>("_ZN2hs9apmclient14ApmClientProxy21CreateAppManagerProxyEv")();
     void* client=load_symbol<void*(*)()>("_ZN2hs9apmclient16AppManagerClient11getInstanceEv")();if(!client)_exit(126);
+    {
+        auto notify_status=reinterpret_cast<int(*)(void*,const std::string&,int)>(dlsym(RTLD_DEFAULT,"_ZN2hs9apmclient16AppManagerClient19notifyAppStatusInfoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEENS_10appmanager15APPStatusInfo_tE"));
+        application->set_apm_status_client(client,notify_status);
+    }
     report("replacement-ready");
     if(model_check){bool ok=native_model_check(server,&stopping);report_result("model-check-complete",ok?0:-1);_exit(ok?0:126);}
     if(service_check){
@@ -1470,7 +1547,11 @@ int main(int argc,char** argv) {
     int registered=registration(client,name,app);report_result("registration-returned",registered);
     if(registered){report("registration-failed");_exit(126);}
     phase=REQUESTING_FOCUS;report("focus-requested");
-    int focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(client,name);
+    auto request_focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+#ifdef ALVIDAA_NATIVE_UI
+    apm_client=client;apm_request_focus=request_focus;
+#endif
+    int focus=request_focus(client,name);
     report_result("focus-request-returned",focus);
     if(!application->accept_launcher_focus(focus))stopping=1;
     else report("launcher-focus-request-accepted");

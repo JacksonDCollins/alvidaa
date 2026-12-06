@@ -198,6 +198,50 @@ int main(){
   assert(!idle_app_status("browser","started")&&!idle_app_status("browser","back"));
   resident_idle_status.clear();
  }
+ {
+  // STR standby/resume (matching stock hisenseUI): keep DirectFB open across STR,
+  // send APP_STATUS_FINISH_SUSPEND (8) on reason 2, reacquire focus + redraw on wake,
+  // while keeping non-STR focus loss and onReleaseResource tearing down graphics.
+  struct StatusCapture { std::string app; int status=0; int calls=0; } cap;
+  auto capture_status=[](void* ctx,const std::string& a,int st)->int{
+   auto* c=static_cast<StatusCapture*>(ctx);c->app=a;c->status=st;++c->calls;return 0;
+  };
+  TrialApplication app;app.set_apm_status_client(&cap,capture_status);
+  assert(app.accept_launcher_focus(0));assert(app.begin());
+  // Non-STR reason (1) does not send FINISH_SUSPEND or cancel graphics.
+  assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(1))==0);
+  assert(cap.calls==0&&!app.cancelled()&&app.focused());
+  // Deep STR (reason 2): suspending -> lost focus -> suspend -> resume -> resuming.
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(!app.cancelled()&&app.focused());
+  assert(app.onLostFocus()==0&&!app.cancelled()&&app.focused());
+  assert(app.onSuspend("","")==0&&!app.cancelled()&&app.focused());
+  assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(cap.calls==1&&cap.app=="launcher"&&cap.status==8&&!app.cancelled()&&app.focused());
+  assert(app.onSTRResume("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
+  assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(!app.take_str_reacquire_focus()&&app.take_str_redraw()&&!app.take_str_redraw());
+  assert(!app.cancelled()&&app.focused());
+  // Short standby (IdleState -> WorkingState): onSTRSuspending -> onSTRResuming without onSTRResume.
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(app.onLostFocus()==0&&!app.cancelled()&&app.focused());
+  assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
+  assert(app.take_str_redraw()&&!app.take_str_redraw());
+  // Immediately after short standby wake, ordinary onLostFocus must tear down graphics again.
+  auto lost_worker=[](void* p)->void*{auto* r=static_cast<Release*>(p);r->result=r->app->onLostFocus();r->done=true;return nullptr;};
+  Release lost;lost.app=&app;pthread_t thread;assert(!pthread_create(&thread,nullptr,lost_worker,&lost));
+  while(!app.cancelled())usleep(1000);
+  app.released();assert(!pthread_join(thread,nullptr));assert(lost.result==0);
+  // Even during STR, explicit onReleaseResource still forces graphics teardown.
+  assert(app.resume_owned()&&app.accept_launcher_focus(0)&&app.begin());
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  Release release;release.app=&app;assert(!pthread_create(&thread,nullptr,release_worker,&release));
+  while(!app.cancelled())usleep(1000);
+  app.released();assert(!pthread_join(thread,nullptr));assert(release.result==0);
+ }
  stopping=0;{TrialApplication app;stop_signal(SIGTERM);assert(app.cancelled());assert(!app.begin());}stopping=0;
 }
 '''
