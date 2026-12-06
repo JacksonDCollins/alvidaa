@@ -12,11 +12,13 @@
 #include "process_guard.hpp"
 #include "sha256.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
@@ -122,6 +124,7 @@ struct CliOptions {
     std::string proc_name;
     std::string ld_library_path;
     std::string hotkey_config_path;
+    std::string apm_dir;
     std::vector<std::string> extra_env;
     uint64_t trial_deadline_ms = 0;
     uint64_t trial_wrapper_pid = 0;
@@ -136,8 +139,49 @@ struct CliOptions {
     AppPaths app_paths;
     CatalogPaths catalog_paths;
 
-    CliOptions() : apm_arrow_keys(false), stock_return_grace_ms(1500), gpu_finish(false) {}
+    CliOptions()
+        : apm_dir("/usr/local/etc/apm"),
+          apm_arrow_keys(false),
+          stock_return_grace_ms(1500),
+          gpu_finish(false) {}
 };
+
+// Discover a regional APM hotkey INI (application-config.ini or application-config-*.ini)
+// so non-EU/AU firmwares and zero-profile runs work without hardcoded filenames.
+std::string discover_hotkey_config_path(const std::string& configured, const std::string& apm_dir) {
+    if (!configured.empty() && configured != "auto") {
+        if (file_exists(configured)) return configured;
+        const std::string prefix = apm_dir + "/";
+        if (configured.compare(0, prefix.size(), prefix) != 0) return configured;
+    }
+    if (apm_dir.empty()) return "";
+    const std::string exact = apm_dir + "/application-config.ini";
+    if (file_exists(exact)) return exact;
+    DIR* dir = opendir(apm_dir.c_str());
+    if (!dir) return (configured == "auto") ? "" : configured;
+    std::vector<std::string> matches;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name(ent->d_name);
+        if (name.size() <= 23 || name.size() > 64) continue;  // "application-config-.ini" = 23
+        if (name.compare(0, 19, "application-config-") != 0) continue;
+        if (name.compare(name.size() - 4, 4, ".ini") != 0) continue;
+        bool safe = true;
+        for (size_t i = 0; i < name.size(); ++i) {
+            char c = name[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                safe = false;
+                break;
+            }
+        }
+        if (safe) matches.push_back(apm_dir + "/" + name);
+    }
+    closedir(dir);
+    std::sort(matches.begin(), matches.end());
+    if (!matches.empty()) return matches[0];
+    return (configured == "auto") ? "" : configured;
+}
 
 // Wait while stock hisenseUI owns the TV during a temporary stock TV Settings
 // handoff. Never grabs /dev/input/event* (strictly read-only non-blocking
@@ -369,6 +413,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--test-sim-mount") { if (!need_val(opt.guard.sim_mount_file)) return false; }
         else if (a == "--test-sim-reboot") { if (!need_val(opt.guard.sim_reboot_file)) return false; }
         else if (a == "--test-diag-shm-dir") { if (!need_val(opt.guard.diag_shm_dir)) return false; }
+        else if (a == "--test-apm-dir") { if (!need_val(opt.apm_dir)) return false; }
         else if (a == "--test-reboot-observe-ms") {
             std::string v;
             if (!need_val(v) || !parse_u64_strict(v, opt.guard.reboot_observe_ms)) return false;
@@ -478,7 +523,8 @@ int run_status(const CliOptions& opt) {
     if (!opt.profile_id.empty()) o["profileId"] = picojson::value(opt.profile_id);
     if (!opt.ipc_queue.empty()) o["ipcQueue"] = picojson::value(opt.ipc_queue);
     if (!opt.model_rpc.empty()) o["modelRpc"] = picojson::value(opt.model_rpc);
-    if (!opt.hotkey_config_path.empty()) o["hotkeyConfigPath"] = picojson::value(opt.hotkey_config_path);
+    const std::string resolved_hk = discover_hotkey_config_path(opt.hotkey_config_path, opt.apm_dir);
+    if (!resolved_hk.empty()) o["hotkeyConfigPath"] = picojson::value(resolved_hk);
     o["runtimeDir"] = picojson::value(opt.guard.runtime_dir);
     o["bootId"] = picojson::value(boot_id);
     o["stockRunning"] = picojson::value(!guis.empty());
@@ -1055,16 +1101,19 @@ int run_supervisor(const CliOptions& opt) {
             emit_json(co);
         }
 
-        // Stage read-only copy of the model profile's APM hotkey INI for UID-311 UI.
+        // Stage read-only copy of the APM hotkey INI for UID-311 UI.
+        // Auto-discovers regional application-config*.ini when configured is empty, "auto",
+        // or points to a missing file under apm_dir.
         std::string staged_hotkeys_path;
-        if (!opt.hotkey_config_path.empty()) {
+        const std::string resolved_hk = discover_hotkey_config_path(opt.hotkey_config_path, opt.apm_dir);
+        if (!opt.hotkey_config_path.empty() || !resolved_hk.empty()) {
             FileReadPolicy hk_pol;
             hk_pol.max_bytes = 128u * 1024u;
             hk_pol.forbidden_mode_bits = 0022;
             hk_pol.require_utf8 = false;
             hk_pol.reject_nul = true;
             std::string hk_raw;
-            bool hk_ok = read_file_checked(opt.hotkey_config_path, hk_pol, hk_raw) && !hk_raw.empty();
+            bool hk_ok = !resolved_hk.empty() && read_file_checked(resolved_hk, hk_pol, hk_raw) && !hk_raw.empty();
             if (hk_ok) {
                 std::string candidate_hk = stage_dir + "/hotkeys.ini";
                 if (write_atomic_file(candidate_hk, hk_raw, 0444)) {
@@ -1076,7 +1125,10 @@ int run_supervisor(const CliOptions& opt) {
             picojson::object ho;
             ho["stage"] = picojson::value(std::string("hotkey-config"));
             ho["available"] = picojson::value(hk_ok);
-            if (hk_ok) ho["bytes"] = picojson::value(double(hk_raw.size()));
+            if (hk_ok) {
+                ho["path"] = picojson::value(resolved_hk);
+                ho["bytes"] = picojson::value(double(hk_raw.size()));
+            }
             emit_json(ho);
         }
 
@@ -1197,7 +1249,9 @@ int run_supervisor(const CliOptions& opt) {
             if (opt.gpu_finish) {
                 env_strs.push_back("ALVIDAA_GPU_FINISH=1");
             }
-            if (opt.profile_id == "mtk9655-systemui") env_strs.push_back("ALVIDAA_EXTRA_GRAPHICS_NODES=1");
+            if (opt.profile_id == "mtk9655-systemui" || opt.proc_name == "SystemUI") {
+                env_strs.push_back("ALVIDAA_EXTRA_GRAPHICS_NODES=1");
+            }
             if (opt.apm_arrow_keys) {
                 env_strs.push_back("ALVIDAA_APM_ARROWS=1");
             }

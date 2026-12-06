@@ -164,6 +164,94 @@ class InstallStandaloneTests(unittest.TestCase):
                 mod.detect_model_profile(models, Tv(files))
             self.assertIn(why, str(ctx.exception))
 
+    def test_zero_profile_auto_probe_hisenseui_and_systemui_and_defaults(self) -> None:
+        mod = load_installer()
+        guard = mod.NeverTouchGuard()
+
+        # 1) Unpinned non-EU/AU hisenseUI TV (e.g. US firmware, different secure_exec, SELinux off)
+        us_root = self.root / 'tv_us_hisenseui'
+        for rel, data in (
+            ('opt/hisenseUI/bin/hisenseUI', b'\x7fELF'),
+            ('usr/local/bin/systemserver', b'\x7fELF'),
+            ('usr/local/bin/tvmain', b'\x7fELF'),
+            ('usr/local/etc/apm/application-config-us.ini', b'[Netflix]\nkeycode=100\n'),
+            ('sys/fs/selinux/enforce', b'0\n'),
+            ('opt/hisenseUI/startgui.sh', b'#!/bin/sh\nexport LD_LIBRARY_PATH=/opt/hisenseUI/lib:$LD_LIBRARY_PATH\n'),
+        ):
+            p = us_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        p_us = mod.probe_tv_profile(mod.LocalRootBackend(us_root, guard))
+        self.assertEqual(p_us['id'], 'auto-hisenseui')
+        self.assertEqual(p_us['procName'], 'hisenseUI')
+        self.assertEqual(p_us['installDir'], '/var/local/alvidaa/directfb')
+        self.assertEqual(p_us['ipcQueue'], 'auto')
+        self.assertEqual(p_us['modelRpc'], 'auto')
+        self.assertFalse(p_us['pinSecureExec'])
+        self.assertTrue(p_us['skipFirmwarePins'])
+        self.assertEqual(p_us['restoreStrategy'], 'in-place')
+        self.assertFalse(p_us['apmArrowKeys'])
+        self.assertEqual(p_us['hotkeyConfigPath'], '/usr/local/etc/apm/application-config-us.ini')
+        self.assertIn('/opt/hisenseUI/lib', p_us['ldLibraryPath'])
+        self.assertIn('/vendor/lib/directfb', p_us['ldLibraryPath'])
+
+        # 2) SELinux-enforcing SystemUI TV with custom startgui.sh env and standard application-config.ini
+        sys_root = self.root / 'tv_sysui'
+        (sys_root / 'APPS').mkdir(parents=True)
+        for rel, data in (
+            ('opt/hisenseUI/bin/SystemUI', b'\x7fELF'),
+            ('usr/local/bin/systemserver', b'\x7fELF'),
+            ('basic/app_man', b'\x7fELF'),
+            ('usr/local/etc/apm/application-config.ini', b'[YouTube]\nkeycode=200\n'),
+            ('sys/fs/selinux/enforce', b'1\n'),
+            ('opt/hisenseUI/startgui.sh', (
+                b'#!/bin/sh\n'
+                b'export LD_LIBRARY_PATH="/opt/hisenseUI/lib:/opt/mmlib:$LD_LIBRARY_PATH"\n'
+                b'export UI_IGNORE_DFB_WAIT=true\n'
+                b'export KMQR2_UDPHOST=127.0.0.1:12321\n'
+                b'export UNSAFE_IGNORED=foo\n'
+            )),
+        ):
+            p = sys_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        p_sys = mod.probe_tv_profile(mod.LocalRootBackend(sys_root, guard))
+        self.assertEqual(p_sys['id'], 'auto-systemui')
+        self.assertEqual(p_sys['procName'], 'SystemUI')
+        self.assertEqual(p_sys['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(p_sys['runtimeDir'], '/APPS/alvidaa/directfb/runtime')
+        self.assertEqual(p_sys['restoreStrategy'], 'reboot')
+        self.assertTrue(p_sys['apmArrowKeys'])
+        self.assertEqual(p_sys['sideLoadedTiles'], 'local')
+        self.assertEqual(p_sys['hotkeyConfigPath'], '/usr/local/etc/apm/application-config.ini')
+        self.assertEqual(p_sys['extraEnv'], ['UI_IGNORE_DFB_WAIT=true', 'KMQR2_UDPHOST=127.0.0.1:12321'])
+        self.assertIn('/opt/mmlib', p_sys['ldLibraryPath'])
+
+        # 3) Bind-mounted supervisor override stub in startgui.sh is ignored cleanly.
+        (sys_root / 'opt/hisenseUI/startgui.sh').write_bytes(
+            b'#!/bin/sh\n# Reversible alvidaa supervisor override\nexit 0\n'
+        )
+        p_sys_stub = mod.probe_tv_profile(mod.LocalRootBackend(sys_root, guard))
+        self.assertEqual(p_sys_stub['ldLibraryPath'], mod.DEFAULT_SYSTEMUI_LD_LIBRARY_PATH)
+        self.assertEqual(p_sys_stub['extraEnv'], mod.DEFAULT_SYSTEMUI_EXTRA_ENV)
+
+        # 4) Refuses cleanly when neither stock UI exists.
+        empty_root = self.root / 'tv_empty'
+        empty_root.mkdir()
+        with self.assertRaisesRegex(SystemExit, 'no stock hisenseUI or SystemUI'):
+            mod.probe_tv_profile(mod.LocalRootBackend(empty_root, guard))
+
+        # 5) default_candidate_dir prefers build-fmtv.py output and falls back to legacy dir.
+        pref = self.root / 'cand_pref'
+        leg = self.root / 'cand_leg'
+        self.assertEqual(mod.default_candidate_dir(pref, leg), pref)
+        leg.mkdir()
+        (leg / 'build.json').write_text('{}', encoding='utf-8')
+        self.assertEqual(mod.default_candidate_dir(pref, leg), leg)
+        pref.mkdir()
+        (pref / 'build.json').write_text('{}', encoding='utf-8')
+        self.assertEqual(mod.default_candidate_dir(pref, leg), pref)
+
     def test_restore_waits_for_supervisor_to_stop_itself(self) -> None:
         mod = load_installer()
         calls = []

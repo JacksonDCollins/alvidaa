@@ -198,12 +198,17 @@ def main(argv: list[str] | None = None) -> int:
     vendor = args.vendor_headers.resolve()
     vendor_egl = args.vendor_egl_headers.resolve() if args.vendor_egl_headers else None
     rt = resolve_runtime(archive, vendor, vendor_egl)
-    check_abi = runpy.run_path(str(COMPAT / 'check_cxx_abi.py'))['check_abi']
+    abi_mod = runpy.run_path(str(COMPAT / 'check_cxx_abi.py'))
+    check_abi = abi_mod['check_abi']
+    check_abi_ceiling = abi_mod['check_abi_ceiling']
+    default_tv_lib = Path(abi_mod['TV_LIBRARY'])
 
     def run_check_abi(binary: Path) -> dict:
         if args.tv_libstdcxx is not None:
             return check_abi(binary, library=args.tv_libstdcxx.resolve(), expected_sha256=args.tv_libstdcxx_sha256)
-        return check_abi(binary)
+        if default_tv_lib.is_file():
+            return check_abi(binary)
+        return check_abi_ceiling(binary)
 
     if shutil.disk_usage(HERE).free < 8 * 1024**3:
         raise SystemExit('Host disk reserve not met')

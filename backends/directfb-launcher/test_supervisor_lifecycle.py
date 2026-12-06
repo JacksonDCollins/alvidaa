@@ -182,12 +182,14 @@ int main(int argc, char** argv) {
         const char* kmq = getenv("KMQR2_UDPHOST");
         const char* arrows = getenv("ALVIDAA_APM_ARROWS");
         const char* resident = getenv("ALVIDAA_RESIDENT_IDLE");
-        char ebuf[1024];
-        snprintf(ebuf, sizeof(ebuf), "q=%s\nr=%s\np=%s\nld=%s\ndfb=%s\nkmq=%s\narrows=%s\nresident=%s\nextra=%s\n",
+        const char* hk = getenv("ALVIDAA_HOTKEY_CONFIG");
+        char ebuf[1280];
+        snprintf(ebuf, sizeof(ebuf), "q=%s\nr=%s\np=%s\nld=%s\ndfb=%s\nkmq=%s\narrows=%s\nresident=%s\nextra=%s\nhk=%s\n",
                  q ? q : "", r ? r : "", p ? p : "",
                  ld ? ld : "", dfb ? dfb : "", kmq ? kmq : "",
                  arrows ? arrows : "", resident ? resident : "",
-                 getenv("ALVIDAA_EXTRA_GRAPHICS_NODES") ? getenv("ALVIDAA_EXTRA_GRAPHICS_NODES") : "");
+                 getenv("ALVIDAA_EXTRA_GRAPHICS_NODES") ? getenv("ALVIDAA_EXTRA_GRAPHICS_NODES") : "",
+                 hk ? hk : "");
         write_str(envf, ebuf);
         close(envf);
     }
@@ -1247,6 +1249,74 @@ class SupervisorLifecycleTests(unittest.TestCase):
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
                     pass
+
+    def test_10_auto_probed_hotkey_discovery_and_systemui_graphics_nodes(self) -> None:
+        env = self._make_env('t10')
+        (env['state'] / 'mock_mode').write_text('happy\n', encoding='utf-8')
+        apm_dir = env['dir'] / 'apm'
+        apm_dir.mkdir()
+        us_ini = apm_dir / 'application-config-us.ini'
+        us_ini.write_text('[Netflix]\nkeycode=100\n', encoding='utf-8')
+        us_ini.chmod(0o644)
+
+        staged_profile = env['dir'] / 'auto-systemui-profile.json'
+        staged_profile.write_text(json.dumps({
+            'id': 'auto-systemui',
+            'status': 'auto-probed',
+            'soc': 'auto',
+            'ipcQueue': 'auto',
+            'modelRpc': 'auto',
+            'procName': 'SystemUI',
+            'startguiPath': str(env['startgui']),
+            'stockUiExes': [str(self.fake_stock)],
+            'lowerExes': ['/usr/local/bin/systemserver'],
+            'uiUid': os.getuid(),
+            'secureExecPath': str(env['secure_exec']),
+            'pinSecureExec': False,
+            'skipFirmwarePins': True,
+            'hotkeyConfigPath': 'auto',
+            'apmArrowKeys': True,
+        }), encoding='utf-8')
+
+        args = self._base_args(env) + [
+            '--profile', str(staged_profile),
+            '--test-apm-dir', str(apm_dir),
+        ]
+        st = json.loads(subprocess.run(args + ['--status'], check=True, capture_output=True, text=True).stdout)
+        self.assertEqual(st.get('profileId'), 'auto-systemui')
+        self.assertEqual(st.get('hotkeyConfigPath'), str(us_ini))
+
+        sup = None
+        try:
+            self._spawn_stock()
+            sup = subprocess.Popen(
+                args + ['--run', '--first-frame-timeout-ms', '5000'],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            self._wait_verified(env, sup)
+            ui_env = (env['state'] / 'ui_env').read_text(encoding='utf-8')
+            self.assertIn('p=SystemUI\n', ui_env)
+            self.assertIn('extra=1\n', ui_env, 'SystemUI procName must set ALVIDAA_EXTRA_GRAPHICS_NODES=1 without hardcoded profile id')
+            self.assertIn('arrows=1\n', ui_env)
+            hk_line = [ln for ln in ui_env.splitlines() if ln.startswith('hk=')]
+            self.assertEqual(len(hk_line), 1)
+            staged_hk = Path(hk_line[0][3:])
+            self.assertTrue(staged_hk.is_file(), f'expected staged hotkeys file: {staged_hk}')
+            self.assertEqual(staged_hk.read_text(encoding='utf-8'), '[Netflix]\nkeycode=100\n')
+
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'out={out} err={err}')
+            events = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith('{')]
+            hk_events = [e for e in events if e.get('stage') == 'hotkey-config']
+            self.assertEqual(len(hk_events), 1, events)
+            self.assertTrue(hk_events[0].get('available'))
+            self.assertEqual(hk_events[0].get('path'), str(us_ini))
+        finally:
+            if sup is not None and sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=5)
+            self._kill_all_stock()
 
 
 if __name__ == '__main__':

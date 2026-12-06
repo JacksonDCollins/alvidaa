@@ -97,6 +97,76 @@ def _check_snapshot(candidate, library, expected_sha256):
             'requiredSymbols': sorted(required), 'requiredVersions': sorted(required_versions)}
 
 
+MAX_GLIBCXX_VERSION = (3, 4, 21)
+MAX_CXXABI_VERSION = (1, 3, 9)
+MAX_CXXABI_ARM_VERSION = (1, 3, 3)
+
+
+def _parse_version_tuple(suffix):
+    if not re.fullmatch(r'\d+(?:\.\d+)*', suffix):
+        return None
+    return tuple(int(part) for part in suffix.split('.'))
+
+
+def _version_allowed(version, max_glibcxx, max_cxxabi, max_cxxabi_arm):
+    for prefix, ceiling in (
+        ('GLIBCXX_', max_glibcxx),
+        ('CXXABI_ARM_', max_cxxabi_arm),
+        ('CXXABI_', max_cxxabi),
+    ):
+        if version.startswith(prefix):
+            parsed = _parse_version_tuple(version[len(prefix):])
+            return parsed is not None and parsed <= ceiling
+    return False
+
+
+def check_abi_ceiling(candidate,
+                      max_glibcxx=MAX_GLIBCXX_VERSION,
+                      max_cxxabi=MAX_CXXABI_VERSION,
+                      max_cxxabi_arm=MAX_CXXABI_ARM_VERSION):
+    """Verify C++ runtime version imports stay within the universal VIDAA ARMv7 ABI floor.
+
+    Used when no target TV libstdc++.so.6 binary is available locally; still rejects
+    newer GLIBCXX/CXXABI symbols (such as GCC 15 __cxa_call_terminate@CXXABI_1.3.15)
+    and any unknown libstdc++ version namespaces.
+    """
+    candidate_bytes = Path(candidate).read_bytes()
+    with tempfile.TemporaryDirectory(prefix='cxx-abi-ceiling-') as directory:
+        candidate_copy = Path(directory) / 'candidate.elf'
+        candidate_copy.write_bytes(candidate_bytes)
+        candidate_copy.chmod(0o400)
+        required_versions = runtime_versions(candidate_copy)
+        bad_versions = {
+            f'version {v}' for v in required_versions
+            if not _version_allowed(v, max_glibcxx, max_cxxabi, max_cxxabi_arm)
+        }
+        required = set()
+        bad_symbols = set()
+        for _binding, _visibility, index, name in symbols(candidate_copy):
+            base, _, version = name.replace('@@', '@').partition('@')
+            runtime = version in required_versions or version.startswith(('GLIBCXX_', 'CXXABI_'))
+            if runtime:
+                sym = base + '@' + version
+                required.add(sym)
+                if not _version_allowed(version, max_glibcxx, max_cxxabi, max_cxxabi_arm):
+                    bad_symbols.add(sym)
+            elif index == 'UND' and not version and base.startswith(('_Z', '__cxa_', '__gxx_')):
+                required.add(base)
+        violations = sorted(bad_versions | bad_symbols)
+        if violations:
+            raise ValueError('C++ runtime requirements exceed VIDAA ABI ceiling: ' + ', '.join(violations))
+        return {
+            'status': 'compatible',
+            'mode': 'version-ceiling',
+            'maxGlibcxx': 'GLIBCXX_' + '.'.join(str(p) for p in max_glibcxx),
+            'maxCxxabi': 'CXXABI_' + '.'.join(str(p) for p in max_cxxabi),
+            'maxCxxabiArm': 'CXXABI_ARM_' + '.'.join(str(p) for p in max_cxxabi_arm),
+            'candidateSha256': hashlib.sha256(candidate_bytes).hexdigest(),
+            'requiredSymbols': sorted(required),
+            'requiredVersions': sorted(required_versions),
+        }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('candidate', type=Path)
@@ -104,12 +174,18 @@ def main():
                         help='Target TV libstdc++.so.6 to verify against (skips 55A7KAU SHA-256 pin unless --tv-libstdcxx-sha256 is also given)')
     parser.add_argument('--tv-libstdcxx-sha256',
                         help='Optional expected SHA-256 hex digest for --tv-libstdcxx')
+    parser.add_argument('--ceiling-only', action='store_true',
+                        help='Check against the universal VIDAA ARMv7 GLIBCXX/CXXABI version ceiling without needing a TV libstdc++.so.6 dump')
     args = parser.parse_args()
     try:
-        if args.tv_libstdcxx is not None:
+        if args.ceiling_only:
+            receipt = check_abi_ceiling(args.candidate)
+        elif args.tv_libstdcxx is not None:
             receipt = check_abi(args.candidate, library=args.tv_libstdcxx, expected_sha256=args.tv_libstdcxx_sha256)
-        else:
+        elif TV_LIBRARY.is_file():
             receipt = check_abi(args.candidate)
+        else:
+            receipt = check_abi_ceiling(args.candidate)
         print(json.dumps(receipt, indent=2))
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f'C++ ABI guard: {error}\n')

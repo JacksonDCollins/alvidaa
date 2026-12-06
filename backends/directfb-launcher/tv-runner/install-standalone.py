@@ -36,9 +36,51 @@ HOOK_FRAGMENT_SRC = HERE / 'alvidaa-directfb-hook.sh'
 
 DEFAULT_MODEL_PROFILE = 'mtk9602-hisenseui'
 DEFAULT_INSTALL_DIR = '/var/local/alvidaa/directfb'
+DEFAULT_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-candidate'
+LEGACY_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7'
+DEFAULT_SUPERVISOR_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-candidate'
+LEGACY_SUPERVISOR_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7'
 HOOK_BEGIN = '# BEGIN ALVIDAA_DIRECTFB_LAUNCHER_V1'
 HOOK_END = '# END ALVIDAA_DIRECTFB_LAUNCHER_V1'
 IPK_ANCHOR = b'echo "--- native Home: no extra launcher server ---"\n  '
+
+BASELINE_LD_LIBRARY_DIRS = (
+    '/lib',
+    '/usr/local/lib',
+    '/basic/lib',
+    '/vendor/lib/directfb',
+    '/mslib',
+    '/vendor/lib',
+)
+DEFAULT_SYSTEMUI_LD_LIBRARY_PATH = (
+    '/usr/local/lib:/opt/hisenseUI/lib:/basic/lib:/mnt/vendor/linux_rootfs/tvs_rootfs/usr/lib:'
+    '/opt/mmlib:/lib:/basic:/vendor/lib:/3rd/playreadypk:/vendor/lib/appipc:/vendor/lib/utopia:'
+    '/vendor/lib/utopia/mi_ipc_client:/vendor/lib/directfb:/3rd/widevine_eme:/mslib:/mslib/utopia:'
+    '/std_lib/lib:/tvservice/conflictlib:/system/lib:/opt/libs:/opt/cobalt/lib'
+)
+DEFAULT_SYSTEMUI_EXTRA_ENV = [
+    'UI_IGNORE_DFB_WAIT=true',
+    'KMQR2_UDPHOST=127.0.0.1:12321',
+]
+DEFAULT_APP_PATHS = {
+    'catalogPath': '/APPS/hisenseUI_applications/UI/launcher/AllAppsData',
+    'configIndexPath': '/APPS/hisenseUI_shared_data/appconfig/appconfig_index.json',
+    'packagesPath': '/APPS/pkgs/appinfo.json',
+    'webengineConfigDir': '/opt/webengine/configs',
+    'shadowDir1': '/APPS/hisenseUI_shared_data/appconfig',
+    'shadowDir2': '/APPS/phoenix_common/configs',
+    'adsCachePath': '/APPS/hisenseUI_applications/UI/vidaaAdsClientID',
+    'channelARoot': '/APPS/channelA',
+}
+SAFE_STARTGUI_ENV_KEYS = ('UI_IGNORE_DFB_WAIT', 'KMQR2_UDPHOST')
+
+
+def default_candidate_dir(preferred: Path, fallback: Path) -> Path:
+    if (preferred / 'build.json').is_file():
+        return preferred
+    if (fallback / 'build.json').is_file():
+        return fallback
+    return preferred
 
 
 def load_model_profile(models_path: Path, profile_id: str | None) -> dict:
@@ -76,6 +118,189 @@ def detect_model_profile(models_path: Path, backend) -> str:
         return matches[0]
     detail = ('; '.join(notes) or 'no known stock UI found') if not matches else 'candidates: ' + ', '.join(matches)
     raise SystemExit(f'Cannot detect the model profile ({detail}). Choose one with --model-profile.')
+
+
+def _is_safe_abs_path(path: str, max_len: int = 256) -> bool:
+    if not path or len(path) > max_len or not path.startswith('/'):
+        return False
+    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in path):
+        return False
+    return '/../' not in path and not path.endswith('/..')
+
+
+def parse_startgui_env(raw: bytes) -> tuple[str, list[str]]:
+    """Extract safe LD_LIBRARY_PATH and allowlisted runtime env vars from stock startgui.sh."""
+    if b'Reversible alvidaa supervisor override' in raw:
+        return '', []
+    text = raw.decode('utf-8', errors='replace')
+    ld_dirs: list[str] = []
+    seen_ld: set[str] = set()
+    env_map: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            continue
+        m_ld = re.match(r'^(?:export\s+)?LD_LIBRARY_PATH\s*=\s*(.+)$', stripped)
+        if m_ld:
+            val = m_ld.group(1).strip()
+            if '#' in val and not (val.startswith('"') or val.startswith("'")):
+                val = val.split('#', 1)[0].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            for part in val.split(':'):
+                part = part.strip()
+                if not part or '$' in part or any(ch in part for ch in (' ', '\t', '"', "'", ';')):
+                    continue
+                if _is_safe_abs_path(part, 256) and part not in seen_ld:
+                    seen_ld.add(part)
+                    ld_dirs.append(part)
+            continue
+        m_env = re.match(r'^(?:export\s+)?([A-Z0-9_]+)\s*=\s*(.+)$', stripped)
+        if m_env and m_env.group(1) in SAFE_STARTGUI_ENV_KEYS:
+            key = m_env.group(1)
+            val = m_env.group(2).strip()
+            if '#' in val and not (val.startswith('"') or val.startswith("'")):
+                val = val.split('#', 1)[0].strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                val = val[1:-1]
+            if val and len(val) <= 192 and '$' not in val and all(0x20 <= ord(c) <= 0x7E for c in val):
+                env_map[key] = val
+
+    ld_str = ''
+    if ld_dirs:
+        merged = list(ld_dirs)
+        for base in BASELINE_LD_LIBRARY_DIRS:
+            if base not in seen_ld:
+                merged.append(base)
+                seen_ld.add(base)
+        kept: list[str] = []
+        total_len = 0
+        for part in merged[:32]:
+            extra = len(part) + (1 if kept else 0)
+            if total_len + extra > 2048:
+                break
+            kept.append(part)
+            total_len += extra
+        ld_str = ':'.join(kept)
+    extra_env = [f'{k}={env_map[k]}' for k in SAFE_STARTGUI_ENV_KEYS if k in env_map]
+    return ld_str, extra_env
+
+
+def _parse_uid_gid(owner: str | None) -> tuple[int, int] | None:
+    if not owner or not re.fullmatch(r'\d+:\d+', owner):
+        return None
+    u, g = owner.split(':', 1)
+    return int(u), int(g)
+
+
+def probe_tv_profile(backend) -> dict:
+    """Auto-probe a VIDAA TV over the backend to synthesize a working profile with zero models.json dependency."""
+    stock_candidates = (
+        '/opt/hisenseUI/bin/hisenseUI',
+        '/opt/hisenseUI/bin/SystemUI',
+        '/mnt/tvroot/opt/hisenseUI/bin/SystemUI',
+    )
+    found_ui = [p for p in stock_candidates if backend.exists(p)]
+    if not found_ui:
+        raise SystemExit(
+            'Cannot auto-probe TV: no stock hisenseUI or SystemUI binary found under /opt/hisenseUI/bin/. '
+            'Pass --model-profile <id> to override.'
+        )
+
+    is_sysui = any('SystemUI' in p for p in found_ui)
+    proc_name = 'SystemUI' if is_sysui else 'hisenseUI'
+    profile_id = 'auto-systemui' if is_sysui else 'auto-hisenseui'
+
+    lower_candidates = ('/usr/local/bin/systemserver', '/usr/local/bin/tvmain', '/basic/app_man')
+    lower_exes = [p for p in lower_candidates if backend.exists(p)]
+    if not lower_exes:
+        raise SystemExit(
+            'Cannot auto-probe TV: none of systemserver, tvmain, or app_man found. '
+            'Pass --model-profile <id> to override.'
+        )
+
+    selinux_enforcing = False
+    if backend.exists('/sys/fs/selinux/enforce'):
+        with contextlib.suppress(Exception):
+            selinux_enforcing = backend.read_bytes('/sys/fs/selinux/enforce').strip() == b'1'
+
+    if selinux_enforcing and backend.exists('/APPS'):
+        install_dir = '/APPS/alvidaa/directfb'
+        runtime_dir = '/APPS/alvidaa/directfb/runtime'
+    else:
+        install_dir = '/var/local/alvidaa/directfb'
+        runtime_dir = ''
+
+    ui_owner = _parse_uid_gid(backend.stat_owner(found_ui[0]))
+    ui_uid = ui_owner[0] if ui_owner and ui_owner[0] > 0 else 311
+    we_owner = _parse_uid_gid(backend.stat_owner('/opt/webengine/configs'))
+    webengine_uid = we_owner[0] if we_owner and we_owner[0] > 0 else 313
+    ads_owner = _parse_uid_gid(backend.stat_owner('/APPS/hisenseUI_applications/UI/vidaaAdsClientID'))
+    ads_uid, ads_gid = ads_owner if ads_owner and ads_owner[0] > 0 else (ui_uid, ui_uid)
+
+    find_hk = getattr(backend, 'find_hotkey_config', None)
+    hotkey_path = (find_hk() if callable(find_hk) else None) or 'auto'
+
+    ld_library_path, extra_env = '', []
+    if backend.exists('/opt/hisenseUI/startgui.sh'):
+        with contextlib.suppress(Exception):
+            ld_library_path, extra_env = parse_startgui_env(backend.read_bytes('/opt/hisenseUI/startgui.sh'))
+
+    if is_sysui and (not ld_library_path or not extra_env):
+        prev_profile = f'{install_dir}/model-profile.json'
+        if backend.exists(prev_profile):
+            with contextlib.suppress(Exception):
+                prev = json.loads(backend.read_bytes(prev_profile).decode('utf-8'))
+                if not ld_library_path and isinstance(prev.get('ldLibraryPath'), str):
+                    ld_library_path = prev['ldLibraryPath']
+                if not extra_env and isinstance(prev.get('extraEnv'), list):
+                    extra_env = [str(e) for e in prev['extraEnv'] if isinstance(e, str)]
+        if not ld_library_path:
+            ld_library_path = DEFAULT_SYSTEMUI_LD_LIBRARY_PATH
+        if not extra_env:
+            extra_env = list(DEFAULT_SYSTEMUI_EXTRA_ENV)
+
+    profile = {
+        'id': profile_id,
+        'status': 'auto-probed',
+        'description': f'Auto-probed {proc_name} TV (SELinux={"enforcing" if selinux_enforcing else "permissive/off"})',
+        'soc': 'auto',
+        'installDir': install_dir,
+        'ipcQueue': 'auto',
+        'modelRpc': 'auto',
+        'procName': proc_name,
+        'startguiPath': '/opt/hisenseUI/startgui.sh',
+        'stockUiExes': found_ui,
+        'lowerExes': lower_exes,
+        'uiUid': ui_uid,
+        'webengineConfigUid': webengine_uid,
+        'adsUid': ads_uid,
+        'adsGid': ads_gid,
+        'secureExecPath': '/usr/local/bin/secure_exec',
+        'secureExecArg': 'hisenseUI',
+        'secureExecSha256': '',
+        'pinSecureExec': False,
+        'skipFirmwarePins': True,
+        'plexProfileSha256': '',
+        'browserFirmwarePins': [],
+        'hotkeyConfigPath': hotkey_path,
+        'restoreStrategy': 'reboot' if is_sysui else 'in-place',
+        'apmArrowKeys': is_sysui,
+        'residentIdleStatus': (
+            ['browser:background', 'AirPlayBridge:paused']
+            if is_sysui else
+            ['browser:background', 'AirPlayBridge:background']
+        ),
+        'sideLoadedTiles': 'local' if is_sysui else 'off',
+        'appPaths': dict(DEFAULT_APP_PATHS),
+    }
+    if runtime_dir:
+        profile['runtimeDir'] = runtime_dir
+    if ld_library_path:
+        profile['ldLibraryPath'] = ld_library_path
+    if extra_env:
+        profile['extraEnv'] = extra_env
+    return profile
 
 
 def render_hook_fragment(install_dir: str) -> bytes:
@@ -413,6 +638,19 @@ class LocalRootBackend:
     def stat_owner(self, tv_path: str) -> str | None:
         return None  # Offline staging cannot chown.
 
+    def find_hotkey_config(self, apm_dir: str = '/usr/local/etc/apm') -> str | None:
+        hp = self._host_path(apm_dir, for_write=False)
+        if not hp.is_dir():
+            return None
+        base = apm_dir.rstrip('/')
+        if (hp / 'application-config.ini').is_file():
+            return f'{base}/application-config.ini'
+        matches = sorted(
+            p.name for p in hp.iterdir()
+            if p.is_file() and re.fullmatch(r'application-config-[A-Za-z0-9._-]+\.ini', p.name)
+        )
+        return f'{base}/{matches[0]}' if matches else None
+
     def write_bytes(self, tv_path: str, data: bytes, mode: int, owner: str | None = None) -> None:
         hp = self._host_path(tv_path, for_write=True)
         hp.parent.mkdir(parents=True, exist_ok=True)
@@ -603,6 +841,21 @@ class SshBackend:
         p = shlex.quote(self.guard.normalize_tv_path(tv_path))
         out = self._run(remote_applet('stat') + f'tv_stat -c "%u:%g" {p}', check=False).stdout.decode('ascii', 'replace').strip()
         return out if re.fullmatch(r'\d+:\d+', out) else None
+
+    def find_hotkey_config(self, apm_dir: str = '/usr/local/etc/apm') -> str | None:
+        norm = self.guard.normalize_tv_path(apm_dir).rstrip('/')
+        q = shlex.quote(norm)
+        cmd = (f'if [ -f {q}/application-config.ini ]; then echo {q}/application-config.ini; '
+               f'else for f in {q}/application-config-*.ini; do [ -f "$f" ] && echo "$f" && break; done; fi')
+        r = self._run(cmd, check=False)
+        if r.returncode != 0:
+            return None
+        out = r.stdout.decode('utf-8', 'replace').strip()
+        if out and out.startswith(norm + '/') and re.fullmatch(
+            r'application-config(?:-[A-Za-z0-9._-]+)?\.ini', posixpath.basename(out)
+        ):
+            return out
+        return None
 
     def write_bytes(self, tv_path: str, data: bytes, mode: int, owner: str | None = None) -> None:
         norm = self.guard.assert_allowed(tv_path)
@@ -1360,12 +1613,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['plan', 'doctor', 'trial', 'install', 'disable', 'enable', 'uninstall', 'status'])
     parser.add_argument('--model-profile', default='auto',
-                        help='Model profile ID from models.json. Default "auto": detected from the TV on a live '
-                             '--host --execute run, otherwise the registry default')
+                        help='Optional model profile ID from models.json. Default "auto": auto-probes the TV '
+                             'directly on live --host --execute runs (no models.json entry required), otherwise '
+                             'uses the registry default for offline plan/doctor/local-root')
     parser.add_argument('--models-json', type=Path, default=MODELS_JSON_PATH,
-                        help='Path to models.json registry')
+                        help='Path to models.json registry (only needed when passing an explicit --model-profile)')
     parser.add_argument('--install-dir', default=None,
-                        help='Persistent install directory on TV (defaults to model profile installDir)')
+                        help='Persistent install directory on TV (defaults to probed or profile installDir)')
     parser.add_argument('--trial-dir', default=None,
                         help='Ephemeral staging directory for `trial` (defaults to /dev/shm/alvidaa-trial or <runtimeDir>/alvidaa-trial)')
     parser.add_argument('--trial-seconds', type=int, default=15,
@@ -1378,10 +1632,12 @@ def main(argv: list[str] | None = None) -> int:
                         help='Allow `trial`, `disable` and `uninstall` on a restoreStrategy "reboot" profile: '
                              'uninstall defers to a manual power cycle; trial/disable may reboot (trial exit code 3: inconclusive until the kept '
                              'stage is read after the reboot)')
-    parser.add_argument('--ui-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7',
-                        help='Build directory containing native-replacement-fmtv + build.json')
-    parser.add_argument('--supervisor-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7',
-                        help='Build directory containing alvidaa-supervisor + build.json')
+    parser.add_argument('--ui-dir', type=Path, default=None,
+                        help='Build directory containing native-replacement-fmtv + build.json '
+                             '(defaults to firmware/directfb-launcher/alvidaa-candidate or alvidaa-gpu-armv7)')
+    parser.add_argument('--supervisor-dir', type=Path, default=None,
+                        help='Build directory containing alvidaa-supervisor + build.json '
+                             '(defaults to firmware/directfb-launcher/alvidaa-supervisor-candidate or alvidaa-supervisor-armv7)')
     parser.add_argument('--assets-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/assets',
                         help='Static assets directory (generate via tv-runner/prepare-assets.py)')
     parser.add_argument('--hook-script', default=None, help='Optional shell boot script on TV to hook reversibly')
@@ -1398,13 +1654,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--execute', action='store_true', help='Required to execute live SSH changes on a TV')
     args = parser.parse_args(argv)
 
+    if args.ui_dir is None:
+        args.ui_dir = default_candidate_dir(DEFAULT_UI_DIR, LEGACY_UI_DIR)
+    if args.supervisor_dir is None:
+        args.supervisor_dir = default_candidate_dir(DEFAULT_SUPERVISOR_DIR, LEGACY_SUPERVISOR_DIR)
+
     live = bool(args.host and args.execute and args.local_root is None)
     backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
     if args.model_profile == 'auto':
-        args.model_profile = detect_model_profile(args.models_json, backend) if backend else None
-        if backend:
-            print(f'Detected model profile: {args.model_profile}', file=sys.stderr)
-    profile = load_model_profile(args.models_json, args.model_profile)
+        if backend is not None:
+            profile = probe_tv_profile(backend)
+            print(
+                f'Auto-probed TV config: {profile["id"]} '
+                f'(proc={profile["procName"]}, installDir={profile["installDir"]}, '
+                f'restore={profile["restoreStrategy"]}, hotkeys={profile["hotkeyConfigPath"]})',
+                file=sys.stderr,
+            )
+        else:
+            profile = load_model_profile(args.models_json, None)
+    else:
+        profile = load_model_profile(args.models_json, args.model_profile)
     install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
 
     if args.action == 'doctor':

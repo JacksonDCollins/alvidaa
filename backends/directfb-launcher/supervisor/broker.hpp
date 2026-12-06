@@ -67,7 +67,7 @@ public:
         : cb_(cb),
           browser_apps_(browser_apps),
           allow_exit_(allow_exit),
-          qda_idle_profile_(profile_id == "mtk9602-hisenseui"),
+          qda_idle_profile_(profile_id == "mtk9602-hisenseui" || profile_id == "auto-hisenseui"),
           route_("42"),
           app_id_("42"),
           source_name_("browser"),

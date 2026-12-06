@@ -75,46 +75,54 @@ Related research included in this PR:
 - [Native versions of web apps (feasibility)](../models/55A7KAU/V0000.09.09O.P1015/findings/143-native-versions-of-web-apps.md)
 - [Roadmap & future wants](../../backends/directfb-launcher/FUTURE-WANTS.md)
 
-## Running on a rooted 55A7KAU (supervised, reversible)
+## Running on a rooted VIDAA TV (supervised, reversible)
 
-The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-runner/`:
+The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-runner/`.
+No local firmware dump or `models.json` entry is required: `build-fmtv.py` falls
+back to an ARMv7 VIDAA ABI version-ceiling check (`GLIBCXX <= 3.4.21`,
+`CXXABI <= 1.3.9`) whenever a local TV `libstdc++.so.6` dump is not present,
+and `install-standalone.py` auto-probes the TV over SSH (stock `hisenseUI` vs
+`SystemUI`, SELinux enforcing state, UIDs/GIDs, regional `/usr/local/etc/apm/application-config*.ini`,
+and `startgui.sh` library/env paths).
 
 ```sh
 # One-time: install host tools (Debian/Ubuntu/WSL: build-essential librsvg2-bin
 # plus golang or python3-pil), then download the Bootlin ARMv7 toolchain
 # (GCC 8.4, glibc 2.30) and build static zlib/FreeType + HarfBuzz + Boost 1.68:
 python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
-  --output firmware/55a7kau-09.09o/arm-runtime
+  --output firmware/arm-runtime
 
-# Cross-build the ARMv7 binaries (writes to gitignored firmware/directfb-launcher/;
-# uses the bundled clean-room DirectFB ABI header in backends/directfb-launcher/dfb_abi):
+# Cross-build the ARMv7 binaries (writes to gitignored firmware/directfb-launcher/
+# alvidaa-candidate and alvidaa-supervisor-candidate; uses bundled clean-room
+# DirectFB ABI header in backends/directfb-launcher/dfb_abi):
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --native-ui \
-  --arm-runtime firmware/55a7kau-09.09o/arm-runtime
+  --arm-runtime firmware/arm-runtime
 
 python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
   --supervisor \
-  --arm-runtime firmware/55a7kau-09.09o/arm-runtime
+  --arm-runtime firmware/arm-runtime
 
 # Prepare standalone assets (Node-free Python script; works on Linux and WSL1):
 python3 backends/directfb-launcher/tv-runner/prepare-assets.py \
   --output firmware/directfb-launcher/assets
 
-# Check readiness, then run a bounded physical-remote session (in-place restore profile):
-python3 backends/directfb-launcher/tv-runner/install-standalone.py doctor \
-  --execute --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519
+# Check readiness, then run a bounded physical-remote session (auto-probes TV over SSH;
+# add --allow-reboot on SystemUI / SELinux-enforcing TVs whose stock UI cannot restart in place):
+python3 backends/directfb-launcher/tv-runner/install-standalone.py doctor
 python3 backends/directfb-launcher/tv-runner/install-standalone.py trial \
   --trial-seconds 120 --execute \
-  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts
 ```
 
-On SELinux-enforcing MTK9655 models (e.g. 100U7SAU `V02.09.50U.Q0311`), execution
+On SELinux-enforcing models (e.g. MTK9655 / 100U7SAU `V02.09.50U.Q0311`), execution
 from `/dev/shm` (`shm_device`) and `/var/local` (`hs_varlocal_file`) is denied;
 binaries and the bind-mounted `startgui.sh` override must live under `/APPS`
-(`hs_apps_file`). The `mtk9655-systemui` profile in `models.json` configures
-both `installDir` (`/APPS/alvidaa/directfb`) and `runtimeDir`
-(`/APPS/alvidaa/directfb/runtime`) automatically (overrideable via
-`--runtime-dir` for ephemeral `/APPS` tests).
+(`hs_apps_file`). Live auto-probing checks `/sys/fs/selinux/enforce` and selects
+`/APPS/alvidaa/directfb` + `/APPS/alvidaa/directfb/runtime` automatically (and
+explicit `--model-profile <id>` overrides remain available for `models.json`
+entries).
 
 No vendor binaries, vendor headers, keys, or firmware dumps are included in the
 repository (`dfb_abi/include/directfb.h` is a clean-room MIT C ABI declaration).

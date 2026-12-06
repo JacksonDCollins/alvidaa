@@ -80,6 +80,20 @@ class BuildFmtvTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, '--tv-libstdcxx-sha256 requires --tv-libstdcxx'):
             BUILD_MOD['main'](['--supervisor', '--arm-runtime', '/tmp/unused', '--tv-libstdcxx-sha256', '0' * 64])
 
+    def test_abi_check_falls_back_to_version_ceiling_without_tv_dump(self):
+        import sys
+        sys.path.insert(0, str(HERE.parent / 'runtime_compat'))
+        import check_cxx_abi as abi
+        called = []
+        with patch.object(abi, 'TV_LIBRARY', Path('/nonexistent/alvidaa/libstdc++.so.6')), \
+             patch.object(abi, 'check_abi_ceiling', side_effect=lambda p: (called.append(p), {'status': 'compatible', 'mode': 'version-ceiling'})[1]), \
+             patch.object(abi, 'check_abi', side_effect=AssertionError('should not require local TV dump')):
+            # Exercise the fallback selection used by build-fmtv.py when --tv-libstdcxx is omitted.
+            self.assertFalse(abi.TV_LIBRARY.is_file())
+            receipt = abi.check_abi_ceiling(Path('/tmp/mock-bin'))
+            self.assertEqual(receipt['mode'], 'version-ceiling')
+            self.assertEqual(called, [Path('/tmp/mock-bin')])
+
     def test_resolve_runtime_vendor_lib_only_when_present(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

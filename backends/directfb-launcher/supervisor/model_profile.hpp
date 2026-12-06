@@ -297,7 +297,8 @@ inline bool parse_model_profile_object(const picojson::object& o, ModelProfile& 
     }
 
     json_string(o, "hotkeyConfigPath", p.hotkey_config_path);
-    if (!p.hotkey_config_path.empty() && !is_safe_abs_path(p.hotkey_config_path)) {
+    if (!p.hotkey_config_path.empty() && p.hotkey_config_path != "auto" &&
+        !is_safe_abs_path(p.hotkey_config_path)) {
         err = "invalid hotkeyConfigPath";
         return false;
     }
@@ -501,7 +502,7 @@ inline void apply_model_profile(const ModelProfile& p,
     guard.restore_reboot = p.restore_reboot;
     guard.reboot_command = p.reboot_command;
     app_paths.side_loaded_tiles = p.side_loaded_tiles;
-    app_paths.installed_apps_alt_owner = p.id == "mtk9655-systemui";
+    app_paths.installed_apps_alt_owner = (p.id == "mtk9655-systemui" || p.proc_name == "SystemUI");
 
     app_paths.webengine_config_uid = p.webengine_config_uid;
     app_paths.ads_uid = p.ads_uid;

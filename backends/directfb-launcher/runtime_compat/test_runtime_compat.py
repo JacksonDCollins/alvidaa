@@ -164,6 +164,67 @@ class CxxAbiGuardTests(unittest.TestCase):
             check_abi(candidate)
 
 
+class CxxAbiCeilingTests(unittest.TestCase):
+    """Runs unconditionally (no local TV libstdc++.so.6 dump required)."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='task150-ceiling-')
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+
+    def candidate(self, symbol, version):
+        provider = self.directory / 'provider.c'
+        provider.write_text(f'void {symbol}(void) {{}}\n')
+        versions = self.directory / 'versions.map'
+        versions.write_text(f'{version} {{ global: {symbol}; local: *; }};\n')
+        run('cc', '-shared', '-fPIC', provider, '-Wl,-soname,libstdc++.so.6',
+            '-Wl,--version-script=' + str(versions), '-o', self.directory / 'libstdc++.so.6')
+        source = self.directory / 'candidate.c'
+        source.write_text(f'extern void {symbol}(void);\nvoid probe(void) {{ {symbol}(); }}\n')
+        candidate = self.directory / 'candidate.so'
+        run('cc', '-shared', '-fPIC', source, '-Wl,--no-as-needed',
+            '-L' + str(self.directory), '-l:libstdc++.so.6', '-o', candidate)
+        return candidate
+
+    def test_accepts_up_to_gcc5_ceiling_and_cli_flag(self):
+        for sym, ver in (
+            ('__cxa_begin_catch', 'CXXABI_1.3'),
+            ('__cxa_thread_atexit', 'CXXABI_1.3.9'),
+            ('_ZSt9terminatev', 'GLIBCXX_3.4.21'),
+        ):
+            with self.subTest(sym=sym, ver=ver):
+                cand = self.candidate(sym, ver)
+                receipt = abi.check_abi_ceiling(cand)
+                self.assertEqual(receipt['status'], 'compatible')
+                self.assertEqual(receipt['mode'], 'version-ceiling')
+                self.assertIn(f'{sym}@{ver}', receipt['requiredSymbols'])
+        cli = subprocess.run(
+            ['python3', str(HERE / 'check_cxx_abi.py'), str(self.candidate('__cxa_begin_catch', 'CXXABI_1.3')),
+             '--ceiling-only'],
+            check=False, capture_output=True, text=True,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+
+    def test_rejects_above_ceiling_or_unknown_version_namespace(self):
+        for sym, ver in (
+            ('__cxa_call_terminate', 'CXXABI_1.3.15'),
+            ('_ZSt_new_sym', 'GLIBCXX_3.4.22'),
+            ('__task150_other', 'OTHER_1'),
+        ):
+            with self.subTest(sym=sym, ver=ver), self.assertRaisesRegex(ValueError, ver):
+                abi.check_abi_ceiling(self.candidate(sym, ver))
+
+    def test_cli_falls_back_to_ceiling_when_default_dump_absent(self):
+        cand = self.candidate('__cxa_begin_catch', 'CXXABI_1.3')
+        env = dict(os.environ, ALVIDAA_TV_LIBSTDCXX=str(self.directory / 'missing-libstdc++.so.6'))
+        cli = subprocess.run(
+            ['python3', str(HERE / 'check_cxx_abi.py'), str(cand)],
+            check=False, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn('"mode": "version-ceiling"', cli.stdout)
+
+
 @unittest.skipUnless(GNU_ABI is not None and (GNU_ABI / 'unwind-cxx.h').exists(), 'GCC libsupc++ headers not configured (set TASK150_GNU_ABI)')
 class CxaCallTerminateTests(unittest.TestCase):
     @classmethod
