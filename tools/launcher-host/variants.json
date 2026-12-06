@@ -1,0 +1,68 @@
+{
+  "schema": 1,
+  "note": "Lane-3 variants. One component per build. A variant is only listed as verified on the builds it has actually run on; the installer refuses an unverified pairing unless --force is passed.",
+  "variants": [
+    {
+      "id": "free-my-tv",
+      "name": "Free My TV",
+      "author": "JacksonDCollins",
+      "summary": "Offline clock and shelf, favorites, stock TV Settings. The generic build.",
+      "build": "build-native.cjs",
+      "parts": ["native-platform.js", "free-my-tv-native.js", "native-entry.js"],
+      "license": "third-party/free-my-tv/LICENSE",
+      "verified": [
+        { "model": "55A7KAU", "firmware": "V0000.09.09O.P1015" },
+        { "model": "50A51HUV", "firmware": "09.01O.P0813" }
+      ]
+    },
+    {
+      "id": "alvidaa",
+      "name": "alvidaa",
+      "author": "carteakey",
+      "summary": "Inputs dock at the bottom edge, the focused input's name in large type, one Apps tile opening an overlay, stock TV Settings.",
+      "build": "build-native-alvidaa.cjs",
+      "parts": ["native-platform.js", "native-alvidaa.js", "native-entry.js"],
+      "verified": [
+        { "model": "50A51HUV", "firmware": "09.01O.P0813" }
+      ]
+    },
+    {
+      "id": "free-my-tv-09o",
+      "name": "Free My TV (U09.09 operation-ui)",
+      "author": "aleskxyz",
+      "summary": "Free My TV with getCurrentShowApps (09.09O app-service) and vidaahub icon handling from the 75U8 port.",
+      "build": "build-native-09o.cjs",
+      "parts": ["native-platform.js", "free-my-tv-native.js", "free-my-tv-native-75u8qtuk.js", "native-entry.js"],
+      "license": "third-party/free-my-tv/LICENSE",
+      "verified": [
+        { "model": "75U7KQ", "firmware": "V0000.09.09O.P0930" },
+        { "model": "65A67GEVS", "firmware": "V0000.09.09O.P0930" }
+      ]
+    },
+    {
+      "id": "free-my-tv-75u8qtuk",
+      "name": "Free My TV (75U8QTUK port)",
+      "author": "Kingpandacc",
+      "summary": "The Free My TV design with the 75U8QTUK SDK contracts and vidaahub icons.",
+      "build": "build-native-75u8qtuk.cjs",
+      "parts": ["native-platform-75u8qtuk.js", "free-my-tv-native.js", "free-my-tv-native-75u8qtuk.js", "native-entry.js"],
+      "license": "third-party/free-my-tv/LICENSE",
+      "verified": [
+        { "model": "75U8QTUK", "firmware": "V0000.09.60I.Q0813" },
+        { "model": "50U7DSE", "firmware": "V0000.09.62N.Q0923" }
+      ]
+    },
+    {
+      "id": "free-my-tv-web-50u7dse",
+      "name": "Free My TV (web parity, 50U7DSE)",
+      "author": "Roel van der Ven",
+      "summary": "The upstream web program itself on the stock launcher: full look (clock, cards, shelf), the repo's curated shelf (five brand wordmarks on the SHELF gradients), Europe/Berlin build zone, artCache asset lane. No feed worker yet: weather/picks render offline until the worker suite is ported.",
+      "build": "build-native-web-50u7dse.cjs",
+      "parts": ["native-platform-75u8qtuk.js", "native-web-tv.js", "native-web-50u7dse.js", "native-web-screensaver.js", "native-web-scope.js", "native-web-compat.js", "native-web-runtime.js", "native-entry.js"],
+      "license": "third-party/free-my-tv/LICENSE",
+      "verified": [
+        { "model": "50U7DSE", "firmware": "V0000.09.62N.Q0923" }
+      ]
+    }
+  ]
+}

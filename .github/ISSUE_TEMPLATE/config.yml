@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Tested models & firmware matrix
+    url: https://github.com/carteakey/alvidaa/blob/main/docs/research/TESTED-MODELS.md
+    about: Check whether your model or firmware family is already documented before opening a new thread.
+  - name: Security & disclosure policy
+    url: https://github.com/carteakey/alvidaa/blob/main/SECURITY.md
+    about: Own-TV-only guidelines and what belongs in public reports vs. prose.

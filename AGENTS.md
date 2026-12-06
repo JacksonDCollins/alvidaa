@@ -17,8 +17,11 @@ Two lanes share one TV:
 ## Ground rules (non-negotiable)
 
 - **Only on a TV you own.** LAN-local. No DRM circumvention. Verified boot
-  stays green — never write to read-only partitions, never touch `/OAD`
-  staging, freeze OTA endpoints before editing UI code.
+  stays green — the hard "never touch" rules (read-only partitions, `/OAD`
+  staging, the stock engine shell, the root-exec triggers) are checked in as
+  [tools/launcher-host/never-touch.json](tools/launcher-host/never-touch.json),
+  and scripts refuse against it via `never-touch.cjs`; every match is a
+  refusal, not a warning. Freeze OTA endpoints before editing UI code.
 - **Reversibility is the design law.** Every change needs a teardown path.
   The hook keeps a rolling backup (`/var/local/otaTest.v1.bak`); check
   `/var/local` state before overwriting — another agent session may be
@@ -84,3 +87,10 @@ Two lanes share one TV:
    and run `scripts/gen-inventory.py` — the README compact matrix and the
    full table in `docs/research/TESTED-MODELS.md` both regenerate from it.
    By PR.
+5. **PR hygiene (do not dump your session scratchpad):** Model-report PRs
+   must ship **docs + JSON only** (`docs/models/<Model>/<FW>/`,
+   `docs/models/README.md`, `inventory.json`, `exploits.json`, regenerated
+   tables). Do not commit new `tools/<model>/` exploit harnesses, `postinst*`,
+   `rshell*`, `make_installer*`, `batches/`, `source/re_sshd/`, or throwaway
+   probe HTML files — `scripts/check-payloads.sh` will fail the PR. Keep
+   launcher/bridge/native-Home code changes in separate product PRs.

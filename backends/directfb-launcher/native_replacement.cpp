@@ -1,0 +1,1572 @@
+// SPDX-License-Identifier: MIT
+// Temporary P1015 replacement trial, not an installed startup program.
+#include "native_app_interface.hpp"
+#include "native_hotkeys.hpp"
+#include "native_session_protocol.hpp"
+extern "C" {
+#include "launcher.h"
+#ifdef ALVIDAA_FMTV
+#include "fmtv/present.h"
+#endif
+int alvidaa_loader_prepare_client(void);
+}
+#ifdef ALVIDAA_NATIVE_UI
+// This header also declares the C++ typed settings adapter entry point.
+#include "alvidaa/c_api.h"
+#endif
+#ifndef ALVIDAA_REPLACEMENT_TEST
+#include <boost/shared_ptr.hpp>
+#endif
+#include <atomic>
+#ifdef ALVIDAA_FMTV
+#include "native_ui_gate.hpp"
+#endif
+#include <cerrno>
+#include <cstring>
+#include <dlfcn.h>
+#include <grp.h>
+#include <fcntl.h>
+#include <linux/capability.h>
+#include <sys/syscall.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+using namespace hs::appmanager;
+static const gid_t graphics_groups[]={3010,3013};
+static bool graphics_device_matches(unsigned index,const struct stat& device) {
+    return index<2&&S_ISCHR(device.st_mode)&&device.st_uid==0&&
+           device.st_gid==graphics_groups[index]&&(device.st_mode&0060)==0060;
+}
+static volatile sig_atomic_t stopping;
+static bool navigation_only=false;
+#ifdef ALVIDAA_FMTV
+// Settings trial implies navigation_only: every input/action/announce/save guard stays closed.
+static bool settings_trial=false;
+#endif
+static void stop_signal(int) { stopping=1; }
+enum TrialPhase { BOOTSTRAP, REGISTERING, REQUESTING_FOCUS, GRAPHICS, UNREGISTERING };
+static volatile sig_atomic_t phase=BOOTSTRAP;
+static void deadline(int) {
+    // Only async-signal-safe writes: the native call may hold libc locks.
+#define TIMEOUT(label) do { const char text[]="{\"stage\":\"deadline\",\"phase\":\"" label "\"}\n"; ssize_t n=write(3,text,sizeof(text)-1);(void)n; } while(0)
+    switch(phase){
+    case REGISTERING:TIMEOUT("registration");break;
+    case REQUESTING_FOCUS:TIMEOUT("focus-request");break;
+    case GRAPHICS:TIMEOUT("graphics");break;
+    case UNREGISTERING:TIMEOUT("shutdown");break;
+    default:TIMEOUT("bootstrap");break;
+    }
+#undef TIMEOUT
+    _exit(124);
+}
+static uint64_t now_ms() { timespec t={}; if(clock_gettime(CLOCK_MONOTONIC,&t))return 0; return uint64_t(t.tv_sec)*1000+t.tv_nsec/1000000; }
+static void report(const char* stage) { if(dprintf(3,"{\"stage\":\"%s\"}\n",stage)<0)stopping=1; }
+static void report_result(const char* stage,int result) {
+    if(dprintf(3,"{\"stage\":\"%s\",\"result\":%d,\"timeMs\":%llu}\n",stage,result,
+               static_cast<unsigned long long>(now_ms()))<0)stopping=1;
+}
+// Optional private diagnostic channel, established before vendor bootstrap.
+// Opaque APM arguments must be collected under server/keys/, never public receipts.
+static bool capture_routes=false;
+#ifndef ALVIDAA_REPLACEMENT_TEST
+static std::string profile_callback_identity();
+#endif
+static void capture_route(const char* callback,const std::string& a,const std::string& b,const std::string& c="") {
+    if(!capture_routes||a.size()+b.size()+c.size()>1024)return;
+    auto hex=[](const std::string& value){const char digits[]="0123456789abcdef";std::string out;
+        for(unsigned char ch:value){out+=digits[ch>>4];out+=digits[ch&15];}return out;};
+    std::string identity;
+#ifndef ALVIDAA_REPLACEMENT_TEST
+    identity=profile_callback_identity();
+#endif
+    if(dprintf(8,"{\"callback\":\"%s\",\"timeMs\":%llu,\"a\":\"%s\",\"b\":\"%s\",\"c\":\"%s\"%s}\n",callback,
+        static_cast<unsigned long long>(now_ms()),hex(a).c_str(),hex(b).c_str(),hex(c).c_str(),identity.c_str())<0)stopping=1;
+}
+// Source Home route. The APM key callback only latches; the owner thread
+// returns to the launcher. Armed only while an input is shown (source Native).
+static bool source_trial=false;
+// Journey trial: harness-sequenced source and app steps in one process on the
+// normal production UI and session (source supervisor and app broker both live).
+static bool journey_trial=false;
+static std::atomic<bool> source_home_armed{false},source_home_held{false},source_home_requested{false};
+static std::atomic<int> source_wake_symbol{0},source_pending_hotkey{0};
+// Same physical press/release pairing as the broker's Plex Home profile.
+// Also lets dedicated Source/Settings/App remote buttons wake from an input.
+static bool source_overlay_key(const DFBInputEvent* event) {
+    if(!source_home_armed.load())return false;
+    const bool is_home=event->key_symbol==DIKS_HOME;
+    const bool is_wake=!is_home&&!source_trial&&!journey_trial&&native_hotkeys::wakes_from_source(native_hotkeys::lookup(event->key_symbol).kind);
+    if(!is_home&&!is_wake)return false;
+    if(event->type==DIET_KEYPRESS){
+        if(event->flags&native_hotkeys::kRepeatFlag)return true;
+        source_home_held=true;source_wake_symbol=event->key_symbol;return true;
+    }
+    if(event->type==DIET_KEYRELEASE&&source_home_held.load()&&source_wake_symbol.load()==event->key_symbol){
+        source_home_held=false;source_wake_symbol=0;
+        report(is_home?"source-home-key":"source-hotkey-wake");
+        // The bounded trials use their own labelled injected Home, not the remote.
+        if(!source_trial&&!journey_trial){
+            source_pending_hotkey=is_wake?event->key_symbol:0;
+            source_home_requested=true;
+        }
+        return true;
+    }
+    return false;
+}
+template<class T> static T load_symbol(const char* name) {
+    void* p=dlsym(RTLD_DEFAULT,name);
+    if(!p){report("missing-symbol");_exit(125);}
+    return reinterpret_cast<T>(p);
+}
+
+enum class KeyPath { DirectFB=0, Apm=1 };
+class TrialApplication final : public AppInterface {
+    pthread_mutex_t mutex_;
+    pthread_cond_t released_;
+    bool active_=false, quit_=false, paused_=false, clean_=true, focused_=false;
+    pthread_t renderer_={};
+    struct Key { enum launcher_key key; int down; } queue_[64];
+    unsigned head_=0, count_=0;
+    int hotkeys_[16]={};
+    unsigned hotkey_head_=0, hotkey_count_=0;
+    std::atomic<int> cec_vol_delta_{0};
+    // Every physical key reaches input() twice: the APM callback (immediate)
+    // and the polled DirectFB buffer (batched), e.g. D(apm) U(apm) D(dfb) U(dfb).
+    // Admit one press per physical key: the first path to report a press owns
+    // it; the other path's copy of that press and its release are dropped.
+    static constexpr uint64_t kOtherPathPressMs=500;
+    struct PressPath { int holder=-1,last=-1;uint64_t at=0;unsigned suppressed=0; } press_[LAUNCH_DIGIT9+1];
+    struct HotkeyPath { int symbol=0;int holder=-1,last=-1;uint64_t at=0;unsigned suppressed=0; } hotkey_paths_[8];
+    void reset_press_paths() {
+        for(auto& p:press_)p=PressPath();
+        for(auto& p:hotkey_paths_)p=HotkeyPath();
+        hotkey_head_=0;hotkey_count_=0;
+        cec_vol_delta_.store(0);
+    }
+    HotkeyPath& find_hotkey_path(int symbol) {
+        size_t empty=8,oldest=0;
+        for(size_t i=0;i<8;++i){
+            if(hotkey_paths_[i].symbol==symbol)return hotkey_paths_[i];
+            if(!hotkey_paths_[i].symbol&&empty==8)empty=i;
+            if(hotkey_paths_[i].at<hotkey_paths_[oldest].at)oldest=i;
+        }
+        const size_t slot=empty<8?empty:oldest;
+        hotkey_paths_[slot]=HotkeyPath();hotkey_paths_[slot].symbol=symbol;
+        return hotkey_paths_[slot];
+    }
+    bool duplicate_press(enum launcher_key key,bool down,KeyPath path,uint64_t now) {
+        PressPath& p=press_[key];const int from=int(path);const unsigned bit=1u<<unsigned(from);
+        if(!down){
+            if(p.suppressed&bit){p.suppressed&=~bit;return true;}
+            p.holder=-1;return false;
+        }
+        const bool other_holds=p.holder>=0&&p.holder!=from;
+        const bool other_recent=p.holder<0&&p.last>=0&&p.last!=from&&now>=p.at&&now-p.at<kOtherPathPressMs;
+        if(other_holds||other_recent){p.suppressed|=bit;return true;}
+        p.suppressed&=~bit;p.holder=from;p.last=from;p.at=now;return false;
+    }
+    bool duplicate_hotkey_path(int symbol,bool down,KeyPath path,uint64_t now,bool& same_path_repeat) {
+        HotkeyPath& p=find_hotkey_path(symbol);const int from=int(path);const unsigned bit=1u<<unsigned(from);
+        same_path_repeat=false;
+        if(!down){
+            if(p.suppressed&bit){p.suppressed&=~bit;return true;}
+            if(p.holder==from)p.holder=-1;
+            return false;
+        }
+        const bool other_holds=p.holder>=0&&p.holder!=from;
+        const bool other_recent=p.holder<0&&p.last>=0&&p.last!=from&&now>=p.at&&now-p.at<kOtherPathPressMs;
+        if(other_holds||other_recent){p.suppressed|=bit;return true;}
+        same_path_repeat=p.holder==from;
+        p.suppressed&=~bit;p.holder=from;p.last=from;p.at=now;return false;
+    }
+public:
+    std::atomic<unsigned> frames{0};
+    TrialApplication() {
+        pthread_condattr_t attr;
+        if(pthread_mutex_init(&mutex_,nullptr)||pthread_condattr_init(&attr))_exit(125);
+        if(pthread_condattr_setclock(&attr,CLOCK_MONOTONIC)||pthread_cond_init(&released_,&attr))_exit(125);
+        pthread_condattr_destroy(&attr);
+    }
+    ~TrialApplication() override { pthread_cond_destroy(&released_); pthread_mutex_destroy(&mutex_); }
+    std::string getName() override { return "launcher"; }
+    bool focused() { pthread_mutex_lock(&mutex_);bool v=focused_;pthread_mutex_unlock(&mutex_);return v; }
+    bool cancelled() { pthread_mutex_lock(&mutex_);bool v=quit_||paused_;pthread_mutex_unlock(&mutex_);return v||stopping; }
+    bool accept_launcher_focus(int result) {
+        // P1015 ApplicationManager::requestFocus explicitly skips handleGetFocus
+        // for "launcher". A successful request, not a fabricated callback,
+        // admits this role's rendering. This does not assert exclusive focus.
+        pthread_mutex_lock(&mutex_);
+        bool accepted=result==0&&!quit_&&!stopping;
+        if(accepted)focused_=true;
+        pthread_mutex_unlock(&mutex_);return accepted;
+    }
+    bool begin() {
+        pthread_mutex_lock(&mutex_);
+        bool ok=!quit_&&!paused_&&!stopping&&focused_&&!active_;
+        if(ok){active_=true;clean_=false;renderer_=pthread_self();}
+        pthread_mutex_unlock(&mutex_);return ok;
+    }
+    void released() {
+        pthread_mutex_lock(&mutex_);active_=false;clean_=true;count_=0;reset_press_paths();
+        pthread_cond_broadcast(&released_);pthread_mutex_unlock(&mutex_);report("graphics-released");
+    }
+    void finish() {
+        pthread_mutex_lock(&mutex_);if(active_)clean_=false;active_=false;quit_=true;
+        pthread_cond_broadcast(&released_);pthread_mutex_unlock(&mutex_);
+    }
+    bool resume_owned() {
+        pthread_mutex_lock(&mutex_);
+        bool ok=!quit_&&!stopping&&!active_&&clean_;
+        if(ok){paused_=false;focused_=false;head_=0;count_=0;reset_press_paths();}
+        pthread_mutex_unlock(&mutex_);return ok;
+    }
+    bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
+    int stop_graphics(bool terminal=false) {
+        pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
+        if(active_&&pthread_equal(renderer_,pthread_self())){pthread_mutex_unlock(&mutex_);return -1;}
+        timespec until={};int error=clock_gettime(CLOCK_MONOTONIC,&until);until.tv_sec+=3;
+        while(active_&&!error)error=pthread_cond_timedwait(&released_,&mutex_,&until);
+        bool ok=!active_&&clean_&&!error;
+        pthread_mutex_unlock(&mutex_);return ok?0:-1;
+    }
+    int next(enum launcher_key* key,int* down) {
+        pthread_mutex_lock(&mutex_);
+        if(!count_){pthread_mutex_unlock(&mutex_);return 0;}
+        *key=queue_[head_].key;*down=queue_[head_].down;head_=(head_+1)%64;--count_;
+        pthread_mutex_unlock(&mutex_);return 1;
+    }
+    int next_hotkey(int* symbol) {
+        pthread_mutex_lock(&mutex_);
+        if(!hotkey_count_){pthread_mutex_unlock(&mutex_);return 0;}
+        *symbol=hotkeys_[hotkey_head_];hotkey_head_=(hotkey_head_+1)%16;--hotkey_count_;
+        pthread_mutex_unlock(&mutex_);return 1;
+    }
+    void clear_hotkeys() {
+        pthread_mutex_lock(&mutex_);
+        for(auto& p:hotkey_paths_)p=HotkeyPath();
+        hotkey_head_=0;hotkey_count_=0;
+        pthread_mutex_unlock(&mutex_);
+        cec_vol_delta_.store(0);
+    }
+    int take_cec_vol_delta() { return cec_vol_delta_.exchange(0); }
+    int onRunning(std::string a,std::string b) override { capture_route("running",a,b);report("running-notification");return alive()?0:-1; }
+    int onGetFocus() override {
+        pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;if(ok)focused_=true;
+        pthread_mutex_unlock(&mutex_);report("focus-gained");return ok?0:-1;
+    }
+    int onLostFocus() override { report("focus-lost");return stop_graphics(); }
+    int onResourceReady() override { report("resources-ready");return alive()?0:-1; }
+    int onReleaseResource() override { report("release-request");return stop_graphics(); }
+    int onDestroy(std::string,std::string) override { return stop_graphics(true); }
+    int onDestroyEx(std::string,std::string) override { return stop_graphics(true); }
+    int onSuspend(std::string,std::string) override { return stop_graphics(); }
+    int onSuspendEx(std::string,std::string) override { return stop_graphics(); }
+    int onResume(std::string a,std::string b) override { capture_route("resume",a,b);return alive()?0:-1; }
+    int onResumeEx(std::string a,std::string b) override { capture_route("resume-ex",a,b);return alive()?0:-1; }
+    int onSTRSuspending(std::string,APMSuspendReason_t) override { return stop_graphics(); }
+    int onSTRSuspend(std::string,APMSuspendReason_t) override { return stop_graphics(); }
+    int onSTRResume(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
+    int onSTRResuming(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
+    int onUIAppStatusNotify(std::string a,std::string b) override { capture_route("status",a,b);report("status-notification");return 0; }
+    int notifyAppEventMessage(std::string a,std::string event,std::string c) override {
+        capture_route("event",a,event,c);
+        if(!navigation_only&&a=="apm"&&c.find("\"type\":\"CECVolKey\"")!=std::string::npos){
+            if(c.find("\"VOL_UP\"")!=std::string::npos)cec_vol_delta_.store(1);
+            else if(c.find("\"VOL_DOWN\"")!=std::string::npos)cec_vol_delta_.store(-1);
+            else if(c.find("\"MUTE\"")!=std::string::npos)cec_vol_delta_.store(2);
+        }
+        report(event=="register_ok"?"registration-notification":"app-notification");return 0;
+    }
+    int onGetAppStatus(std::string,std::string,std::string) override { return -1; }
+    int notifyClientSuspend(std::string) override { return stop_graphics(); }
+    int notifyClientReady(std::string) override { return alive()?0:-1; }
+    bool enqueue_hotkey(const DFBInputEvent* event,KeyPath path) {
+        if(navigation_only||!event||source_home_armed.load())return false;
+        if(event->type!=DIET_KEYPRESS&&event->type!=DIET_KEYRELEASE)return false;
+        const auto hk=native_hotkeys::lookup(event->key_symbol);
+        if(hk.kind==native_hotkeys::Kind::None)return false;
+        const bool down=event->type==DIET_KEYPRESS;
+        const bool repeat_flag=down&&(event->flags&native_hotkeys::kRepeatFlag)!=0;
+        pthread_mutex_lock(&mutex_);
+        bool accepted=active_&&focused_&&!paused_&&!quit_&&!stopping;
+        bool same_path_repeat=false;
+        bool duplicate=accepted&&duplicate_hotkey_path(event->key_symbol,down,path,now_ms(),same_path_repeat);
+        if(duplicate){pthread_mutex_unlock(&mutex_);report("duplicate-hotkey-path");return true;}
+        if(!accepted){pthread_mutex_unlock(&mutex_);return false;}
+        if(!down){pthread_mutex_unlock(&mutex_);return true;}
+        if((repeat_flag||same_path_repeat)&&!native_hotkeys::repeats(hk.kind)){pthread_mutex_unlock(&mutex_);return true;}
+        if(hotkey_count_<16){hotkeys_[(hotkey_head_+hotkey_count_)%16]=event->key_symbol;++hotkey_count_;}
+        pthread_mutex_unlock(&mutex_);
+        report("owned-hotkey");
+        return true;
+    }
+    // Directional input stays on DirectFB; selection/back/hotkeys may arrive via APM.
+    // Input is rejected unless this renderer is active.
+    int onKeyEvent(DFBInputEvent* event) override {
+        report("apm-key-observed");
+        if(navigation_only||!event)return -1;
+        capture_route("key",std::to_string(event->type),std::to_string(event->key_symbol),
+                      std::to_string(event->key_code)+","+std::to_string(event->key_id)+","+std::to_string(event->flags));
+        if(source_overlay_key(event))return 0;
+        if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
+            return enqueue_hotkey(event,KeyPath::Apm)?0:-1;
+        // Qualified P1015 Enter callback: code 28, KEYCODE valid, symbol zero.
+        // Normalize only this observed raw key; never modify the shared event.
+        if(event->key_symbol==0&&(event->flags&DIEF_KEYCODE)&&event->key_code==28){
+            DFBInputEvent normalized=*event;normalized.key_symbol=DIKS_ENTER;
+            return input(&normalized,KeyPath::Apm)?0:-1;
+        }
+        // Use standard DirectFB digit symbols; do not guess vendor scancodes.
+#ifdef ALVIDAA_NATIVE_UI
+        if(event->key_symbol>='0'&&event->key_symbol<='9')return input(event,KeyPath::Apm)?0:-1;
+#endif
+        // Directional input remains on the qualified DirectFB path.
+        switch(event->key_symbol){
+        case DIKS_ENTER:case DIKS_OK:case DIKS_SELECT:
+        case DIKS_BACK:case DIKS_HOME:case DIKS_EXIT:case DIKS_ESCAPE:
+            return input(event,KeyPath::Apm)?0:-1;
+        default:return -1;
+        }
+    }
+    int input(DFBInputEvent* event,KeyPath path=KeyPath::DirectFB) {
+        if(navigation_only||!event||(event->type!=DIET_KEYPRESS&&event->type!=DIET_KEYRELEASE))return 0;
+        if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
+            return enqueue_hotkey(event,path)?1:0;
+        enum launcher_key key;
+        switch(event->key_symbol) {
+        case DIKS_CURSOR_UP:key=LAUNCH_UP;break;
+        case DIKS_CURSOR_DOWN:key=LAUNCH_DOWN;break;
+        case DIKS_CURSOR_LEFT:key=LAUNCH_LEFT;break;
+        case DIKS_CURSOR_RIGHT:key=LAUNCH_RIGHT;break;
+        case DIKS_ENTER:case DIKS_OK:case DIKS_SELECT:key=LAUNCH_SELECT;break;
+        case DIKS_HOME:
+#ifdef ALVIDAA_FMTV
+            key=LAUNCH_HOME;
+#else
+            key=LAUNCH_BACK;
+#endif
+            break;
+        case DIKS_BACK:case DIKS_EXIT:case DIKS_ESCAPE:key=LAUNCH_BACK;break;
+        default:
+#ifdef ALVIDAA_NATIVE_UI
+            if(event->key_symbol>='0'&&event->key_symbol<='9')key=static_cast<enum launcher_key>(LAUNCH_DIGIT0+event->key_symbol-'0');
+            else return 0;
+#else
+            return 0;
+#endif
+        }
+        pthread_mutex_lock(&mutex_);
+        bool accepted=active_&&focused_&&!paused_&&!quit_&&!stopping;
+        bool duplicate=accepted&&duplicate_press(key,event->type==DIET_KEYPRESS,path,now_ms());
+        if(duplicate){pthread_mutex_unlock(&mutex_);report("duplicate-key-path");return 1;}
+        if(accepted&&count_==64){quit_=true;accepted=false;}
+        if(accepted){queue_[(head_+count_)%64]={key,event->type==DIET_KEYPRESS};++count_;}
+        pthread_mutex_unlock(&mutex_);
+        if(accepted)report("owned-key");
+        return accepted?1:0;
+    }
+};
+
+#ifndef ALVIDAA_REPLACEMENT_TEST
+#include "native_model_service.hpp"
+#ifdef ALVIDAA_NATIVE_UI
+#include "native_settings_rpc.hpp"
+#include "native_settings_adapter.hpp"
+#include "native_source_rpc.hpp"
+#include "native_source_signal.hpp"
+#include "native_source_supervisor.hpp"
+#endif
+#include <memory>
+static NativeModelService* model_service;
+// Hold the publication lock through each read. Retiring the pointer therefore
+// drains readers before model destruction, not merely before their next load.
+static std::mutex callback_model_mutex;
+static NativeModelService* callback_model_service=nullptr;
+static void publish_callback_model(NativeModelService* service) {
+    std::lock_guard<std::mutex> lock(callback_model_mutex);
+    callback_model_service=service;
+}
+static std::string profile_callback_identity() {
+    std::lock_guard<std::mutex> lock(callback_model_mutex);
+    return callback_model_service?callback_model_service->callback_identity():std::string();
+}
+static_assert(sizeof(void*)==4&&sizeof(std::string)==24,"ARM C++11 ABI required");
+static_assert(sizeof(boost::shared_ptr<AppInterface>)==8,"Native Boost handle width changed");
+// The finite app trial (historically the Plex trial): navigate to trial_app's
+// tile, launch, exit and verify the generation-2 redraw. "42" is Plex.
+static bool plex_trial=false;
+static std::string trial_app="42";
+// The journey's current step: its expected launcher generation and the one
+// app ID or input name that step may select (the journey's launch restriction).
+struct JourneyState {
+    unsigned step=0,generation=0;std::string target;
+    bool failed=false,finish_requested=false,finish_delivered=false;uint64_t started=0;
+};
+static JourneyState journey_state;
+static TrialApplication* application;
+static NativeSession* session;
+static launcher_model persistent_model={};
+#ifdef ALVIDAA_FMTV
+static bool fmtv_enabled;
+static fmtv_present* fmtv_ui;
+static NativeUiGate ui_gate;
+static uint64_t ui_frame_sequence;
+#ifdef ALVIDAA_NATIVE_UI
+static alvidaa_ui* native_ui;
+static bool plex_return_frame=false,plex_finish_requested=false,plex_finish_delivered=false;
+static uint64_t native_gesture,native_speech_due;
+static std::string native_speech;
+static int native_current_key=-1;
+using SettingsAdapter=native_settings::NativeSettingsAdapter<NativeSettingsRpc>;
+static SettingsAdapter* native_settings_adapter;
+// One borrowed source transport for the process lifetime (never recreated).
+using SourceSupervisor=native_source::Supervisor<NativeSession>;
+static native_source::Rpc* source_rpc;
+static SourceSupervisor* source_supervisor;
+static uint64_t native_settings_epoch=1;
+static bool native_settings_owned=false;
+static unsigned native_settings_session=0;
+// Ordinary refresh callers may ignore the result; release callers must not.
+// False acknowledges neither quiescence nor cleanup of an admitted mutation.
+static bool native_settings_ownership(bool force_loss=false) {
+    const bool owned=!force_loss&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled();
+    const unsigned generation=session?session->generation():0;
+    if(owned!=native_settings_owned||generation!=native_settings_session){++native_settings_epoch;native_settings_owned=owned;native_settings_session=generation;}
+    return !native_settings_adapter||native_settings_adapter->ownership(owned,native_settings_epoch);
+}
+static bool settings_trial_gesture=false;
+static bool native_hotkey_volume=false;
+static bool native_settings_physical(void*,native_settings::Contract id) {
+    const auto* descriptor=native_settings::descriptor(id);
+    if(!descriptor||(descriptor->legacy<0&&!native_settings::pictureSoundScalar(id)))return false;
+    native_settings_ownership();
+    // The trial's single step is a supervised test input, not physical remote evidence.
+    if(settings_trial)return settings_trial_gesture&&native_settings_owned&&id==native_settings::Contract::Volume;
+    if(navigation_only||plex_trial)return false;
+    if(native_hotkey_volume&&(id==native_settings::Contract::Volume||id==native_settings::Contract::Mute))
+        return native_settings_owned;
+    // Select confirms a reviewed value. Left/Right is the stock-style immediate
+    // step, reachable only from an admitted scalar/choice row (Controller::step).
+    return native_settings_owned&&(native_current_key==LAUNCH_SELECT||native_current_key==LAUNCH_LEFT||native_current_key==LAUNCH_RIGHT);
+}
+static int native_prepare_release(void*,int forced) {
+    forced=forced||!application->focused()||application->cancelled();
+    const bool quiescent=native_settings_ownership(forced!=0);
+    const bool settled=alvidaa_ui_suspend(native_ui)!=0;
+    if(forced||!application->focused()||application->cancelled()){report("settings-forced-ownership-loss");return -1;}
+    return settled&&quiescent?1:0;
+}
+struct NativeSettingCache {uint64_t at=0;int value=0,minimum=0,maximum=0;bool available=false;};
+static NativeSettingCache native_setting_cache[native_settings::count];
+static int native_read_setting(void*,unsigned id,int* value,int* minimum,int* maximum) {
+    if(id>=native_settings::count||!model_service||!session||session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return 0;
+    NativeSettingCache& c=native_setting_cache[id];uint64_t now=now_ms();
+    if(!c.at||now-c.at>=500){alarm(5);c.available=model_service->setting(id,c.value,c.minimum,c.maximum);alarm(0);c.at=now;}
+    if(!c.available)return 0;
+    *value=c.value;*minimum=c.minimum;*maximum=c.maximum;return 1;
+}
+static void native_announce(void*,const char* text) {
+    if(navigation_only||plex_trial)return;
+    if(!text||strnlen(text,513)>512)return;
+    native_speech=text;native_speech_due=now_ms()+200;
+}
+// Input tile selection (Action::Input, kind 1). Same physical-gesture, owned
+// Drawing, settings-quiescence, UI suspension and ui_gate barriers as apps; the
+// supervisor then performs fresh consent/parental/hotel/input-lock admission
+// before any graphics release. A refusal leaves the launcher drawing.
+// Bound a shared-gate source call with the deadline handler, preserving any
+// startup/focus deadline already armed by the caller.
+struct SourceDeadline {
+    unsigned previous;
+    SourceDeadline():previous(alarm(5)){}
+    ~SourceDeadline(){alarm(previous);}
+};
+static bool native_source_select(const char* id,bool owned) {
+    if(!source_supervisor||!native_gesture||strnlen(id,33)>32)return false;
+    const std::string selection=native_source::route(id);
+    if(native_source::source_id(selection).empty())return false;
+    if(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui))return false;
+    if(!ui_gate.select(session->generation(),native_gesture,now_ms(),owned)){alvidaa_ui_resume(native_ui);return false;}
+    bool selected;{SourceDeadline bound;selected=source_supervisor->select(selection);}
+    if(dprintf(3,"{\"stage\":\"source-select\",\"generation\":%u,\"input\":\"%s\",\"admitted\":%s}\n",session->generation(),id,selected?"true":"false")<0)stopping=1;
+    if(!selected)alvidaa_ui_resume(native_ui);
+    return selected;
+}
+static int native_action(void*,int kind,const char* id,int physical) {
+    if(navigation_only)return 0;
+    if(plex_trial&&(kind!=0||!id||trial_app!=id||!native_gesture||session->generation()!=1))return 0;
+    // The journey admits only its current step's target at that step's generation.
+    if(journey_trial&&(kind>1||!id||journey_state.target!=id||!native_gesture||session->generation()!=journey_state.generation))return 0;
+    bool owned=native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled();
+    if(!physical||!owned||!id)return 0;
+    if(kind==1)return native_source_select(id,owned)?1:0;
+    // Scalar writes must use the qualified settings adapter, never send-status-only legacy calls.
+    if(kind!=0||!native_gesture||strnlen(id,81)>80)return 0;
+    const std::string route=model_service?model_service->ui_route(id):(strcmp(id,"42")==0?"42":"");
+    if(route.empty()||(plex_trial&&route!=trial_app)||(journey_trial&&route!=journey_state.target))return 0;
+    if(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui))return 0;
+    if(!ui_gate.select(session->generation(),native_gesture,now_ms(),owned)){alvidaa_ui_resume(native_ui);return 0;}
+    if(model_service&&(plex_trial||route!="42"||!model_service->callback_identity().empty())){
+        if(!model_service->select_owned(*session,route,session->generation(),native_gesture,owned,now_ms())){alvidaa_ui_resume(native_ui);return 0;}
+    }else session->select("42",now_ms());
+    return 1;
+}
+#endif
+#ifdef ALVIDAA_NATIVE_UI
+// One supervised volume step through the same Controller/adapter path as the
+// remote's Left/Right on the Volume row. Parameters arrive only on the private
+// service FD; -1 means absent. No app, source, PIN or workflow action exists here.
+struct SettingsTrialState {bool requested=false,done=false;int expect=-1,target=-1,before=0,after=0;unsigned stage=0;uint64_t started=0,at=0;};
+static SettingsTrialState settings_trial_state;
+static void settings_trial_fail(const char* reason) {
+    settings_trial_state.done=true;settings_trial_state.stage=0;
+    if(dprintf(3,"{\"stage\":\"settings-trial-failed\",\"name\":\"volume\",\"reason\":\"%s\"}\n",reason)<0)stopping=1;
+}
+static const char* settings_result_name(int result) {
+    static const char* names[]={"pending","succeeded","rejected","failed","cancelled"};
+    return result>=0&&result<5?names[result]:"invalid";
+}
+static void settings_trial_tick() {
+    SettingsTrialState& t=settings_trial_state;
+    if(!settings_trial||!t.requested||t.done||stopping)return;
+    const uint64_t now=now_ms();
+    if(!native_ui||!native_settings_adapter||!session||session->state()!=NativeSession::Drawing||session->generation()!=1||
+       !application->focused()||application->cancelled()){settings_trial_fail("owner-lost");return;}
+    if(now-t.started>=30000){settings_trial_fail("timeout");return;}
+    int value=0,minimum=0,maximum=0,qualified=0;
+    const native_settings::Control& contract=native_settings::controls[0];
+    if(t.stage==1){
+        if(!alvidaa_ui_settings_trial_read(native_ui,&value,&minimum,&maximum,&qualified)){if(now-t.at>=5000)settings_trial_fail("read-unavailable");return;}
+        t.before=value;
+        if(dprintf(3,"{\"stage\":\"settings-trial-read\",\"name\":\"volume\",\"value\":%d,\"minimum\":%d,\"maximum\":%d}\n",value,minimum,maximum)<0){stopping=1;return;}
+        if(t.expect>=0&&value!=t.expect){settings_trial_fail("expect-mismatch");return;}
+        const int top=maximum<contract.maximum?maximum:contract.maximum;
+        const int target=t.target>=0?t.target:(value>=top?value-1:value+1);
+        if((target-value!=1&&value-target!=1)||target<minimum||target>maximum||target<contract.minimum||target>contract.maximum){settings_trial_fail("target-refused");return;}
+        if(!qualified){settings_trial_fail("not-qualified");return;}
+        t.after=target;settings_trial_gesture=true;
+        const bool submitted=alvidaa_ui_settings_trial_step(native_ui,value,target)!=0;
+        settings_trial_gesture=false;
+        if(!submitted){settings_trial_fail("step-refused");return;}
+        t.stage=2;t.at=now;return;
+    }
+    if(t.stage==2){
+        int result=0,status=0;
+        if(!alvidaa_ui_settings_trial_result(native_ui,&result,&status)){if(now-t.at>=10000)settings_trial_fail("completion-timeout");return;}
+        if(dprintf(3,"{\"stage\":\"settings-trial-set\",\"name\":\"volume\",\"requested\":%d,\"status\":%d,\"result\":\"%s\"}\n",t.after,status,settings_result_name(result))<0){stopping=1;return;}
+        if(result!=int(native_settings::Result::Succeeded)||status!=0){settings_trial_fail("set-failed");return;}
+        t.stage=3;t.at=now;return;
+    }
+    if(t.stage==3){
+        // The adapter caches its verified readback for 1 s; this waits for a
+        // later, independent getter refresh before reporting the readback.
+        if(now-t.at<1200)return;
+        if(!alvidaa_ui_settings_trial_read(native_ui,&value,&minimum,&maximum,&qualified)){if(now-t.at>=6200)settings_trial_fail("readback-unavailable");return;}
+        if(dprintf(3,"{\"stage\":\"settings-trial-readback\",\"name\":\"volume\",\"value\":%d}\n",value)<0){stopping=1;return;}
+        if(value!=t.after){settings_trial_fail("readback-mismatch");return;}
+        t.done=true;t.stage=0;
+        if(dprintf(3,"{\"stage\":\"settings-trial-completed\",\"name\":\"volume\",\"before\":%d,\"after\":%d}\n",t.before,t.after)<0)stopping=1;
+    }
+}
+#endif
+#ifdef ALVIDAA_NATIVE_UI
+static std::string source_json(const std::string& value) {
+    const char digits[]="0123456789abcdef";std::string out="\"";
+    for(unsigned char c:value.substr(0,128)){
+        if(c=='"'||c=='\\'){out+='\\';out+=char(c);}
+        else if(c<32||c>126){out+="\\u00";out+=digits[c>>4];out+=digits[c&15];}
+        else out+=char(c);
+    }
+    return out+'"';
+}
+// The production Home route and the trial's labelled injected equivalent both
+// end here: no source release call exists, the launcher returns via the shared
+// session at the next generation and regains focus in the main loop.
+static bool source_home(const char* evidence) {
+    if(!source_supervisor)return false;
+    const unsigned generation=session?session->generation():0;
+    const bool returned=source_supervisor->home();
+    if(returned)source_home_armed=false;
+    if(dprintf(3,"{\"stage\":\"source-home\",\"generation\":%u,\"evidence\":\"%s\",\"returned\":%s}\n",generation,evidence,returned?"true":"false")<0)stopping=1;
+    return returned;
+}
+// Owner thread, every wait_ms: drain this transport's private queue (never the
+// Plex observer queue), advance activation polling and arm/consume Home.
+static void source_tick() {
+    if(!source_supervisor||!source_rpc||!session)return;
+    std::deque<native_source::Rpc::Event> events;
+    bool drained;{SourceDeadline bound;drained=source_rpc->drain(events);}
+    if(!drained)source_supervisor->invalidated();
+    for(const auto& event:events){
+        const bool ours=event.request&&event.request==source_supervisor->model().submission().request;
+        if(event.kind==native_source::Rpc::Event::Error&&ours)source_supervisor->action_error(event.request);
+        if(event.kind==native_source::Rpc::Event::State&&event.key=="kilby.sl2.str.source.input.current"){
+            if(dprintf(3,"{\"stage\":\"source-model-event\",\"key\":\"input.current\",\"revision\":%llu,\"value\":%s}\n",(unsigned long long)event.revision,source_json(event.value).c_str())<0)stopping=1;
+        }else if(event.kind!=native_source::Rpc::Event::State&&ours){
+            if(dprintf(3,"{\"stage\":\"source-model-event\",\"kind\":\"%s\",\"request\":%u,\"code\":%d,\"arguments\":%u}\n",event.kind==native_source::Rpc::Event::Error?"error":"result",event.request,event.code,unsigned(event.arguments.size()))<0)stopping=1;
+        }
+    }
+    {SourceDeadline bound;source_supervisor->tick();}
+    const bool shown=source_supervisor->active()&&session->state()==NativeSession::Native&&source_supervisor->model().activated();
+    source_home_armed=shown;
+    if(!shown){source_home_held=false;source_wake_symbol=0;}
+    if(source_home_requested.exchange(false)&&shown&&!source_trial&&!journey_trial){
+        const bool from_hotkey=source_pending_hotkey.load()!=0;
+        if(source_home(from_hotkey?"physical-hotkey":"physical-home"))application->clear_hotkeys();
+        else source_pending_hotkey=0;
+    }
+}
+// Bounded supervised source round trip after the first frame:
+// initial read -> Dock tile activation (injected Select gesture) -> submitted ->
+// current source equals target -> 5 s hold under the transparent source OSD -> injected
+// Home through source_home -> redraw at generation 2 -> completed -> local
+// finish key closes the window for the ordinary release/unregister exit.
+struct SourceTrialState {
+    bool requested=false,done=false,completed=false,finish_requested=false,finish_delivered=false;
+    // Launcher generation at the request; the return redraws at generation+1.
+    unsigned stage=0,frames=0,generation=1;std::string requested_input,input;
+    uint64_t hold_ms=5000; // The journey holds each input for 3 s.
+    uint64_t started=0,at=0;
+};
+static SourceTrialState source_trial_state;
+static void journey_fail(const char* reason);
+static void source_trial_fail(const char* reason) {
+    SourceTrialState& t=source_trial_state;
+    t.done=true;t.stage=0;
+    if(dprintf(3,"{\"stage\":\"source-trial-failed\",\"input\":%s,\"reason\":\"%s\"}\n",source_json(t.input).c_str(),reason)<0)stopping=1;
+    if(journey_trial){journey_fail(reason);return;}
+    if(session)session->fail("source-trial-failed"); // Ends the process; the controller restores stock.
+}
+static void source_trial_tick() {
+    SourceTrialState& t=source_trial_state;
+    if((!source_trial&&!journey_trial)||!t.requested||t.done||stopping||!session)return;
+    const uint64_t now=now_ms();
+    if(now-t.started>=60000){source_trial_fail("timeout");return;}
+    if(session->terminal()){source_trial_fail("session-blocked");return;}
+    if(t.stage==1){
+        if(!source_supervisor||!source_rpc||session->state()!=NativeSession::Drawing||session->generation()!=t.generation||
+           !application->focused()||application->cancelled()){source_trial_fail("owner-lost");return;}
+        native_source::Snapshot s;
+        bool read;{SourceDeadline bound;read=source_rpc->read(1,now,s);}
+        if(!read){if(now-t.at>=5000)source_trial_fail("read-unavailable");return;}
+        std::string list="[";bool found=false;
+        for(size_t i=0;i+3<s.inputs.size();i+=4){
+            if(i)list+=',';
+            list+=source_json(s.inputs[i]);
+            if(t.requested_input.empty()?s.inputs[i]==s.input&&s.inputs[i]!="TV":s.inputs[i]==t.requested_input)found=true;
+        }
+        list+=']';
+        if(dprintf(3,"{\"stage\":\"source-trial-initial\",\"current\":%s,\"inputs\":%s}\n",source_json(s.input).c_str(),list.c_str())<0){stopping=1;return;}
+        t.input=t.requested_input.empty()?s.input:t.requested_input;
+        if(!found||native_source::source_id(native_source::route(t.input)).empty()){
+            source_trial_fail(t.requested_input.empty()?"default-input-unavailable":"input-not-listed");return;
+        }
+        t.stage=2;t.at=now;return;
+    }
+    if(t.stage==2){
+        if(session->state()!=NativeSession::Drawing||session->generation()!=t.generation||!application->focused()||application->cancelled()){source_trial_fail("owner-lost");return;}
+        if(journey_trial)journey_state.target=t.input;
+        // Supervised test input standing in for the remote's Select on the tile.
+        native_gesture=ui_gate.observe(t.generation,LAUNCH_SELECT,1,now);
+        const int activated=alvidaa_ui_source_trial(native_ui,t.input.c_str());
+        native_gesture=0;ui_gate.invalidate();
+        if(activated<0){if(now-t.at>=5000)source_trial_fail("tile-unavailable");return;}
+        if(session->state()!=NativeSession::Releasing||session->selection()!=native_source::route(t.input)){source_trial_fail("selection-refused");return;}
+        t.stage=3;t.at=now;return;
+    }
+    if(!source_supervisor){source_trial_fail("owner-lost");return;}
+    const auto& model=source_supervisor->model();
+    if(t.stage==3){
+        if(model.submission().generation!=t.generation||!model.submit_result().attempted){
+            if(now-t.at>=15000)source_trial_fail("submission-timeout");
+            return;
+        }
+        const bool submitted=model.submit_result().status==native_source::SubmitResult::Submitted;
+        if(dprintf(3,"{\"stage\":\"source-trial-submitted\",\"input\":%s,\"request\":%u,\"status\":\"%s\",\"timestamp\":%llu}\n",
+                   source_json(t.input).c_str(),model.submission().request,submitted?"submitted":"uncertain",(unsigned long long)model.submission().timestamp)<0){stopping=1;return;}
+        if(!submitted){source_trial_fail("submission-uncertain");return;}
+        t.stage=4;t.at=now;return;
+    }
+    if(t.stage==4){
+        if(session->state()!=NativeSession::Native||!model.activated())return; // Supervisor bounds this at 10 s.
+        if(dprintf(3,"{\"stage\":\"source-trial-active\",\"input\":%s,\"current\":%s,\"ms\":%llu}\n",source_json(t.input).c_str(),
+                   source_json(model.active_snapshot().input).c_str(),(unsigned long long)(now-t.at))<0){stopping=1;return;}
+        t.stage=5;t.at=now;return;
+    }
+    if(t.stage==5){
+        if(session->state()!=NativeSession::Native||!model.activated()){source_trial_fail("source-lost");return;}
+        if(now-t.at<t.hold_ms)return; // Input video visible under our transparent frame.
+        if(dprintf(3,"{\"stage\":\"source-trial-home\",\"generation\":%u,\"evidence\":\"injected-test-input\"}\n",t.generation)<0){stopping=1;return;}
+        t.frames=application->frames.load();
+        if(!source_home("injected-test-input")){source_trial_fail("home-refused");return;}
+        t.stage=6;t.at=now;return;
+    }
+    if(t.stage==6){
+        if(session->state()!=NativeSession::Drawing||session->generation()!=t.generation+1){source_trial_fail("return-lost");return;}
+        if(application->frames.load()<=t.frames||!application->focused()||application->cancelled()){
+            if(now-t.at>=15000)source_trial_fail("redraw-timeout");
+            return;
+        }
+        std::string last,current;
+        bool read;{SourceDeadline bound;read=model_service&&model_service->source_profile(last,current);}
+        if(dprintf(3,"{\"stage\":\"source-trial-returned\",\"generation\":%u,\"current\":%s,\"currentRead\":%s,\"evidence\":\"injected-test-input\"}\n",
+                   t.generation+1,source_json(current).c_str(),read?"true":"false")<0){stopping=1;return;}
+        t.done=t.completed=true;t.stage=0;
+        if(dprintf(3,"{\"stage\":\"source-trial-completed\",\"input\":%s}\n",source_json(t.input).c_str())<0){stopping=1;return;}
+        if(journey_trial)return; // The journey harness sends the next step.
+        t.finish_requested=true;
+        report("source-trial-finish-request"); // Local test request, not a vendor key receipt.
+    }
+}
+static bool source_trial_command(const std::string& line) {
+    SourceTrialState& t=source_trial_state;
+    if(!source_trial||t.requested||!native_ui||!source_supervisor||!session||session->state()!=NativeSession::Drawing||
+       session->generation()!=1||!application->frames.load()||!application->focused()||application->cancelled())return false;
+    std::istringstream in(line);std::string op,generation,input,extra;
+    if(!(in>>op>>generation>>input)||(in>>extra)||op!="ui-source-trial"||generation!="1")return false;
+    if(input!="-"&&native_source::source_id(native_source::route(input)).empty())return false;
+    t.requested_input=input=="-"?std::string():input;
+    t.requested=true;t.stage=1;t.started=t.at=now_ms();
+    return true;
+}
+// Close only window.c's local model after completion; never dispatched to Shell/APM.
+static int source_trial_finish_key(enum launcher_key* key,int* down) {
+    SourceTrialState& t=source_trial_state;
+    if(!source_trial||!t.finish_requested||t.finish_delivered)return 0;
+    if(!session||session->state()!=NativeSession::Drawing||session->generation()!=2||
+       !application->focused()||application->cancelled()){
+        if(session)session->fail("source-trial-finish-owner-lost");
+        return 0;
+    }
+    t.finish_delivered=true;*key=LAUNCH_HOME;*down=1;return 1;
+}
+// Journey trial: the harness sequences source steps (the source-trial stages at
+// the current generation) and app steps (Apps tile activation; the broker owns
+// the activation hold and the exit), then one local finish key, as the source
+// trial does. Steps are 1..4 in order; each advances the launcher generation.
+static constexpr uint64_t journey_bound_ms=170000;
+static void journey_fail(const char* reason) {
+    JourneyState& j=journey_state;
+    if(j.failed)return;
+    j.failed=true;
+    if(dprintf(3,"{\"stage\":\"journey-failed\",\"step\":%u,\"reason\":\"%s\"}\n",j.step,reason)<0)stopping=1;
+    if(session)session->fail("journey-failed"); // Ends the process; the controller restores stock.
+}
+static bool journey_owned(unsigned generation) {
+    return native_ui&&source_supervisor&&session&&session->state()==NativeSession::Drawing&&session->generation()==generation&&
+        application->frames.load()&&application->focused()&&!application->cancelled();
+}
+static void journey_tick() {
+    JourneyState& j=journey_state;
+    if(!journey_trial||!j.started||j.failed||j.finish_delivered||stopping)return;
+    if(now_ms()-j.started>=journey_bound_ms)journey_fail("timeout");
+}
+// Names the refusal before the caller fails the session with invalid-ui-command.
+static bool journey_refused(const char* reason) {
+    if(dprintf(3,"{\"stage\":\"journey-command-refused\",\"step\":%u,\"reason\":\"%s\"}\n",journey_state.step,reason)<0)stopping=1;
+    return false;
+}
+static bool journey_command(const std::string& line) {
+    JourneyState& j=journey_state;SourceTrialState& t=source_trial_state;
+    if(!journey_trial)return journey_refused("not-journey");
+    if(j.failed)return journey_refused("journey-failed");
+    if(j.finish_requested)return journey_refused("finish-already-requested");
+    if(t.requested&&!t.done)return journey_refused("source-step-running");
+    std::istringstream in(line);std::string op,generation,step,target,extra;
+    if(!session)return journey_refused("no-session");
+    if(!(in>>op>>generation))return journey_refused("malformed");
+    if(generation!=std::to_string(session->generation()))return journey_refused("generation-mismatch");
+    if(!native_ui||!source_supervisor)return journey_refused("authority-absent");
+    if(session->state()!=NativeSession::Drawing)return journey_refused("not-drawing");
+    if(!application->frames.load())return journey_refused("no-frame");
+    if(!application->focused())return journey_refused("not-focused");
+    if(application->cancelled())return journey_refused("cancelled");
+    if(!journey_owned(session->generation()))return journey_refused("not-owned");
+    if(op=="ui-journey-finish"){
+        if(in>>extra)return journey_refused("malformed");
+        if(j.step!=4)return journey_refused("finish-before-step-4");
+        j.finish_requested=true;
+        report("journey-finish-request"); // Local test request, not a vendor key receipt.
+        return true;
+    }
+    if(!(in>>step>>target)||(in>>extra))return journey_refused("malformed");
+    if(j.step>=4)return journey_refused("steps-exhausted");
+    if(step!=std::to_string(j.step+1))return journey_refused("step-mismatch");
+    const bool source=op=="ui-journey-source";
+    if(!source&&op!="ui-journey-app")return journey_refused("unknown-command");
+    if(source&&target!="-"&&native_source::source_id(native_source::route(target)).empty())return journey_refused("invalid-input");
+    // Plex (42) keeps its own pinned route and is not a catalog browser ID.
+    if(!source&&target!="42"&&!native_browser::catalog_app_id(target))return journey_refused("invalid-app");
+    const uint64_t now=now_ms();
+    if(!j.started)j.started=now;
+    j.step++;j.generation=session->generation();j.target=source&&target=="-"?std::string():target;
+    if(source){
+        t=SourceTrialState();t.generation=j.generation;t.hold_ms=3000;
+        t.requested_input=j.target;t.requested=true;t.stage=1;t.started=t.at=now;
+        return true;
+    }
+    // Supervised test input standing in for the remote's Select on the Apps tile.
+    native_gesture=ui_gate.observe(j.generation,LAUNCH_SELECT,1,now);
+    const int activated=alvidaa_ui_app_trial(native_ui,j.target.c_str());
+    native_gesture=0;ui_gate.invalidate();
+    if(activated<0){journey_fail("tile-unavailable");return true;}
+    if(session->terminal())return true; // The session row already carries the refusal.
+    // The broker's admission is asynchronous: the session is Preparing until it answers
+    // (TV trial fmtv-20261118T110335Z), Releasing only once it has.
+    if((session->state()!=NativeSession::Preparing&&session->state()!=NativeSession::Releasing)||session->selection()!=j.target){journey_fail("selection-refused");return true;}
+    if(dprintf(3,"{\"stage\":\"journey-app-selected\",\"step\":%u,\"generation\":%u,\"app\":%s}\n",j.step,j.generation,source_json(j.target).c_str())<0)stopping=1;
+    return true;
+}
+// Close only window.c's local model after the last step; never dispatched to Shell/APM.
+static int journey_finish_key(enum launcher_key* key,int* down) {
+    JourneyState& j=journey_state;
+    if(!journey_trial||!j.finish_requested||j.finish_delivered)return 0;
+    if(!session||session->state()!=NativeSession::Drawing||session->generation()!=j.generation+1||
+       !application->focused()||application->cancelled()){
+        if(session)session->fail("journey-finish-owner-lost");
+        return 0;
+    }
+    j.finish_delivered=true;*key=LAUNCH_HOME;*down=1;return 1;
+}
+#else
+static bool source_trial_command(const std::string&) {return false;}
+static bool journey_command(const std::string&) {return false;}
+#endif
+static bool settings_trial_command(const std::string& line) {
+#ifdef ALVIDAA_NATIVE_UI
+    SettingsTrialState& t=settings_trial_state;
+    if(!settings_trial||t.requested||!native_ui||!native_settings_adapter||!session||session->state()!=NativeSession::Drawing||
+       session->generation()!=1||!application->frames.load()||!application->focused()||application->cancelled())return false;
+    std::istringstream in(line);std::string op,generation,expect,target,extra;
+    if(!(in>>op>>generation>>expect>>target)||(in>>extra)||op!="ui-settings-trial"||generation!="1")return false;
+    const auto parse=[](const std::string& text,int& value){
+        value=-1;if(text=="-")return true;
+        if(text.empty()||text.size()>3||(text.size()>1&&text[0]=='0'))return false;
+        int parsed=0;for(char c:text){if(c<'0'||c>'9')return false;parsed=parsed*10+(c-'0');}
+        if(parsed<native_settings::controls[0].minimum||parsed>native_settings::controls[0].maximum)return false;
+        value=parsed;return true;
+    };
+    if(!parse(expect,t.expect)||!parse(target,t.target))return false;
+    t.requested=true;t.stage=1;t.started=t.at=now_ms();
+    return true;
+#else
+    (void)line;return false;
+#endif
+}
+static bool plex_trial_command(const std::string& line) {
+#ifdef ALVIDAA_NATIVE_UI
+    if(line=="ui-plex-finish 2"){
+        if(!plex_trial||!native_ui||!session||session->state()!=NativeSession::Drawing||session->generation()!=2||
+           !plex_return_frame||plex_finish_requested||!application->focused()||application->cancelled()||
+           !alvidaa_ui_plex_trial_restored(native_ui))return false;
+        plex_finish_requested=true;
+        report("plex-trial-finish-request"); // Explicit local test request, not a vendor key receipt.
+        return true;
+    }
+    if(!plex_trial||!native_ui||!session||session->state()!=NativeSession::Drawing||session->generation()!=1||
+       !application->frames.load()||!application->focused()||application->cancelled())return false;
+    unsigned step=0;
+    for(unsigned i=1;i<=259;++i)if(line=="ui-plex-trial 1 "+std::to_string(i))step=i;
+    if(!step)return false;
+    const int key=alvidaa_ui_plex_trial_key(native_ui,step),down=step%2;
+    if(key<0||key>=LAUNCH_KEY_COUNT)return false;
+    native_gesture=ui_gate.observe(1,key,down,now_ms());
+    // This token is a supervised test input, not physical remote evidence.
+    bool ok=alvidaa_ui_plex_trial(native_ui,step)!=0;native_gesture=0;
+    if(!ok){ui_gate.invalidate();return false;}
+    if(dprintf(3,"{\"stage\":\"plex-trial-step\",\"generation\":1,\"step\":%u,\"evidence\":\"injected-test-input\",\"status\":%s}\n",step,alvidaa_ui_status(native_ui))<0)stopping=1;
+    return true;
+#else
+    (void)line;return false;
+#endif
+}
+#ifdef ALVIDAA_NATIVE_UI
+static int plex_trial_finish_key(enum launcher_key* key,int* down) {
+    if(!plex_trial||!plex_finish_requested||plex_finish_delivered)return 0;
+    if(!session||session->state()!=NativeSession::Drawing||session->generation()!=2||!plex_return_frame||
+       !application->focused()||application->cancelled()||!alvidaa_ui_plex_trial_restored(native_ui)){
+        if(session)session->fail("plex-trial-finish-owner-lost");
+        return 0;
+    }
+    // Close only window.c's local model; never dispatch this intent to Shell/APM.
+    plex_finish_delivered=true;*key=LAUNCH_HOME;*down=1;return 1;
+}
+#endif
+static bool ui_command(const std::string& line) {
+    if(plex_trial)return plex_trial_command(line);
+    if(settings_trial)return settings_trial_command(line);
+    if(source_trial)return source_trial_command(line);
+    if(journey_trial)return journey_command(line);
+#ifdef ALVIDAA_NATIVE_UI
+    // The only synthetic native input is this finite private-FD trial.
+    if(fmtv_enabled){
+        if(!navigation_only||!native_ui||!session||session->state()!=NativeSession::Drawing||
+           !application->frames.load()||!application->focused()||application->cancelled())return false;
+        unsigned step=0;
+        for(unsigned i=1;i<=4;++i){
+            const int key=i<=2?LAUNCH_DOWN:LAUNCH_SELECT,down=i%2;
+            const std::string expected="ui-navigation "+std::to_string(session->generation())+" "+std::to_string(i)+" "+std::to_string(key)+" "+std::to_string(down);
+            if(line==expected)step=i;
+        }
+        if(!step||!alvidaa_ui_navigation(native_ui,step,step<=2?LAUNCH_DOWN:LAUNCH_SELECT,step%2))return false;
+        if(dprintf(3,"{\"stage\":\"navigation-step\",\"generation\":%u,\"step\":%u,\"status\":%s}\n",session->generation(),step,alvidaa_ui_status(native_ui))<0)stopping=1;
+        return true;
+    }
+#endif
+    std::istringstream in(line);std::string op,gs,ss,app,extra;
+    if(!(in>>op>>gs>>ss))return false;
+    auto number=[](const std::string& s,uint64_t& value)->bool {
+        value=0;if(s.empty())return false;
+        for(char c:s){if(c<'0'||c>'9'||value>(UINT64_MAX-unsigned(c-'0'))/10)return false;value=value*10+unsigned(c-'0');}return true;
+    };
+    uint64_t generation=0,sequence=0;
+    if(!number(gs,generation)||!number(ss,sequence)||generation>UINT_MAX||!sequence)return false;
+    bool owned=fmtv_ui&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled();
+    if(op=="ui-redraw"&&!(in>>extra)){
+        if(owned&&generation==session->generation()&&sequence>ui_frame_sequence){ui_frame_sequence=sequence;fmtv_present_changed(fmtv_ui);}
+        return true;
+    }
+    if(op=="ui-select"&&(in>>app)&&!(in>>extra)){
+        const std::string route=model_service?model_service->ui_route(app):(app=="42"?"42":"");
+        if(route.empty())return false;
+        if(ui_gate.select(unsigned(generation),sequence,now_ms(),owned)){
+            if(model_service&&(route!="42"||!model_service->callback_identity().empty())){
+                if(!model_service->select_owned(*session,route,unsigned(generation),sequence,owned,now_ms()))report("ui-action-denied");
+            }else session->select("42",now_ms());
+        }
+        else report("ui-action-denied");
+        return true;
+    }
+    return false;
+}
+#endif
+#ifdef ALVIDAA_NATIVE_UI
+// Live input under the launcher. Stock VIDAA keeps its UI process presenting a
+// transparent page over the video plane, so a source selection keeps graphics:
+// window.c hides the window (opacity 0) while the input has signal. When a
+// physical input has no signal for >= 2 s, we render a dark burn-in-safe
+// drifting "No signal" card (opacity 255) and drop back to opacity 0 as soon
+// as signal returns. App launches still release graphics.
+struct SourceOsd {
+    bool shown=false,released=false,ui_resumed=false;
+    unsigned generation=0;
+    std::string input;
+    native_source::SignalTracker signal;
+};
+static SourceOsd source_osd;
+static launcher_presentation source_osd_launcher;
+static bool source_osd_hold() {
+    if(!native_ui||!source_supervisor||!session||session->terminal())return false;
+    const auto state=session->state();
+    return (state==NativeSession::Releasing||state==NativeSession::Baseline||state==NativeSession::Launching||
+            state==NativeSession::Activating||state==NativeSession::Native)&&
+        !native_source::source_id(session->selection()).empty();
+}
+static int source_osd_transparent(void*) { return (source_osd_hold()&&!source_osd.signal.shown)?1:0; }
+static void source_osd_call_failed(void*,const char* call,int result) {
+    if(dprintf(3,"{\"stage\":\"source-osd-call\",\"call\":\"%s\",\"result\":%d}\n",call,result)<0)stopping=1;
+}
+static DFBResult source_osd_draw(IDirectFBSurface* surface,int width,int height,void* context) {
+    if(source_osd_hold()){
+        const unsigned generation=session->generation();
+        if(!source_osd.shown||source_osd.generation!=generation){
+            if(source_osd.ui_resumed){
+                alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
+                alvidaa_ui_suspend(native_ui);
+            }
+            source_osd=SourceOsd();source_osd.generation=generation;source_osd.shown=true;
+            source_osd.input=native_source::source_id(session->selection());
+            if(dprintf(3,"{\"stage\":\"source-osd-transparent\",\"generation\":%u,\"input\":%s,\"mode\":\"opacity0\"}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
+        }
+        if(source_osd.signal.shown){
+            if(!source_osd.ui_resumed){
+                alvidaa_ui_resume(native_ui);
+                source_osd.ui_resumed=true;
+                if(dprintf(3,"{\"stage\":\"source-osd-no-signal\",\"generation\":%u,\"input\":%s,\"shown\":true}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
+            }
+            alvidaa_ui_set_no_signal(native_ui,1,source_osd.input.c_str(),source_osd.signal.label.c_str(),source_osd.signal.drift_step);
+            return source_osd_launcher.draw(surface,width,height,context);
+        }
+        if(source_osd.ui_resumed){
+            alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
+            alvidaa_ui_suspend(native_ui);
+            source_osd.ui_resumed=false;
+            if(dprintf(3,"{\"stage\":\"source-osd-no-signal\",\"generation\":%u,\"input\":%s,\"shown\":false}\n",generation,source_json(source_osd.input).c_str())<0)stopping=1;
+        }
+        // window.c already set opacity 0; nothing is drawn under a hidden window.
+        return DFB_OK;
+    }
+    if(source_osd.shown){
+        if(!session||session->state()!=NativeSession::Drawing)return DFB_OK; // Failure path: the loop is ending.
+        alvidaa_ui_set_no_signal(native_ui,0,nullptr,nullptr,0);
+        alvidaa_ui_resume(native_ui); // Undo native_source_select's suspend, as the renderer entry does.
+    }
+    const DFBResult result=source_osd_launcher.draw(surface,width,height,context);
+    if(result==DFB_OK&&source_osd.shown){
+        source_osd=SourceOsd();
+        if(dprintf(3,"{\"stage\":\"source-osd-restored\",\"generation\":%u}\n",session->generation())<0)stopping=1;
+    }
+    return result;
+}
+static int source_osd_poll(void* context) {
+    const int changed=source_osd_launcher.poll(context);
+    if(changed<0||changed>1)return changed;
+    if(!source_osd_hold())return source_osd.shown?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home: redraw the launcher.
+    if(!source_osd.shown)return 1;
+    if(!source_osd.released&&session->state()==NativeSession::Releasing){
+        // The window is hidden and graphics stay ours: this is the source's
+        // display handoff (an app launch releases the renderer instead).
+        source_osd.released=true;
+        alarm(5);session->released(session->generation(),true,now_ms());alarm(0);
+    }
+    if(session->state()==NativeSession::Native&&source_supervisor->model().activated()&&!source_osd.input.empty()){
+        source_osd.signal.activate(source_osd.input);
+        const uint64_t now=now_ms();
+        if(model_service&&source_osd.signal.due_for_poll(now)){
+            bool has_signal=true;std::string label;
+            alarm(5);const bool ok=model_service->source_signal(source_osd.input,has_signal,label);alarm(0);
+            if(source_osd.signal.observe(now,ok,has_signal,label))return 1;
+        }else if(source_osd.signal.tick(now)){
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+static int cancelled() {
+    if(application->cancelled()||(session&&session->terminal()))return 1;
+#ifdef ALVIDAA_NATIVE_UI
+    if(source_osd_hold())return 0;
+#endif
+    return session&&session->state()==NativeSession::Releasing;
+}
+static void service_messages() {
+    if(!session)return;
+    static std::string line;
+    char bytes[4096];ssize_t count=read(6,bytes,sizeof bytes); // A catalog launch line is up to 24 KiB.
+    if(count==0||(count<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))session->fail("service-disconnected");
+    for(ssize_t i=0;i<count&&!session->terminal();++i){
+        if(bytes[i]=='\n'){
+            // Renderer ownership/release is local evidence, never supplied by the broker.
+#ifdef ALVIDAA_FMTV
+            if(fmtv_enabled&&line.compare(0,3,"ui-")==0){
+                if(!ui_command(line))session->fail("invalid-ui-command");
+            }else
+#endif
+            if(model_service&&line.compare(0,6,"model-")==0){
+                // At the actual invocation boundary, selection/admission is not ownership.
+                if(plex_trial&&line.compare(0,12,"model-launch")==0&&
+                   (session->generation()!=1||session->selection()!=trial_app||!application->focused()||application->cancelled())){
+                    session->fail("plex-trial-launch-owner-lost");continue;
+                }
+                if(journey_trial&&line.compare(0,12,"model-launch")==0&&
+                   (session->generation()!=journey_state.generation||session->selection()!=journey_state.target||!application->focused()||application->cancelled())){
+                    session->fail("journey-launch-owner-lost");continue;
+                }
+                alarm(5);bool ok=model_service->command(*session,line);alarm(0);
+                if(!ok){
+                    // Command name only, never fields: model-<letters and dashes> or "unknown".
+                    const size_t end=line.find(' ');std::string name=line.substr(0,end==std::string::npos?line.size():end);
+                    if(name.size()>32||name.find_first_not_of("abcdefghijklmnopqrstuvwxyz-")!=std::string::npos)name="unknown";
+                    dprintf(3,"{\"stage\":\"native-model-command-refused\",\"command\":\"%s\",\"reason\":\"%s\"}\n",name.c_str(),model_service->command_refusal());
+                    session->fail("native-model-command-failed");
+                }
+            }else if(line.compare(0,8,"release ")==0||(model_service&&line.compare(0,7,"return ")==0)||!session_command(*session,line,now_ms()))session->fail("invalid-service-message");
+            line.clear();
+        }else if(line.size()<(model_service&&line.find("model-launch ")==0?native_browser::catalog_launch_line:
+                              model_service&&(line.find("model-app-reply ")==0||line.find("model-profile-app-reply ")==0)?8352u:160u))line+=bytes[i];else session->fail("oversized-service-message");
+    }
+    if(model_service&&!model_service->drain())session->fail("native-model-unavailable");
+    session->tick(now_ms());
+}
+// Set by the session emitter on a refused app admission (nothing sent, graphics
+// still owned); handled after the service batch, outside NativeSession::admission.
+static bool native_app_refused=false;
+static void native_app_refusal() {
+    if(!native_app_refused||!session)return;
+    native_app_refused=false;
+#ifdef ALVIDAA_NATIVE_UI
+    // The finite app trial still treats a refusal as its failure.
+    if(native_ui&&!plex_trial&&!journey_trial&&session->state()==NativeSession::Drawing){alvidaa_ui_app_refused(native_ui);return;}
+    if(journey_trial)journey_fail("session-refused");
+#endif
+    session->fail("admission-denied");
+}
+static uint64_t heartbeat;
+static IDirectFBEventBuffer* input_events;
+#ifdef ALVIDAA_NATIVE_UI
+static void native_dispatch_one_hotkey(int symbol) {
+    const auto hk=native_hotkeys::lookup(symbol);
+    if(hk.kind==native_hotkeys::Kind::None)return;
+    if(dprintf(3,"{\"stage\":\"hotkey\",\"generation\":%u,\"kind\":\"%s\",\"symbol\":%d}\n",
+               session->generation(),native_hotkeys::kind_name(hk.kind),symbol)<0)stopping=1;
+    if(hk.kind==native_hotkeys::Kind::App){
+        native_gesture=ui_gate.observe_hotkey(session->generation(),now_ms());
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+        native_gesture=0;
+    }else if(hk.kind==native_hotkeys::Kind::VolumeUp||hk.kind==native_hotkeys::Kind::VolumeDown||hk.kind==native_hotkeys::Kind::Mute){
+        native_hotkey_volume=true;
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+        native_hotkey_volume=false;
+    }else{
+        alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
+    }
+}
+static void native_dispatch_hotkeys() {
+    if(!native_ui||!session||navigation_only||plex_trial||settings_trial||source_trial||journey_trial)return;
+    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->focused()||application->cancelled())return;
+    const int wake=source_pending_hotkey.exchange(0);
+    if(wake){
+        native_dispatch_one_hotkey(wake);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    int symbol=0;
+    while(application->next_hotkey(&symbol)){
+        native_dispatch_one_hotkey(symbol);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    const int cec_vol=application->take_cec_vol_delta();
+    if(cec_vol){
+        alvidaa_ui_notify(native_ui,cec_vol>1?"Mute":cec_vol>0?"Volume +":"Volume -");
+    }
+}
+#endif
+static int wait_ms(unsigned ms) {
+    char beats[64];ssize_t count=read(4,beats,sizeof(beats));
+    if(count>0){for(ssize_t i=0;i<count;++i)if(beats[i]!='H')stopping=1;heartbeat=now_ms();}
+    else if(count==0||(errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR))stopping=1;
+    uint64_t now=now_ms();if(now<heartbeat||now-heartbeat>5000)stopping=1;
+    service_messages();
+    native_app_refusal();
+#ifdef ALVIDAA_NATIVE_UI
+    native_settings_ownership();
+    settings_trial_tick();
+    source_tick();
+    source_trial_tick();
+    journey_tick();
+    static uint64_t next_inputs=0;
+    if(!stopping&&native_ui&&model_service&&session&&session->state()==NativeSession::Drawing&&now>=next_inputs){
+        next_inputs=now+1000;std::string inputs;
+        alarm(5);bool available=model_service->source_inputs(inputs);alarm(0);
+        alvidaa_ui_device_inputs(native_ui,available?inputs.c_str():nullptr);
+    }
+    if(!native_speech.empty()&&now>=native_speech_due){
+        if(!navigation_only&&!plex_trial&&!stopping&&native_ui&&model_service&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled()){
+            alarm(5);model_service->speak(native_speech);alarm(0);
+        }
+        native_speech.clear();
+    }
+#endif
+    if(input_events&&!stopping)for(unsigned i=0;i<64;++i){
+        DFBEvent event;DFBResult r=input_events->GetEvent(input_events,&event);
+        if(r==DFB_BUFFEREMPTY)break;
+        if(r!=DFB_OK){stopping=1;return -1;}
+        if(event.clazz==DFEC_INPUT&&(event.input.type==DIET_KEYPRESS||event.input.type==DIET_KEYRELEASE))application->input(&event.input);
+    }
+#ifdef ALVIDAA_NATIVE_UI
+    if(!stopping)native_dispatch_hotkeys();
+#endif
+    timespec t={time_t(ms/1000),long(ms%1000)*1000000};
+    while(nanosleep(&t,&t)&&errno==EINTR){if(stopping)return 0;}return 0;
+}
+static void presented() {
+    alarm(0);if(application->frames.fetch_add(1)==0){report("first-frame");}else report("redraw");
+#ifdef ALVIDAA_NATIVE_UI
+    if(plex_trial&&native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled()){
+        if(session->generation()==2&&alvidaa_ui_plex_trial_restored(native_ui))plex_return_frame=true;
+        if(dprintf(3,"{\"stage\":\"plex-trial-frame\",\"generation\":%u,\"status\":%s}\n",session->generation(),alvidaa_ui_status(native_ui))<0)stopping=1;
+    }
+    if(navigation_only&&native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled())
+        if(dprintf(3,"{\"stage\":\"navigation-frame\",\"generation\":%u,\"status\":%s}\n",session->generation(),alvidaa_ui_status(native_ui))<0)stopping=1;
+    if(journey_trial&&native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled())
+        if(dprintf(3,"{\"stage\":\"journey-frame\",\"generation\":%u}\n",session->generation())<0)stopping=1;
+#endif
+}
+static bool window_clean;
+static void released() { window_clean=true;if(!session)application->released(); }
+static int next_key(enum launcher_key* key,int* down) {
+#ifdef ALVIDAA_NATIVE_UI
+    if(plex_trial_finish_key(key,down))return 1;
+    if(source_trial_finish_key(key,down))return 1;
+    if(journey_finish_key(key,down))return 1;
+#endif
+    int result=application->next(key,down);
+    if(result>0&&session){
+        if(session->state()!=NativeSession::Drawing)return 0;
+#ifdef ALVIDAA_FMTV
+        if(fmtv_enabled){
+#ifdef ALVIDAA_NATIVE_UI
+            if(plex_trial)return 0; // Physical input cannot escape the finite test sequence.
+            if(source_trial)return 0; // Nor the bounded source trial.
+            if(journey_trial)return 0; // Nor the bounded journey.
+            if(!native_ui||!application->focused()||application->cancelled()){ui_gate.invalidate();return 0;}
+            native_gesture=ui_gate.observe(session->generation(),int(*key),*down,now_ms());
+            native_current_key=*down?int(*key):-1;
+            alvidaa_ui_key(native_ui,int(*key),*down);native_gesture=0;native_current_key=-1;
+            return 0;
+#endif
+            if(!fmtv_ui||!application->focused()||application->cancelled()){ui_gate.invalidate();return 0;}
+            uint64_t sequence=ui_gate.observe(session->generation(),int(*key),*down,now_ms());
+            if(sequence&&dprintf(3,"{\"stage\":\"ui-key\",\"generation\":%u,\"sequence\":%llu,\"key\":%d,\"down\":%d}\n",session->generation(),(unsigned long long)sequence,int(*key),*down)<0)stopping=1;
+            return 0;
+        }
+#endif
+        if(*key==LAUNCH_SELECT&&*down&&persistent_model.selected==0){session->select("42",now_ms());return 0;}
+    }
+    return result;
+}
+template<class T> static T graphics_symbol(void* library,const char* name) {
+    void* symbol=dlsym(library,name);Dl_info info={};
+    if(!symbol||!dladdr(symbol,&info)){report("graphics-symbol-missing");_exit(125);}
+    if(dprintf(3,"{\"stage\":\"graphics-symbol\",\"name\":\"%s\",\"provider\":\"%s\"}\n",name,info.dli_fname)<0)stopping=1;
+    return reinterpret_cast<T>(symbol);
+}
+static DFBResult create_graphics(IDirectFB** dfb) {
+    *dfb=nullptr;
+    void* library=dlopen("/mslib/libdirectfb-1.4.so.0.2.0",RTLD_NOW|RTLD_GLOBAL);
+    if(!library){report("graphics-load-failed");return DFB_FAILURE;}
+    auto version=graphics_symbol<const char*(*)(unsigned,unsigned,unsigned)>(library,"DirectFBCheckVersion");
+    auto init=graphics_symbol<DFBResult(*)(int*,char***)>(library,"DirectFBInit");
+    auto option=graphics_symbol<DFBResult(*)(const char*,const char*)>(library,"DirectFBSetOption");
+    auto create=graphics_symbol<DFBResult(*)(IDirectFB**)>(library,"DirectFBCreate");
+    if(version(1,4,2)){report("graphics-version-mismatch");return DFB_FAILURE;}
+    char label[]="alvidaa-native-replacement";char* args[]={label,nullptr};char** av=args;int ac=1;
+    DFBResult r=init(&ac,&av);report_result("directfb-init-returned",r);if(r!=DFB_OK)return r;
+    const struct {const char *name,*value;} options[]={
+        {"session","0"},{"force-slave",nullptr},{"no-init-layer",nullptr},{"no-sighandler",nullptr}
+    };
+    for(const auto& o:options){r=option(o.name,o.value);report_result(o.name,r);if(r!=DFB_OK)return r;}
+    report("directfb-create-requested");r=create(dfb);report_result("directfb-create-returned",r);
+    if(r!=DFB_OK)*dfb=nullptr;
+    return r==DFB_OK&&!*dfb?DFB_FAILURE:r;
+}
+#include "native_model_check.hpp"
+int main(int argc,char** argv) {
+    bool model_check=argc==2&&!strcmp(argv[1],"--replacement-model-check");
+    bool service_check=argc==2&&!strcmp(argv[1],"--replacement-service-check");
+    bool check=model_check||service_check||(argc==2&&!strcmp(argv[1],"--replacement-check"));
+    bool graphics_check=argc==2&&!strcmp(argv[1],"--replacement-graphics-check");
+    bool firmware_mode=argc==2&&!strcmp(argv[1],"--replacement-firmware-session");
+#ifdef ALVIDAA_FMTV
+#ifdef ALVIDAA_NATIVE_UI
+    settings_trial=argc==2&&!strcmp(argv[1],"--replacement-fmtv-settings-trial");
+    navigation_only=settings_trial||(argc==2&&!strcmp(argv[1],"--replacement-fmtv-navigation"));
+    plex_trial=argc==2&&!strcmp(argv[1],"--replacement-fmtv-plex-trial");
+    if(argc==2&&!strncmp(argv[1],"--replacement-fmtv-app-trial=",29)){
+        trial_app=argv[1]+29;
+        if(!native_browser::launch_app_id(trial_app))return 125;
+        plex_trial=true;
+    }
+    source_trial=argc==2&&!strcmp(argv[1],"--replacement-fmtv-source-trial");
+    journey_trial=argc==2&&!strcmp(argv[1],"--replacement-fmtv-journey-trial");
+#endif
+    fmtv_enabled=plex_trial||navigation_only||source_trial||journey_trial||(argc==2&&!strcmp(argv[1],"--replacement-fmtv-session"));
+    firmware_mode=firmware_mode||fmtv_enabled;
+    if(fmtv_enabled)for(int fd:{9,10}){
+        struct stat st={};int mode=fcntl(fd,F_GETFL);
+        if(fstat(fd,&st)||!S_ISDIR(st.st_mode)||(fd==9?st.st_uid!=0:(st.st_uid!=0&&st.st_uid!=311))||
+           (st.st_mode&(S_IWGRP|S_IWOTH))||mode<0||(mode&O_ACCMODE)!=O_RDONLY)return 125;
+    }
+#endif
+    bool session_mode=firmware_mode||(argc==2&&!strcmp(argv[1],"--replacement-session"));
+    if(!check&&!graphics_check&&!session_mode&&(argc!=2||strcmp(argv[1],"--replacement-trial")))return 125;
+    struct stat channel={};
+    if(fstat(3,&channel)||(!S_ISFIFO(channel.st_mode)&&!S_ISSOCK(channel.st_mode)))return 125;
+    int flags=fcntl(3,F_GETFL);if(flags<0||fcntl(3,F_SETFL,flags|O_NONBLOCK))return 125;
+    if(session_mode){
+        if(fstat(6,&channel)||(!S_ISFIFO(channel.st_mode)&&!S_ISSOCK(channel.st_mode)))return 125;
+        int service_flags=fcntl(6,F_GETFL);if(service_flags<0||fcntl(6,F_SETFL,service_flags|O_NONBLOCK))return 125;
+    }
+    pid_t parent=getppid();if(parent<=1||geteuid()!=0)return 125;
+    struct rlimit core={0,0};if(setrlimit(RLIMIT_CORE,&core))return 125;
+    // The stock launcher belongs to fusion (3010). Clearing every group makes
+    // /dev/fusion0 (root:3010, 0660) inaccessible even while stock UI is alive.
+    // The next traced failure was /dev/fb0 EACCES (root:3013, 0660).
+    // Keep these two verified device groups, not stock's administrative caps.
+    if(!check){
+        const char* devices[]={"/dev/fusion0","/dev/fb0"};
+        for(unsigned i=0;i<2;++i){struct stat device={};if(lstat(devices[i],&device)||!graphics_device_matches(i,device))return 125;}
+    }
+    // The Mali driver node is root:mali (3016, 0660); stock hisenseUI holds that group.
+    // The launcher is GPU-only: always keep group 3016 when /dev/mali0 matches. Without it
+    // eglInitialize fails (TV trial fmtv-20261201T051511Z) and the UI exits with the error.
+    gid_t groups[3]={graphics_groups[0],graphics_groups[1],3016};size_t group_count=2;
+    struct stat mali={};
+    if(!check&&!lstat("/dev/mali0",&mali)&&S_ISCHR(mali.st_mode)&&mali.st_uid==0&&
+       mali.st_gid==3016&&(mali.st_mode&0060)==0060)group_count=3;
+    if(setgroups(check?0:group_count,check?nullptr:groups)||setgid(311)||setuid(311))return 125;
+    __user_cap_header_struct cap_header={_LINUX_CAPABILITY_VERSION_3,0};
+    __user_cap_data_struct caps[2]={};
+    if(syscall(SYS_capget,&cap_header,caps)||caps[0].effective||caps[1].effective)return 125;
+    if(!check)report("uid311-graphics-groups-no-effective-capabilities");
+    if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))return 125;
+    if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":"hisenseUI",0,0,0))return 125;
+    if(!alvidaa_loader_prepare_client())return 125;
+    struct sigaction sa={};sigemptyset(&sa.sa_mask);sa.sa_handler=deadline;
+    if(sigaction(SIGALRM,&sa,nullptr))return 125;
+    alarm(15);
+    sa.sa_handler=stop_signal;if(sigaction(SIGTERM,&sa,nullptr)||sigaction(SIGINT,&sa,nullptr))return 125;
+    std::string plex_profile;
+    if(firmware_mode||service_check){plex_profile=native_plex_profile(7);close(7);}
+    if(firmware_mode&&!fstat(8,&channel)&&(S_ISFIFO(channel.st_mode)||S_ISSOCK(channel.st_mode))){
+        int route_flags=fcntl(8,F_GETFL);
+        capture_routes=route_flags>=0&&fcntl(8,F_SETFL,route_flags|O_NONBLOCK)==0;
+    }
+    if(firmware_mode&&!capture_routes)return 125;
+    boost::shared_ptr<TrialApplication> concrete(new TrialApplication);
+    boost::shared_ptr<AppInterface> app=concrete;application=concrete.get();
+    for(const char* lib:{"/usr/local/lib/libframe.so","/usr/local/lib/libcsp-lmq-r2tcp.so","/usr/local/lib/libapp-manager-client.so"})
+        if(!dlopen(lib,RTLD_NOW|RTLD_GLOBAL)){report("load-failed");_exit(125);}
+    load_symbol<void(*)()>("cspOsalInitOnce")();load_symbol<void(*)()>("cspOsalInitThread")();load_symbol<void(*)()>("cspDebugInit")();
+    alignas(8) unsigned char proxy[0x1078]={},process[8]={};
+    const std::string host("127.0.0.1"),port("12321"),name("launcher");
+    load_symbol<void(*)(void*,const std::string&,const std::string&,bool)>("_ZN3lmq2r23tcp5ProxyC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESA_b")(proxy,host,port,false);
+    if(load_symbol<int(*)(void*)>("_ZN3lmq2r23tcp5Proxy10initializeEv")(proxy))_exit(126);
+    void* server=load_symbol<void*(*)(void*)>("_ZN3lmq2r23tcp5Proxy9getServerEv")(proxy);if(!server)_exit(126);
+    load_symbol<void(*)(void*)>("_ZN5frame7Process11getInstanceEv")(process);
+    load_symbol<void(*)(void*,void*)>("_ZN5frame7Process12setLmqServerEP17_lmqServer_struct")(process,server);
+    load_symbol<void(*)(void*)>("_ZN5frame7Process5spawnEv")(process);
+    load_symbol<void(*)()>("_ZN2hs9apmclient14ApmClientProxy21CreateAppManagerProxyEv")();
+    void* client=load_symbol<void*(*)()>("_ZN2hs9apmclient16AppManagerClient11getInstanceEv")();if(!client)_exit(126);
+    report("replacement-ready");
+    if(model_check){bool ok=native_model_check(server,&stopping);report_result("model-check-complete",ok?0:-1);_exit(ok?0:126);}
+    if(service_check){
+        bool ok=false;
+        { NativeModelService service(server,plex_profile);ok=service.healthy()&&service.snapshot(0)&&service.drain(); }
+        report_result("service-check-complete",ok?0:-1);_exit(ok?0:126);
+    }
+    if(check)_exit(app->getName()=="launcher"&&app.use_count()==2?0:126);
+    if(graphics_check){
+        // Connection only: no registration, focus request, window or input buffer.
+        phase=GRAPHICS;IDirectFB* dfb=nullptr;DFBResult r=create_graphics(&dfb);
+        if(dfb){DFBResult released=dfb->Release(dfb);report_result("graphics-check-release",released);if(released!=DFB_OK)r=released;}
+        report_result("graphics-check-complete",r);_exit(r==DFB_OK?0:126);
+    }
+    // A pinning controller grants ownership only after the stock owner is gone.
+    if(fstat(4,&channel)||(!S_ISFIFO(channel.st_mode)&&!S_ISSOCK(channel.st_mode)))_exit(125);
+    pollfd permission={4,POLLIN,0};char grant[13]={};
+    size_t received=0;uint64_t grant_start=now_ms();
+    while(received<13&&now_ms()-grant_start<3000){
+        if(poll(&permission,1,100)>0){ssize_t n=read(4,grant+received,13-received);if(n<=0)_exit(125);received+=size_t(n);}
+    }
+    if(received!=13||memcmp(grant,"OWN_LAUNCHER\n",13))_exit(125);
+    flags=fcntl(4,F_GETFL);if(flags<0||fcntl(4,F_SETFL,flags|O_NONBLOCK))_exit(125);
+    heartbeat=now_ms();
+    auto registration=load_symbol<int(*)(void*,const std::string&,boost::shared_ptr<AppInterface>&)>("_ZN2hs9apmclient16AppManagerClient20registerAppWithProxyERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERN5boost10shared_ptrINS_10appmanager12AppInterfaceEEE");
+    phase=REGISTERING;report("registration-requested");
+    int registered=registration(client,name,app);report_result("registration-returned",registered);
+    if(registered){report("registration-failed");_exit(126);}
+    phase=REQUESTING_FOCUS;report("focus-requested");
+    int focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(client,name);
+    report_result("focus-request-returned",focus);
+    if(!application->accept_launcher_focus(focus))stopping=1;
+    else report("launcher-focus-request-accepted");
+    const auto browser_profiles=native_browser::production_profiles();
+    NativeSession native_session([](const char* action,unsigned generation,const char* detail){
+        if(dprintf(3,"{\"stage\":\"session\",\"action\":\"%s\",\"generation\":%u,\"detail\":\"%s\"}\n",action,generation,detail)<0)stopping=1;
+        if(!strcmp(action,"refused"))native_app_refused=true;
+#ifdef ALVIDAA_NATIVE_UI
+        // Source lifecycle events only; phase/display/failure stay on the shared path.
+        if(source_supervisor)source_supervisor->event(action,generation,detail);
+#endif
+    },15000,[&browser_profiles](const std::string& route){
+#ifdef ALVIDAA_NATIVE_UI
+        // Source routes exist only with the installed source supervisor.
+        if(source_supervisor&&!native_source::source_id(route).empty())return true;
+#endif
+        return browser_profiles.allows(route)||native_browser::launch_app_id(route);
+    });
+    std::unique_ptr<NativeModelService> service_owner;
+    if(firmware_mode){
+        service_owner.reset(new NativeModelService(server,plex_profile,browser_profiles));model_service=service_owner.get();
+        publish_callback_model(model_service);
+        if(plex_trial)model_service->restrict_trial_launch([](){
+            unsigned long long availableKiB=0;char row[160];
+            FILE* memory=fopen("/proc/meminfo","r");if(!memory)return false;
+            while(fgets(row,sizeof row,memory))if(sscanf(row,"MemAvailable: %llu kB",&availableKiB)==1)break;
+            const bool read_ok=!ferror(memory);fclose(memory);
+            return read_ok&&availableKiB>=196608&&session&&session->state()==NativeSession::Launching&&
+                session->generation()==1&&session->selection()==trial_app&&application->focused()&&!application->cancelled();
+        });
+        // The journey's equivalent of the app trial pin: the current step's app at
+        // that step's generation, and the same memory floor.
+        if(journey_trial)model_service->restrict_trial_launch([](){
+            unsigned long long availableKiB=0;char row[160];
+            FILE* memory=fopen("/proc/meminfo","r");if(!memory)return false;
+            while(fgets(row,sizeof row,memory))if(sscanf(row,"MemAvailable: %llu kB",&availableKiB)==1)break;
+            const bool read_ok=!ferror(memory);fclose(memory);
+            return read_ok&&availableKiB>=196608&&session&&session->state()==NativeSession::Launching&&!journey_state.failed&&
+                session->generation()==journey_state.generation&&session->selection()==journey_state.target&&application->focused()&&!application->cancelled();
+        });
+        auto send_message=load_symbol<int(*)(void*,const std::string&,const std::string&,const std::string&)>("_ZN2hs9apmclient16AppManagerClient21notifyApmEventMessageERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_S9_");
+        model_service->set_app_reply([client,send_message](const std::string& value){return send_message(client,"launcher","browser",value);});
+        model_service->set_exit_profile([](unsigned generation,const std::string& last,const std::string& input){capture_route("exit-profile",last,input,std::to_string(generation));});
+        if(!model_service->healthy())stopping=1;
+        else {
+            std::string last,input;if(model_service->source_profile(last,input))capture_route("source-profile",last,input);
+            auto get_status=load_symbol<int(*)(void*,const std::string&,const std::string&,std::string&)>("_ZN2hs9apmclient16AppManagerClient12getAppStatusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES9_RS7_");
+            model_service->set_idle_apps([client,name,get_status](){
+                bool idle=true;
+                for(const char* target:{"browser","AirPlayBridge"}){
+                    std::string value;int status=get_status(client,name,std::string(target),value);
+                    capture_route("app-status",target,value,std::to_string(status));
+                    // "failed" is also not running: the TV reported browser/failed in
+                    // owner session fmtv-20261118T093824Z and refused every app.
+                    idle=idle&&status==0&&(value=="stopped"||value=="failed");
+                }
+                return idle&&!stopping;
+            });
+            for(const char* target:{"42","browser","AirPlayBridge","AirPlayDaemon"}){
+                std::string value;alarm(5);int status=get_status(client,name,std::string(target),value);alarm(15);
+                capture_route("app-status",target,value,std::to_string(status));
+            }
+        }
+    }
+    if(session_mode){session=&native_session;session->start(!stopping);}
+#ifdef ALVIDAA_NATIVE_UI
+    // Parent-only qualification seam. Owner decision (stock VIDAA bar): the nine
+    // legacy scalars are written with the stock numeric setter; success is send
+    // status 0 plus a later getter returning the requested value. Persistent,
+    // PIN, network, Bluetooth, tuning and source workflows stay refused.
+    native_settings::RpcQualification settings_qualification;
+    settings_qualification.serializedWorkerReads=true;
+    settings_qualification.legacyScalarObservedWrites=true;
+    settings_qualification.pictureSoundScalarObservedWrites=true;
+    std::unique_ptr<NativeSettingsRpc> settings_rpc;
+    std::unique_ptr<SettingsAdapter> settings_owner;
+    if((!navigation_only||settings_trial)&&!plex_trial&&model_service&&settings_qualification.serializedWorkerReads){
+        settings_rpc.reset(new NativeSettingsRpc(*model_service));
+        settings_owner.reset(new SettingsAdapter(*settings_rpc,settings_qualification));
+        native_settings_adapter=settings_owner.get();
+    }
+    // Source authority (native_source::switching_enabled): production session and
+    // the bounded source trial only. One borrowed transport on the shared root.
+    std::unique_ptr<native_source::Rpc> source_rpc_owner;
+    std::unique_ptr<native_source::Model> source_model;
+    std::unique_ptr<SourceSupervisor> source_owner;
+    if(native_source::switching_enabled&&fmtv_enabled&&!navigation_only&&!plex_trial&&model_service&&session){
+        source_rpc_owner.reset(new native_source::Rpc(*model_service,[](std::string& evidence){
+            // Memory floor (the existing app floor), not a vendor resource grant.
+            unsigned long long availableKiB=0;char row[160];
+            FILE* memory=fopen("/proc/meminfo","r");if(!memory)return false;
+            while(fgets(row,sizeof row,memory))if(sscanf(row,"MemAvailable: %llu kB",&availableKiB)==1)break;
+            const bool read_ok=!ferror(memory);fclose(memory);
+            if(!read_ok||availableKiB<196608)return false;
+            evidence="memory-floor-196608KiB";return true;
+        }));
+        source_model.reset(new native_source::Model(*source_rpc_owner));
+        source_owner.reset(new SourceSupervisor(*session,*source_model,now_ms,[]()->uint64_t{
+            timespec wall={};if(clock_gettime(CLOCK_REALTIME,&wall))return 0;
+            return uint64_t(wall.tv_sec)*1000+uint64_t(wall.tv_nsec)/1000000;
+        },[](unsigned generation,const std::string& selection,const native_source::Snapshot&){
+            // Final, nonblocking owner check after every blocking read.
+            return session&&session->state()==NativeSession::Launching&&session->generation()==generation&&
+                session->selection()==selection&&application->focused()&&!application->cancelled()&&!stopping;
+        }));
+        source_rpc=source_rpc_owner.get();source_supervisor=source_owner.get();
+        report_result("source-authority",source_rpc->healthy()?0:-1);
+    }
+    if(source_trial&&!source_supervisor){report("source-trial-authority-absent");stopping=1;}
+    if(journey_trial&&!source_supervisor){report("journey-trial-authority-absent");stopping=1;}
+#endif
+    DFBResult result=DFB_FAILURE;
+    do {
+        phase=GRAPHICS;report("graphics-starting");alarm(15);window_clean=false;
+        IDirectFB* dfb=nullptr;
+        if(!cancelled()) {
+            result=create_graphics(&dfb);
+            if(result==DFB_OK){result=dfb->CreateInputEventBuffer(dfb,DICAPS_KEYS,DFB_TRUE,&input_events);if(result!=DFB_OK)input_events=nullptr;}
+            if(result==DFB_OK&&input_events&&application->begin()) {
+                const launcher_clock clock={now_ms,cancelled,wait_ms,presented,released};
+                report("renderer-entered");launcher_unfocus(&persistent_model);
+#ifdef ALVIDAA_FMTV
+                if(fmtv_enabled){
+#ifdef ALVIDAA_NATIVE_UI
+                    if(!native_ui){
+                        native_ui=plex_trial?alvidaa_ui_open_app_trial(9,10,native_action,nullptr,trial_app.c_str()):journey_trial?alvidaa_ui_open_journey_trial(9,10,native_action,nullptr):settings_trial?alvidaa_ui_open_settings_trial(9,10):navigation_only?alvidaa_ui_open_navigation(9,10):alvidaa_ui_open(9,10,native_action,nullptr);
+                        if(native_ui&&native_settings_adapter&&!alvidaa_ui_set_native_settings_adapter(native_ui,native_settings_adapter->callbacks(native_settings_physical,nullptr))){report("settings-adapter-install-refused");_exit(126);}
+                    }
+                    native_settings_ownership();
+                    alvidaa_ui_set_announce(native_ui,native_announce);
+                    alvidaa_ui_set_settings_reader(native_ui,native_read_setting);
+                    alvidaa_ui_resume(native_ui);
+                    if(native_ui){
+                        launcher_presentation guarded=*alvidaa_ui_presentation(native_ui);
+                        guarded.prepare_release=native_prepare_release;
+                        source_osd_launcher=guarded;source_osd=SourceOsd();
+                        guarded.draw=source_osd_draw;guarded.poll=source_osd_poll;guarded.transparent=source_osd_transparent;guarded.call_failed=source_osd_call_failed;
+                        result=launcher_run_owned_ui(dfb,1,0,&clock,next_key,&guarded);
+                    }else result=DFB_FAILURE;
+                    // window.c already enforced the pre-teardown barrier. A
+                    // refusal here is forced loss, not a graceful release.
+                    if(!alvidaa_ui_suspend(native_ui)){window_clean=false;result=DFB_FAILURE;report("settings-retained-after-forced-loss");}
+#else
+                    fmtv_ui=fmtv_present_open_at(9,10);
+                    result=fmtv_ui?launcher_run_owned_ui(dfb,1,0,&clock,next_key,fmtv_present_ui(fmtv_ui)):DFB_FAILURE;
+                    fmtv_present_close(fmtv_ui);fmtv_ui=nullptr;
+#endif
+                    ui_gate.invalidate();
+                    source_pending_hotkey=0;source_wake_symbol=0;source_home_held=false;
+                }else
+#endif
+                result=launcher_run_owned_model(dfb,1,0,&clock,next_key,&persistent_model);
+                report_result("renderer-returned",result);
+            }else if(result==DFB_OK)result=DFB_FAILURE;
+        }
+        alarm(5);
+        if(input_events&&input_events->Release(input_events)!=DFB_OK)result=DFB_FAILURE;
+        input_events=nullptr;
+        if(dfb&&dfb->Release(dfb)!=DFB_OK)result=DFB_FAILURE;
+        if(!session)break;
+        // A signal/focus loss racing graceful settlement must not acknowledge
+        // graphics release or be converted into the ordinary Drawing stop path.
+#ifdef ALVIDAA_NATIVE_UI
+        if(plex_trial&&plex_finish_requested&&(!plex_finish_delivered||!application->focused()||application->cancelled()))result=DFB_FAILURE;
+        if(journey_trial&&journey_state.finish_requested&&(!journey_state.finish_delivered||!application->focused()||application->cancelled()))result=DFB_FAILURE;
+#endif
+        bool clean=window_clean&&result==DFB_OK;
+        if(clean)application->released();else application->finish();
+        if(stopping)session->cancel();else session->released(session->generation(),clean,now_ms());
+        alarm(0);
+        // Native app owns the screen indefinitely. Focus/resource callbacks are
+        // not return intents and cannot independently recreate the launcher.
+        while(!stopping&&!session->terminal()&&session->state()!=NativeSession::Drawing)wait_ms(20);
+        if(stopping)session->cancel();
+        if(session->terminal()){if(session->state()==NativeSession::Blocked)result=DFB_FAILURE;break;}
+        if(!application->resume_owned()){session->fail("resume-refused");result=DFB_FAILURE;break;}
+        phase=REQUESTING_FOCUS;alarm(15);
+        focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(client,name);
+        if(!application->accept_launcher_focus(focus)){result=DFB_FAILURE;break;}
+    } while(session&&!stopping);
+#ifdef ALVIDAA_NATIVE_UI
+    if(!native_settings_ownership(true)||!alvidaa_ui_close(native_ui)){
+        // Retain UI, adapter and model root. Forced process exit is NOT rollback;
+        // persistent workflows remain disabled without supervisor recovery.
+        report("settings-close-refused-forced-exit");_exit(126);
+    }
+    native_ui=nullptr;native_settings_adapter=nullptr;
+    settings_owner.reset();settings_rpc.reset();
+    source_home_armed=false;source_supervisor=nullptr;source_rpc=nullptr;
+    source_owner.reset();source_model.reset();source_rpc_owner.reset();
+#endif
+    application->finish();phase=UNREGISTERING;report("shutdown-starting");alarm(5);
+    publish_callback_model(nullptr);
+    model_service=nullptr;service_owner.reset();
+    report("unregister-requested");
+    int unregistered=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient13unRegisterAppERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(client,name);
+    report_result("unregister-returned",unregistered);
+    if(unregistered){report("unregister-failed");result=DFB_FAILURE;}
+#ifdef ALVIDAA_NATIVE_UI
+    if(plex_trial&&(!plex_finish_requested||!plex_finish_delivered||stopping))result=DFB_FAILURE;
+    if(source_trial&&(!source_trial_state.completed||!source_trial_state.finish_delivered||stopping))result=DFB_FAILURE;
+    if(journey_trial&&(journey_state.failed||!journey_state.finish_requested||!journey_state.finish_delivered||stopping))result=DFB_FAILURE;
+#endif
+    report("replacement-exit");_exit(result==DFB_OK?0:126);
+}
+#endif

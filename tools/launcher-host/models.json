@@ -1,0 +1,87 @@
+{
+  "schema": 1,
+  "note": "Per-build facts the installer needs. A model profile is only useful once its stock bundle has been pinned and its switch script has run a dry gate on real hardware.",
+  "models": {
+    "50a51huv": {
+      "name": "50A51HUV / 09.01O.P0813",
+      "app": "/APPS/channelA/operation-ui/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa/native-home",
+      "switch": "switch-home-50a51huv.sh",
+      "local_stock": "firmware/50a51huv/operationui/apps/launcher/js/app.js",
+      "stock_md5": "2f175841081b9c20efd03c0c38b5b839",
+      "stock_sha256": "dc9836fed00d02a2b7399fd3b3daeba1f7d324a47431ccfa1a551ac5487ac01e",
+      "engine": "hisenseUI",
+      "owner": "305:305",
+      "mode": "0755",
+      "supervisor": "APM restores on crash only; restart goes through secure_exec"
+    },
+    "75u8qtuk": {
+      "name": "75U8QTUK / V0000.09.60I.Q0813",
+      "app": "/APPS/pkgs/tv.vidaa.app.operationui/CHA/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa",
+      "switch": "switch-home-75u8qtuk.sh",
+      "local_stock": "firmware/75u8qtuk/operationui/apps/launcher/js/app.js",
+      "stock_md5": "46bdee5a72955cda19fd361bf2954f80",
+      "stock_sha256": "380d337ecbfa08487768b18cb8342630db1c2880c6e6c14811e6f7d1c72f2c8f",
+      "engine": "SystemUI",
+      "owner": "305:909",
+      "mode": "0640",
+      "supervisor": "no APM respawn; the switch script launches explicitly"
+    },
+    "50u7dse": {
+      "name": "50U7DSE / V0000.09.62N.Q0923",
+      "app": "/APPS/pkgs/tv.vidaa.app.operationui/CHA/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa",
+      "switch": "switch-home-50u7dse.sh",
+      "local_stock": "firmware/50u7dse/operationui/apps/launcher/js/app.js",
+      "stock_md5": "8b1c61935b182beb9f476ee9d00e54f5",
+      "stock_sha256": "fbffe7293c5d4f118ab5c359da3769b891754cb96d83f6d6dc548791a8920f5e",
+      "engine": "SystemUI",
+      "owner": "305:909",
+      "mode": "0640",
+      "supervisor": "no APM respawn; the switch script launches explicitly"
+    },
+    "75u7kq": {
+      "name": "75U7KQ / V0000.09.09O.P0930",
+      "app": "/APPS/pkgs/tv.vidaa.app.operationui/CHB/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa",
+      "switch": "switch-home-75u7kq.sh",
+      "local_stock": "firmware/75u7kq/operationui/apps/launcher/js/app.js",
+      "stock_md5": "8131f9a4ac93a001c27bbdf6c6e7b395",
+      "stock_sha256": "f7c90623fc8e7d3701509736c2869c9c59d6cd8942f17095425db40eb698bce9",
+      "engine": "SystemUI",
+      "owner": "305:909",
+      "mode": "0640",
+      "channel": "CHB (operation-ui; MTK9618 U09.09)",
+      "supervisor": "no APM respawn; the switch script launches explicitly"
+    },
+    "65a67gevs": {
+      "name": "65A67GEVS / V0000.09.09O.P0930",
+      "app": "/APPS/pkgs/tv.vidaa.app.operationui/CHB/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa",
+      "switch": "switch-home-75u7kq.sh",
+      "local_stock": "firmware/65a67gevs/operationui/apps/launcher/js/app.js",
+      "stock_md5": "8131f9a4ac93a001c27bbdf6c6e7b395",
+      "stock_sha256": "f7c90623fc8e7d3701509736c2869c9c59d6cd8942f17095425db40eb698bce9",
+      "engine": "SystemUI",
+      "owner": "305:909",
+      "mode": "0640",
+      "channel": "CHB (operation-ui; MTK9618 U09.09)",
+      "supervisor": "no APM respawn; the switch script launches explicitly"
+    },
+    "65a85qevs": {
+      "name": "65A85QEVS / V0000.09.60A.Q0602",
+      "app": "/APPS/pkgs/tv.vidaa.app.operationui/CHB/apps/launcher/js/app.js",
+      "state": "/var/local/alvidaa",
+      "switch": "switch-home-65a85qevs.sh",
+      "local_stock": "firmware/65a85qevs/operationui/apps/launcher/js/app.js",
+      "stock_md5": "45626039103fb60060618545dba6f0f5",
+      "stock_sha256": "5c9e0aeaa2eb5653cc8fda0fab7690ed0bacefd2f3801c8f61be9e99c41720d3",
+      "engine": "SystemUI",
+      "owner": "305:909",
+      "mode": "0640",
+      "channel": "CHB (current -> CHB; no CHA on this build; same uid/gid/cache layout as 50u7dse)",
+      "supervisor": "no APM respawn; the switch script launches explicitly; root lane is tvsh (:8008 node rshell), not SSH"
+    }
+  }
+}

@@ -11,20 +11,44 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 09.01O.P0813 (50A51HUV, US/CAN) | MTK9602 | open | open | n-a | armed | achieved | [@carteakey](https://github.com/carteakey) |
 | 09.60X.Q0609 (2026-06) (55S7NEVS (MT9618 unit; S7N board family — same build covers 55U75LEVS / 65S7NAVS / 75S7NAVS), EU) | MTK9618 | untested | untested | untested | untested | achieved | [u/possibly_matt](https://reddit.com/user/possibly_matt) |
-| 09.60V.Q0612 (2026-07 EU_A) (55A60LEVS, EU_A) | MTK9603 | closed | gated | working | armed | blocked-at-fileWrite | [u/Affectionate-End-601](https://reddit.com/user/Affectionate-End-601) |
+| 09.60V.Q0612 (2026-07 EU_A) (55A60LEVS, EU_A) | MTK9603 | closed | gated | working | armed | blocked | [u/Affectionate-End-601](https://reddit.com/user/Affectionate-End-601) |
 | 09.60V.Q0612 (2026-07) (43A60LEVS, EU) | MTK9603 | untested | untested | untested | untested | untested | [u/Wing-Tsit-Chong](https://reddit.com/user/Wing-Tsit-Chong) |
 | 09.60V.Q0612 (build date unconfirmed) (?, ?) | MTK9603 | closed | untested | untested | untested | untested | [u/____dls](https://reddit.com/user/____dls) |
-| V0000.06.29X.P0813 (AU) (65U8HAU (65E83GAVT, serial type 65U8H / intl 65U8HQ), AU (EM_C / AUS, SSDP region 0)) | MTK9900 (aarch64) | gated on 65U8HAU (/file/fileRead of ../etc/shells and ../proc/version returns empty body from LAN HTTP origin; earlier 65U7H community report claimed open without public source) | gated (/file/fileWrite returns empty body from LAN HTTP origin; 4 mode bases 0..3) | working on /file/* and /hiSecurity/* (empty body from LAN HTTP origin; /tvapi/* ungated, deviceCode unmasked) | gated (/file/fileRead of ../APPS/euladpp/* returns empty body from LAN HTTP origin) | blocked-at-origin-gate (/file/* and /hiSecurity/* return empty body from LAN HTTP origins; TCP 2222/2323/8008 closed) | [@MewX](https://github.com/MewX) |
-| V0000.06.29X.P0813 (IN) (65U7H (board 65A65GAVT), India (EM_C, countryID IND)) | MTK9900 (aarch64) | working (WebSDK file bridge, ../ traversal, origin-gated to vidaahub.com) | working (same WebSDK route) | untested | untested | not achieved (no exec door found; WIP) | [u/pavanjadhaw](https://reddit.com/user/pavanjadhaw) |
-| V0100.01.00A.N0410 (HE40E5600FFWTS, ? (EU, German-language docs)) | MT53xx / MT5863 class (armv7 Cortex-A53) | open (browser runs as ROOT uid 0, full CapEff, single-process, no seccomp) | open (File.write text-only EINVAL for binary; binaries via File.download/curl) | n-a | n-a (generation lacks the package) | achieved (root + key-only SSH; boot persistence owner-verified across multiple reboots, 2026-11-04) | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
-| V0000.09.60I.Q0813 (100U7Q (100U70QEVS), EU_A) | MT9655 (32-bit ARM userland) | untested | untested | untested | untested | achieved (SSH and PTY verified; manual re-trigger after reboot) | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
-| V0000.09.60W.Q0624 (75UR9S, EU (Czech Republic)) | MT9655 (32-bit ARM userland) | untested | untested | untested | untested | achieved (root + key-only SSH on 8008 verified 2026-11-04; boot persistence verified 2026-11-06 — re_sshd serviceList autostart re-arms dropbear at every cold boot) | [@EvzenP](https://github.com/EvzenP) |
-| 09.60W.Q0612 (EU_A) (43E7DS (43Q60SEVS_02, serial type 43E7SE), EU_A (DEU)) | MTK9603 | closed | gated | working (websdk self-install blocked); the FaaS fetcher write route is not gated | untested | achieved (13 postinst runs as uid 0; no Dropbear on this build — boot persistence via the vendor service manager) | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab) |
-| V0000.09.61B.Q0721 (50A6Q (50A60QXVT), UAE / intl (SSDP region 4)) | NT72690 (Novatek; aarch64 kernel, armhf ELF32 userland) | closed (validator string, not errno) | gated (direct fileWrite 503; ungated fetcher fetchFile works) | working (bypassed in-process: ISC origintype=service skips the check) | blocked (root-owned archive) | achieved (boot-persistent PFM/eval chain uid=0 + key-only SSH on 2222 verified 2026-11-06; self-healing re-plant loops) | [@aadnaane](https://github.com/aadnaane) |
-| V0000.09.09O.P1015 (55A7KAU (internal 55U66GAVT), AU (AUS; GetCountryCode AUS, SSDP region 6)) | MTK9602 | working | untested | untested | untested | achieved + boot-persistent (2026-11-06; re_sshd serviceList autostart, offline re-arm; see 02-root-ssh.md) | @owner (this session) |
-| V0000.09.60I.Q0813 (UK) (75U8QTUK, UK (GBR; internal region EU_A)) | MTK9655 (aarch64 kernel; 32-bit ARM userland confirmed on-device: phoenix worker process.arch=arm, 2026-11-06) | open with array path (hiutils.fileRead path:['../proc/uptime'] -> ret:true, 2026-11-06, findings/05); bare-string paths rejected 'invalid path' | open via FaaS fetcher (basic/fetcher fetchFile ret:true 'download finished'; markers written to /APPS and /APPS/pkgs/tv.vidaa.jsservice.basic/CHA/, 2026-11-06, findings/05) | untested | untested | ACHIEVED 2026-11-06 (owner-authorized): the 100U7Q chain was armed; the IPK postinst ran as uid 0 with CapEff 000001ffffffffff, and `ssh -p 8008 root@<tv-ip>` (dedicated ed25519 key in server/keys/, gitignored) gives uid 0 + PTY. No boot persistence: a real reboot closed 8008, and re-sending superwatch 83+82 restored uid-0 SSH without re-downloading (same host key, new daemon; findings/08). Rolling back is documented in findings/07. | [@kingpandacc](https://github.com/kingpandacc) |
+| V0000.06.29X.P0813 (AU) (65U8HAU (65E83GAVT, serial type 65U8H / intl 65U8HQ), AU (EM_C / AUS, SSDP region 0)) | MTK9900 (aarch64) | gated | gated | working | gated | blocked | [@MewX](https://github.com/MewX) |
+| V0000.06.29X.P0813 (IN) (65U7H (board 65A65GAVT), India (EM_C, countryID IND)) | MTK9900 (aarch64) | working | working | untested | untested | blocked | [u/pavanjadhaw](https://reddit.com/user/pavanjadhaw) |
+| V0100.01.00A.N0410 (HE40E5600FFWTS, ? (EU, German-language docs)) | MT53xx / MT5863 class (armv7 Cortex-A53) | open | open | n-a | n-a | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
+| V0000.09.60I.Q0813 (100U7Q (100U70QEVS), EU_A) | MT9655 (32-bit ARM userland) | untested | untested | untested | untested | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
+| V0000.09.60W.Q0624 (75UR9S, EU (Czech Republic)) | MT9655 (32-bit ARM userland) | untested | untested | untested | untested | achieved | [@EvzenP](https://github.com/EvzenP) |
+| 09.60W.Q0612 (EU_A) (43E7DS (43Q60SEVS_02, serial type 43E7SE), EU_A (DEU)) | MTK9603 | closed | gated | working | untested | achieved | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab) |
+| V0000.09.61B.Q0721 (50A6Q (50A60QXVT), UAE / intl (SSDP region 4)) | NT72690 (Novatek; aarch64 kernel, armhf ELF32 userland) | closed | gated | working | blocked | achieved | [@aadnaane](https://github.com/aadnaane) |
+| V0000.09.09O.P1015 (55A7KAU (internal 55U66GAVT), AU (AUS; GetCountryCode AUS, SSDP region 6)) | MTK9602 | working | untested | untested | untested | achieved | [@JacksonDCollins](https://github.com/JacksonDCollins) |
+| V0000.09.60I.Q0813 (UK) (75U8QTUK, UK (GBR; internal region EU_A)) | MTK9655 (aarch64 kernel; 32-bit ARM userland confirmed on-device: phoenix worker process.arch=arm, 2026-11-06) | open | open | untested | untested | achieved | [@kingpandacc](https://github.com/kingpandacc) |
 | V0000.09.60A.Q0707 (43A5LE (internal 43A60LEVS_0002), EU_A (ITA)) | MTK9603 | untested | gated | working | untested | untested | [@antmagl](https://github.com/antmagl) |
-| V0010.09.09A.P0930 (43A5FE, EU) | MTK9602 | open | open | closed | untested | achieved | @community |
+| V0010.09.09A.P0930 (43A5FE, EU) | MTK9602 | open | open | closed | untested | achieved | [@gitgost-sa2](https://github.com/gitgost-sa2) |
+| V0000.09.09D.P1001 (UK) (55E7QTUK (internal 55E70QEVS_0002, serial type 55E7QE), UK (GBR; bridge region EU_A; SSDP blob region=0)) | MTK9603 | open | open | untested | n-a | achieved | [@damiennnnn](https://github.com/damiennnnn) |
+| V0000.09.01O.P0814 (32A35HUV, CAN) | MTK9602 | open | open | untested | untested | achieved | [@EmoFa](https://github.com/EmoFa) |
+| V0000.06.12X.N1212 (50A7HAU (internal 50A6GA), AU (Australia)) | MTK9602 | untested | untested | untested | untested | untested | [@gonzule](https://github.com/gonzule) |
+| V0000.09.61B.Q0704 (55E75LEVS, EU_A (BIH)) | MTK9618 (mt5879; aarch64 kernel, armhf userland) | open | open | untested | untested | achieved | [@mustafaGlobal](https://github.com/mustafaGlobal) |
+| V0000.09.62C.Q0924 (55U61KEVS; 75E86GAVS (retail 75U8KQTUK); 75E7KQ Pro; 65U6KE, EU_A (DEU); EU_A (HUN); AT/EU) | MTK9618 (aarch64 kernel, armhf userland) | open | open | untested | untested | achieved | [@miramaki](https://github.com/miramaki), [@jaypaulb](https://github.com/jaypaulb), [@JustSchwendi](https://github.com/JustSchwendi), [@phaltmea](https://github.com/phaltmea) |
+| V0000.09.09C.P0930 (43A6K (internal 43A53FEVS_0011), EU_A (SSDP region 0)) | MTK9602 (DevKit platform MTK9602_EU_A; armv7l) | open | open | untested | untested | achieved | [@Hlushok](https://github.com/Hlushok) |
+| V0000.09.09H.P0930 (65C350LE (Toshiba-branded), ?) | ? | untested | untested | untested | untested | untested | [@VaheSaroyan](https://github.com/VaheSaroyan) |
+| V0000.09.62N.Q0923 (50U7DSE (internal 50U73SEVS_01, serial type 50U7SE), EU_A (DEU)) | MTK9618 (mt16587/mt5879; aarch64 kernel, armhf userland) | open | gated | working | untested | achieved | [@roelven](https://github.com/roelven) |
+| V0000.06.10S.N1222 (VS1165UD1_0400 (Toshiba/Vestel; retail model unconfirmed), EU_A (DevKit platform MT9602_EU_A; country unconfirmed)) | MTK9602 (MT9602_EU_A; armv7l) | closed | untested | untested | untested | untested | [@PureBreadBagel](https://github.com/PureBreadBagel) |
+| V0000.09.60A.Q0602 (65A85QEVS, EU_A (Czech Republic)) | MTK9618 (aarch64 kernel, 32-bit ARM userland) | open | closed | gated | untested | achieved | [@LastThylacine](https://github.com/LastThylacine) |
+| V0000.09.60A.Q0707 (55U67LEVS) (55U67LEVS (55U6LE series), EU_A) | MTK9603 | open | untested | untested | untested | achieved | [unit owner](https://github.com/carteakey/alvidaa) |
+| V0000.09.09O.P0930 (75U7KQ; 65E86GEVS; 65A67GEVS (75U63KAVS / 65E8GE / 65A67GEVS_0002), EU_A (CZE); EM_B (65E86GEVS); EU_A (DEU) (65A67GEVS)) | MTK9618 (mt5879; aarch64 kernel, armhf userland) | open | open | n-a | untested | achieved | [@noctonca](https://github.com/noctonca), [@aleskxyz](https://github.com/aleskxyz), [@FloGerber](https://github.com/FloGerber) |
+| V0000.09.60A.Q0707 (65A70LAVT) (65A70LAVT (serial type 65A7NA), AU (EM_C, countryID AUS)) | MTK9603 (MT5896) | open | gated | working | untested | achieved | [u/sl3yr84](https://reddit.com/user/sl3yr84) |
+| V0000.09.60A.Q0602 (55U65QEVS) (55U65QEVS (retail 55U7QTUK; serial type 55U6QE), EU_A (Great Britain)) | MTK9618 (aarch64 kernel 5.4.302, 32-bit ARM userland; mt5879) | open | closed | gated | untested | achieved | [@gwerneckp](https://github.com/gwerneckp) |
+| 09.61B.Q0704 (65U7NQTUK, UK) | unknown | untested | untested | untested | untested | untested | [@ponciusz](https://github.com/ponciusz) |
+| V0000.09.60I.Q0804 (65U70QEVS (65U7QE), EU_A (ESP)) | MT9655 (aarch64 native — unlike 100U7Q which is 32-bit ARM) | open | open | untested | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
+| V02.09.50U.Q0311 (100U7SAU (SSDP modelName 100U7QE), AU (EUEM AUS)) | MT9655 (aarch64 kernel 5.15.180, aarch64 userland) | untested | untested | untested | untested | achieved | [@rtype-cpu](https://github.com/rtype-cpu) |
+| V0000.09.60L.Q0623 (55A6NV (platform model 55A60QUV), BRA (Hisense_GetRegion AM; SSDP region ?)) | MTK9603 | untested | untested | untested | untested | untested | [@TioLen](https://github.com/TioLen) |
+| V0000.09.62M.Q0921 (85U7SE, AU (owner-confirmed; AU presets in applist)) | MTK9655 (MT5896 die, mt5877 family) | open | open | untested | untested | achieved | [@vsinh14](https://github.com/vsinh14) |
+| V0000.09.60V.Q0618 (65UR9S, ?) | MT9655 (32-bit ARM userland) | untested | untested | untested | untested | achieved | unit owner |
+| V0000.09.09G.P0930 (43E7HQ (internal 43A56FEVS), FR (EU)) | MTK9602 (armv7l) | open | open | untested | untested | achieved | [@AlexBsrd](https://github.com/AlexBsrd) |
+| V0000.09.61B.Q0704 (EU_B) (85U75LEVS (serial type 85U7LE), EU_B (RUS)) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | open | open | untested | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
+| V0000.07.50T.N1222 (55U61KEVS, EU_A (DNK)) | MTK9618 | open | open | n-a | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
+| V0000.09.60B.Q0516 (55U77SL (internal 55U73SEVS_26, serial type 55U7SE), EU_B (RUS)) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | untested | open | untested | untested | achieved | [@Malifer1](https://github.com/Malifer1) |
 <!-- INVENTORY:END -->
 
 **Read of the table:** the July EU_A reporter observed `fileWrite` rejected
@@ -172,6 +196,21 @@ md5-checked; router-side OTA domain blocks are the durable freeze), DNS-
 block the TV from the open web (the file bridge answers unauthenticated
 with CORS `*`), and keep the tested-models matrix row coming by PR.
 
+**Device resolver technique (55E7QTUK, findings/09):** with boot-persistent
+root, ad/telemetry blocking can move from per-IP REJECT loops to a real
+resolver — static armv7 dnsmasq (`COPTS="-DNO_DHCP -DNO_TFTP"`, zig
+crossbuild) shipped by the installer IPK, `address=/family/` file generated
+from the unit's own domain map, answering NXDOMAIN over loopback. On
+09.09D the resolver file is a symlink into rw `/var/local/etc` — react to
+DHCP rewrites every boot from the postinst (lane W), with bind-mount and
+owner-exempt-nat as fallbacks and a verify-or-restore safe-degrade inside
+the stage. Same-day caveats also worth re-testing on other 09.x units:
+this static build rejects `--daemon` (use `--no-daemon &`); vendored
+`opkg` needs `LD_LIBRARY_PATH=/usr/local/lib`; and the every-boot re-arm
+contexts (serviceList JS service, rc.local `otaTest` hook) both failed to
+fire on this branch — verify which boot lane actually runs before
+claiming boot-native coverage.
+
 ## U6 comparison: 65U7H community report
 
 A user-supplied report describes an India-region 65U7H, board 65A65GAVT,
@@ -228,6 +267,15 @@ New techniques worth stealing for other lanes: the in-process ISC bypass
 (permission checks vanish for anything running inside phoenix), the PFM/eval
 boot primitive (Hisense's own debug framework left in production firmware),
 and a wrapper-as-binary pattern that makes boot-time services fully logged.
+
+## IPv4 OTA filtering on 65U6KE
+
+The owner reported that a FRITZ!OS per-device domain blacklist failed to stop
+an OTA connection on V0000.09.62C.Q0924. The firmware's DoH configuration is
+consistent with that result. A TV-side hostname rule counted OTA traffic
+during an IPv4 test and reappeared after a cold boot. UDP coverage depended
+on the tested address and IPv6 coverage was untested. See the
+[network findings](../models/65U6KE/V0000.09.62C.Q0924/findings/01-sni-ota-freeze.md).
 
 ## Evidence
 

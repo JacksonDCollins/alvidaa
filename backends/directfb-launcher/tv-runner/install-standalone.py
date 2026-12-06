@@ -1,0 +1,662 @@
+#!/usr/bin/env python3
+"""Safe, reversible boot-time installer/uninstaller for the standalone DirectFB launcher.
+
+Strictly enforces tools/launcher-host/never-touch.json on every target TV path.
+Supports offline staging and integration testing via --local-root <dir> (zero SSH)
+and dry-run planning by default; live TV changes require --host ... --execute.
+"""
+
+from pathlib import Path
+import argparse
+import fnmatch
+import gzip
+import hashlib
+import io
+import json
+import os
+import posixpath
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[2]
+NEVER_TOUCH_PATH = ROOT / 'tools/launcher-host/never-touch.json'
+BOOT_SCRIPT_SRC = HERE / 'alvidaa-directfb-boot.sh'
+HOOK_FRAGMENT_SRC = HERE / 'alvidaa-directfb-hook.sh'
+
+DEFAULT_INSTALL_DIR = '/var/local/alvidaa/directfb'
+HOOK_BEGIN = '# BEGIN ALVIDAA_DIRECTFB_LAUNCHER_V1'
+HOOK_END = '# END ALVIDAA_DIRECTFB_LAUNCHER_V1'
+IPK_ANCHOR = b'echo "--- native Home: no extra launcher server ---"\n  '
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class NeverTouchError(RuntimeError):
+    """Raised whenever a target path violates tools/launcher-host/never-touch.json."""
+
+
+class NeverTouchGuard:
+    """Python implementation of tools/launcher-host/never-touch.cjs with built-in selfTest."""
+
+    def __init__(self, spec_path: Path = NEVER_TOUCH_PATH) -> None:
+        spec = json.loads(spec_path.read_text(encoding='utf-8'))
+        if spec.get('schema') != 1 or not isinstance(spec.get('rules'), list):
+            raise NeverTouchError(f'Unsupported never-touch schema in {spec_path}')
+        self.rules = spec['rules']
+        self._run_self_test(spec.get('selfTest', {}))
+
+    @staticmethod
+    def normalize_tv_path(path: str) -> str:
+        if not isinstance(path, str) or not path.startswith('/'):
+            raise NeverTouchError(f'Target TV path must be absolute: {path!r}')
+        if '\x00' in path or '\n' in path or '\r' in path:
+            raise NeverTouchError(f'Invalid control character in TV path: {path!r}')
+        norm = posixpath.normpath(path)
+        if not norm.startswith('/'):
+            raise NeverTouchError(f'Normalized path escaped root: {path!r}')
+        return norm
+
+    def check(self, path: str) -> dict | None:
+        norm = self.normalize_tv_path(path)
+        for rule in self.rules:
+            rtype = rule['type']
+            match = rule['match']
+            if rtype == 'exact':
+                if norm == match:
+                    return rule
+            elif rtype == 'prefix':
+                prefix = match.rstrip('/')
+                if norm == prefix or norm.startswith(prefix + '/'):
+                    return rule
+            elif rtype == 'glob':
+                if fnmatch.fnmatchcase(norm, match):
+                    return rule
+            else:
+                raise NeverTouchError(f'Unknown never-touch rule type: {rtype!r}')
+        return None
+
+    def assert_allowed(self, path: str) -> str:
+        norm = self.normalize_tv_path(path)
+        hit = self.check(norm)
+        if hit is not None:
+            raise NeverTouchError(
+                f"REFUSED by never-touch rule '{hit['id']}' for path '{norm}': {hit['reason']}"
+            )
+        return norm
+
+    def _run_self_test(self, self_test: dict) -> None:
+        refused = self_test.get('refused', {})
+        allowed = self_test.get('allowed', [])
+        rule_ids = {r['id'] for r in self.rules}
+        if set(refused.keys()) != rule_ids:
+            raise NeverTouchError('never-touch selfTest refused keys do not match rule IDs')
+        for rid, paths in refused.items():
+            if not paths:
+                raise NeverTouchError(f'never-touch selfTest rule {rid} has no test paths')
+            for p in paths:
+                hit = self.check(p)
+                if hit is None or hit['id'] != rid:
+                    raise NeverTouchError(f'never-touch selfTest failed for {rid} on {p!r} (got {hit})')
+        for p in allowed:
+            hit = self.check(p)
+            if hit is not None:
+                raise NeverTouchError(f'never-touch selfTest falsely refused allowed path {p!r}: {hit["id"]}')
+
+
+def verify_build_candidate(build_dir: Path, expected_binary: str, expected_role: str | None = None) -> dict:
+    manifest_path = build_dir / 'build.json'
+    binary_path = build_dir / expected_binary
+    if not manifest_path.is_file():
+        raise SystemExit(f'Missing build receipt: {manifest_path}')
+    if not binary_path.is_file():
+        raise SystemExit(f'Missing compiled binary: {binary_path}')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if manifest.get('cxxAbi', {}).get('status') != 'compatible':
+        raise SystemExit(f'Candidate {build_dir} does not have a compatible cxxAbi receipt')
+    if expected_role is not None and manifest.get('role') != expected_role:
+        raise SystemExit(f'Candidate {build_dir} has role {manifest.get("role")!r}, expected {expected_role!r}')
+    actual_sha = sha256_file(binary_path)
+    if manifest.get('sha256') != actual_sha:
+        raise SystemExit(f'SHA-256 mismatch for {binary_path}: manifest={manifest.get("sha256")} actual={actual_sha}')
+    glibc_versions = manifest.get('glibcVersions', [])
+    for token in glibc_versions:
+        if not token.startswith('GLIBC_'):
+            raise SystemExit(f'Invalid GLIBC version token in {manifest_path}: {token!r}')
+        parts = tuple(int(p) for p in token[6:].split('.'))
+        if parts > (2, 30):
+            raise SystemExit(f'Candidate {binary_path} requires {token} > GLIBC_2.30')
+    return {
+        'binary': binary_path,
+        'bytes': binary_path.stat().st_size,
+        'sha256': actual_sha,
+        'manifest': manifest,
+    }
+
+
+def collect_assets(assets_dir: Path) -> list[dict]:
+    if not assets_dir.is_dir():
+        raise SystemExit(f'Assets directory not found: {assets_dir}')
+    entries = []
+    for p in sorted(assets_dir.rglob('*')):
+        if p.is_symlink():
+            raise SystemExit(f'Symlink refused in assets tree: {p}')
+        if p.is_file():
+            rel = p.relative_to(assets_dir).as_posix()
+            entries.append({
+                'rel': rel,
+                'src': p,
+                'bytes': p.stat().st_size,
+                'sha256': sha256_file(p),
+            })
+    if not entries:
+        raise SystemExit(f'Assets directory is empty: {assets_dir}')
+    return entries
+
+
+# --- Reversible shell hook & IPK postinst patching ---
+
+def patch_shell_hook(original: bytes, fragment: bytes, remove: bool = False) -> bytes:
+    block = fragment if fragment.endswith(b'\n') else fragment + b'\n'
+    begin_b = HOOK_BEGIN.encode('utf-8')
+    end_b = HOOK_END.encode('utf-8')
+    if remove:
+        if begin_b not in original or end_b not in original:
+            raise ValueError('DirectFB launcher hook block not present')
+        start = original.index(begin_b)
+        end = original.index(end_b) + len(end_b)
+        if end < len(original) and original[end:end + 1] == b'\n':
+            end += 1
+        updated = original[:start] + original[end:]
+    else:
+        if begin_b in original or end_b in original:
+            raise ValueError('DirectFB launcher hook block already present')
+        sep = b'' if (not original or original.endswith(b'\n')) else b'\n'
+        updated = original + sep + block
+    subprocess.run(['sh', '-n'], input=updated, check=True, capture_output=True)
+    return updated
+
+
+def _ar_members(data: bytes) -> list[tuple[str, bytes, bytes]]:
+    if not data.startswith(b'!<arch>\n'):
+        raise ValueError('Not an ar/IPK archive')
+    offset = 8
+    result = []
+    while offset < len(data):
+        header = data[offset:offset + 60]
+        if len(header) != 60 or header[-2:] != b'`\n':
+            raise ValueError('Malformed ar header')
+        size = int(header[48:58])
+        body = data[offset + 60:offset + 60 + size]
+        if len(body) != size:
+            raise ValueError('Truncated ar member')
+        result.append((header[:16].decode('ascii').strip().rstrip('/'), header, body))
+        offset += 60 + size + (size % 2)
+    return result
+
+
+def patch_ipk_postinst(ipk_data: bytes, fragment: bytes, remove: bool = False) -> bytes:
+    """Insert or remove only the delimited DirectFB launcher boot fragment in an IPK postinst."""
+    entries = _ar_members(ipk_data)
+    if [name for name, _, _ in entries].count('control.tar.gz') != 1:
+        raise ValueError('Expected exactly one control.tar.gz member in IPK')
+    installed_block = IPK_ANCHOR + fragment + b'  '
+
+    output = bytearray(b'!<arch>\n')
+    patched = False
+    for name, header, body in entries:
+        if name == 'control.tar.gz':
+            out_buf = io.BytesIO()
+            with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as src, \
+                 tarfile.open(fileobj=out_buf, mode='w') as dest:
+                for info in src.getmembers():
+                    handle = src.extractfile(info) if info.isfile() else None
+                    content = handle.read() if handle is not None else None
+                    if info.name.lstrip('./') == 'postinst':
+                        if patched or content is None:
+                            raise ValueError('Unexpected duplicate or empty postinst')
+                        if remove:
+                            if content.count(installed_block) != 1:
+                                raise ValueError('Expected exactly one owned DirectFB hook fragment in postinst')
+                            content = content.replace(installed_block, IPK_ANCHOR, 1)
+                        else:
+                            if content.count(IPK_ANCHOR) != 1 or HOOK_BEGIN.encode('utf-8') in content:
+                                raise ValueError('Unknown or already modified IPK postinst')
+                            content = content.replace(IPK_ANCHOR, installed_block, 1)
+                        subprocess.run(['sh', '-n'], input=content, check=True, capture_output=True)
+                        info.size = len(content)
+                        patched = True
+                    dest.addfile(info, io.BytesIO(content) if content is not None else None)
+            body = gzip.compress(out_buf.getvalue(), mtime=0)
+            header = header[:48] + str(len(body)).encode('ascii').ljust(10) + header[58:]
+        output.extend(header + body + (b'\n' if len(body) % 2 else b''))
+    if not patched:
+        raise ValueError('Missing postinst in IPK')
+    result = bytes(output)
+    orig_other = {n: b for n, _, b in entries if n != 'control.tar.gz'}
+    new_other = {n: b for n, _, b in _ar_members(result) if n != 'control.tar.gz'}
+    if orig_other != new_other:
+        raise AssertionError('Non-control IPK payload changed unexpectedly')
+    return result
+
+
+# --- Target filesystem backends (offline local-root vs SSH) ---
+
+class LocalRootBackend:
+    """Maps TV absolute paths under a local root directory for offline staging & tests."""
+
+    def __init__(self, local_root: Path, guard: NeverTouchGuard) -> None:
+        self.root = local_root.resolve()
+        self.guard = guard
+
+    def _host_path(self, tv_path: str, for_write: bool) -> Path:
+        norm = self.guard.assert_allowed(tv_path) if for_write else self.guard.normalize_tv_path(tv_path)
+        rel = norm.lstrip('/')
+        resolved = (self.root / rel).resolve()
+        if resolved != self.root and self.root not in resolved.parents:
+            raise NeverTouchError(f'Path escaped local_root: {tv_path!r}')
+        return resolved
+
+    def exists(self, tv_path: str) -> bool:
+        return self._host_path(tv_path, for_write=False).exists()
+
+    def read_bytes(self, tv_path: str) -> bytes:
+        return self._host_path(tv_path, for_write=False).read_bytes()
+
+    def mkdir(self, tv_path: str, mode: int, owner: str | None = None) -> None:
+        hp = self._host_path(tv_path, for_write=True)
+        hp.mkdir(parents=True, exist_ok=True)
+        os.chmod(hp, mode)
+        _ = owner  # Non-root host tests do not chown.
+
+    def write_bytes(self, tv_path: str, data: bytes, mode: int) -> None:
+        hp = self._host_path(tv_path, for_write=True)
+        hp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = hp.with_name(hp.name + f'.tmp.{os.getpid()}')
+        tmp.write_bytes(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, hp)
+
+    def remove_file(self, tv_path: str) -> None:
+        hp = self._host_path(tv_path, for_write=True)
+        if hp.is_file() or hp.is_symlink():
+            hp.unlink()
+
+    def remove_tree(self, tv_path: str) -> None:
+        hp = self._host_path(tv_path, for_write=True)
+        if hp.exists():
+            shutil.rmtree(hp)
+
+    def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
+        _ = (supervisor_tv_path, args)
+        return {'skipped': True, 'reason': 'offline local-root backend'}
+
+
+class SshBackend:
+    """Executes checked commands on a live TV over key-only SSH (only with --execute)."""
+
+    def __init__(self, host: str, port: int, key: Path, known_hosts: Path, guard: NeverTouchGuard) -> None:
+        self.guard = guard
+        self.ssh_base = [
+            'ssh',
+            '-i', str(key),
+            '-p', str(port),
+            '-o', 'BatchMode=yes',
+            '-o', 'IdentitiesOnly=yes',
+            '-o', 'StrictHostKeyChecking=yes',
+            '-o', f'UserKnownHostsFile={known_hosts}',
+            '-o', 'ConnectTimeout=10',
+            f'root@{host}',
+        ]
+
+    def _run(self, cmd: str, stdin_bytes: bytes | None = None, check: bool = True) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            self.ssh_base + [cmd],
+            input=stdin_bytes,
+            capture_output=True,
+            check=check,
+            timeout=60,
+        )
+
+    def exists(self, tv_path: str) -> bool:
+        norm = self.guard.normalize_tv_path(tv_path)
+        r = self._run(f'test -e {shlex.quote(norm)}', check=False)
+        return r.returncode == 0
+
+    def read_bytes(self, tv_path: str) -> bytes:
+        norm = self.guard.normalize_tv_path(tv_path)
+        return self._run(f'cat {shlex.quote(norm)}').stdout
+
+    def mkdir(self, tv_path: str, mode: int, owner: str | None = None) -> None:
+        norm = self.guard.assert_allowed(tv_path)
+        cmd = f'mkdir -p {shlex.quote(norm)} && chmod {oct(mode)[2:]} {shlex.quote(norm)}'
+        if owner:
+            cmd += f' && chown {shlex.quote(owner)} {shlex.quote(norm)}'
+        self._run(cmd)
+
+    def write_bytes(self, tv_path: str, data: bytes, mode: int) -> None:
+        norm = self.guard.assert_allowed(tv_path)
+        parent = posixpath.dirname(norm)
+        self.guard.assert_allowed(parent)
+        tmp = f'{norm}.tmp.$$'
+        cmd = (
+            f'mkdir -p {shlex.quote(parent)} && '
+            f'cat > {tmp} && chmod {oct(mode)[2:]} {tmp} && mv -f {tmp} {shlex.quote(norm)}'
+        )
+        self._run(cmd, stdin_bytes=data)
+
+    def remove_file(self, tv_path: str) -> None:
+        norm = self.guard.assert_allowed(tv_path)
+        self._run(f'rm -f {shlex.quote(norm)}')
+
+    def remove_tree(self, tv_path: str) -> None:
+        norm = self.guard.assert_allowed(tv_path)
+        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa'):
+            raise NeverTouchError(f'Refusing broad recursive delete of {norm}')
+        self._run(f'rm -rf {shlex.quote(norm)}')
+
+    def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
+        norm = self.guard.normalize_tv_path(supervisor_tv_path)
+        quoted = ' '.join(shlex.quote(a) for a in [norm] + args)
+        r = self._run(quoted, check=False)
+        out = r.stdout.decode('utf-8', errors='replace').strip()
+        try:
+            return {'rc': r.returncode, 'json': json.loads(out.splitlines()[-1]) if out else None}
+        except json.JSONDecodeError:
+            return {'rc': r.returncode, 'stdout': out, 'stderr': r.stderr.decode('utf-8', errors='replace')}
+
+
+# --- Core operations ---
+
+def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
+                       hook_script: str | None, ipk_path: str | None, guard: NeverTouchGuard) -> dict:
+    install_dir = guard.assert_allowed(install_dir)
+    if hook_script and ipk_path:
+        raise SystemExit('Specify at most one of --hook-script or --ipk-path')
+    if hook_script:
+        hook_script = guard.assert_allowed(hook_script)
+    if ipk_path:
+        ipk_path = guard.assert_allowed(ipk_path)
+
+    ui = verify_build_candidate(ui_dir, 'native-replacement-fmtv')
+    sup = verify_build_candidate(supervisor_dir, 'alvidaa-supervisor', expected_role='alvidaa-supervisor')
+    assets = collect_assets(assets_dir)
+    boot_bytes = BOOT_SCRIPT_SRC.read_bytes()
+    subprocess.run(['sh', '-n'], input=boot_bytes, check=True, capture_output=True)
+
+    planned_files = [
+        {'tvPath': guard.assert_allowed(f'{install_dir}/bin/alvidaa-ui'), 'src': ui['binary'], 'mode': 0o755, 'bytes': ui['bytes'], 'sha256': ui['sha256']},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/bin/alvidaa-supervisor'), 'src': sup['binary'], 'mode': 0o755, 'bytes': sup['bytes'], 'sha256': sup['sha256']},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/boot.sh'), 'src': BOOT_SCRIPT_SRC, 'mode': 0o755, 'bytes': len(boot_bytes), 'sha256': sha256_bytes(boot_bytes)},
+    ]
+    for a in assets:
+        planned_files.append({
+            'tvPath': guard.assert_allowed(f'{install_dir}/assets/{a["rel"]}'),
+            'src': a['src'],
+            'mode': 0o644,
+            'bytes': a['bytes'],
+            'sha256': a['sha256'],
+        })
+
+    planned_dirs = [
+        {'tvPath': guard.assert_allowed(install_dir), 'mode': 0o755, 'owner': '0:0'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/bin'), 'mode': 0o755, 'owner': '0:0'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/assets'), 'mode': 0o755, 'owner': '0:0'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/state'), 'mode': 0o700, 'owner': '311:311'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/runtime'), 'mode': 0o700, 'owner': '0:0'},
+        {'tvPath': guard.assert_allowed(f'{install_dir}/backup'), 'mode': 0o700, 'owner': '0:0'},
+    ]
+    # Pre-check flag and manifest paths too.
+    for extra in ('enabled', 'disabled', 'manifest.json', 'backup/hook.orig'):
+        guard.assert_allowed(f'{install_dir}/{extra}')
+
+    total_bytes = sum(f['bytes'] for f in planned_files)
+    return {
+        'schema': 1,
+        'installDir': install_dir,
+        'neverTouchVerified': True,
+        'totalBytes': total_bytes,
+        'hookType': 'shell' if hook_script else ('ipk' if ipk_path else 'none'),
+        'hookTarget': hook_script or ipk_path,
+        'dirs': planned_dirs,
+        'files': planned_files,
+        'uiSha256': ui['sha256'],
+        'supervisorSha256': sup['sha256'],
+        'rollback': {
+            'disable': f'touch {install_dir}/disabled && rm -f {install_dir}/enabled && {install_dir}/bin/alvidaa-supervisor --restore --boot-state {install_dir}/runtime --pid-file {install_dir}/runtime/supervisor.pid',
+            'uninstall': f'install-standalone.py uninstall --install-dir {install_dir}',
+        },
+    }
+
+
+def do_install(plan: dict, backend, enable: bool) -> dict:
+    install_dir = plan['installDir']
+    for d in plan['dirs']:
+        backend.mkdir(d['tvPath'], d['mode'], d['owner'])
+    for f in plan['files']:
+        data = Path(f['src']).read_bytes()
+        if sha256_bytes(data) != f['sha256']:
+            raise RuntimeError(f'Source file changed during install: {f["src"]}')
+        backend.write_bytes(f['tvPath'], data, f['mode'])
+
+    hook_record = None
+    if plan['hookType'] != 'none' and plan['hookTarget']:
+        target = plan['hookTarget']
+        if not backend.exists(target):
+            raise RuntimeError(f'Boot hook target does not exist: {target}')
+        orig_bytes = backend.read_bytes(target)
+        backup_path = f'{install_dir}/backup/hook.orig'
+        if not backend.exists(backup_path):
+            backend.write_bytes(backup_path, orig_bytes, 0o600)
+            orig_sha = sha256_bytes(orig_bytes)
+        else:
+            orig_sha = sha256_bytes(backend.read_bytes(backup_path))
+        fragment = HOOK_FRAGMENT_SRC.read_bytes()
+        if plan['hookType'] == 'shell':
+            patched = patch_shell_hook(orig_bytes, fragment, remove=False)
+            backend.write_bytes(target, patched, 0o755)
+        else:
+            patched = patch_ipk_postinst(orig_bytes, fragment, remove=False)
+            backend.write_bytes(target, patched, 0o644)
+        hook_record = {
+            'type': plan['hookType'],
+            'target': target,
+            'backupPath': backup_path,
+            'originalSha256': orig_sha,
+            'patchedSha256': sha256_bytes(patched),
+        }
+
+    manifest = {
+        'schema': 1,
+        'installedAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'installDir': install_dir,
+        'files': [{'tvPath': f['tvPath'], 'bytes': f['bytes'], 'sha256': f['sha256']} for f in plan['files']],
+        'hook': hook_record,
+    }
+    backend.write_bytes(f'{install_dir}/manifest.json', (json.dumps(manifest, indent=2) + '\n').encode('utf-8'), 0o644)
+    if enable:
+        backend.remove_file(f'{install_dir}/disabled')
+        backend.write_bytes(f'{install_dir}/enabled', b'enabled\n', 0o644)
+    else:
+        backend.remove_file(f'{install_dir}/enabled')
+    return {'action': 'install', 'ok': True, 'enabled': enable, 'manifest': manifest}
+
+
+def do_disable(install_dir: str, backend) -> dict:
+    backend.remove_file(f'{install_dir}/enabled')
+    backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
+    restore = backend.run_supervisor_cmd(
+        f'{install_dir}/bin/alvidaa-supervisor',
+        ['--restore', '--boot-state', f'{install_dir}/runtime', '--pid-file', f'{install_dir}/runtime/supervisor.pid'],
+    )
+    return {'action': 'disable', 'ok': True, 'restore': restore}
+
+
+def do_enable(install_dir: str, backend, clear_fallback: bool) -> dict:
+    if not backend.exists(f'{install_dir}/manifest.json'):
+        raise RuntimeError(f'Not installed at {install_dir}')
+    backend.remove_file(f'{install_dir}/disabled')
+    if clear_fallback:
+        backend.remove_file(f'{install_dir}/runtime/fallback.json')
+    backend.write_bytes(f'{install_dir}/enabled', b'enabled\n', 0o644)
+    return {'action': 'enable', 'ok': True, 'clearedFallback': clear_fallback}
+
+
+def do_uninstall(install_dir: str, backend, keep_prefs: bool) -> dict:
+    restore = do_disable(install_dir, backend)['restore']
+    manifest_path = f'{install_dir}/manifest.json'
+    hook_restored = False
+    prefs_backup = None
+
+    if backend.exists(manifest_path):
+        manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
+        hook = manifest.get('hook')
+        if hook:
+            backup_path = hook['backupPath']
+            target = hook['target']
+            orig_bytes = backend.read_bytes(backup_path)
+            if sha256_bytes(orig_bytes) != hook['originalSha256']:
+                raise RuntimeError('Hook backup SHA-256 mismatch; refusing unsafe uninstall')
+            mode = 0o755 if hook['type'] == 'shell' else 0o644
+            backend.write_bytes(target, orig_bytes, mode)
+            verify_sha = sha256_bytes(backend.read_bytes(target))
+            if verify_sha != hook['originalSha256']:
+                raise RuntimeError('Restored hook target SHA-256 verification failed')
+            hook_restored = True
+
+    prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
+    if keep_prefs and backend.exists(prefs_path):
+        prefs_backup = posixpath.normpath(f'{install_dir}/../directfb-prefs.backup.json')
+        backend.write_bytes(prefs_backup, backend.read_bytes(prefs_path), 0o600)
+
+    backend.remove_tree(install_dir)
+    return {
+        'action': 'uninstall',
+        'ok': True,
+        'restore': restore,
+        'hookRestored': hook_restored,
+        'prefsBackup': prefs_backup,
+    }
+
+
+def do_status(install_dir: str, backend) -> dict:
+    manifest_path = f'{install_dir}/manifest.json'
+    installed = backend.exists(manifest_path)
+    out = {
+        'action': 'status',
+        'installDir': install_dir,
+        'installed': installed,
+        'enabled': backend.exists(f'{install_dir}/enabled'),
+        'disabled': backend.exists(f'{install_dir}/disabled'),
+        'fallbackMarkerPresent': backend.exists(f'{install_dir}/runtime/fallback.json'),
+        'filesIntact': False,
+        'hookIntact': None,
+    }
+    if installed:
+        manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
+        mismatches = []
+        for entry in manifest.get('files', []):
+            p = entry['tvPath']
+            if not backend.exists(p) or sha256_bytes(backend.read_bytes(p)) != entry['sha256']:
+                mismatches.append(p)
+        out['filesIntact'] = len(mismatches) == 0
+        if mismatches:
+            out['mismatchedFiles'] = mismatches
+        hook = manifest.get('hook')
+        if hook:
+            t = hook['target']
+            out['hookTarget'] = t
+            out['hookIntact'] = backend.exists(t) and sha256_bytes(backend.read_bytes(t)) == hook['patchedSha256']
+        out['supervisor'] = backend.run_supervisor_cmd(
+            f'{install_dir}/bin/alvidaa-supervisor',
+            ['--status', '--boot-state', f'{install_dir}/runtime', '--stop-file', f'{install_dir}/disabled',
+             '--pid-file', f'{install_dir}/runtime/supervisor.pid'],
+        )
+    return out
+
+
+def make_backend(args, guard: NeverTouchGuard):
+    if args.local_root:
+        return LocalRootBackend(args.local_root, guard)
+    if args.host:
+        if not args.execute:
+            raise SystemExit('Live TV operations require --execute (use `plan` or `--local-root` for offline dry-run)')
+        if not args.key or not args.known_hosts:
+            raise SystemExit('Live TV operations require --key and --known-hosts')
+        return SshBackend(args.host, args.port, args.key, args.known_hosts, guard)
+    raise SystemExit('Specify either --local-root <dir> (offline) or --host <ip> --key <k> --known-hosts <kh> --execute')
+
+
+def main(argv: list[str] | None = None) -> int:
+    guard = NeverTouchGuard()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['plan', 'install', 'disable', 'enable', 'uninstall', 'status'])
+    parser.add_argument('--install-dir', default=DEFAULT_INSTALL_DIR, help='Persistent install directory on TV')
+    parser.add_argument('--ui-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7',
+                        help='Build directory containing native-replacement-fmtv + build.json')
+    parser.add_argument('--supervisor-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-armv7',
+                        help='Build directory containing alvidaa-supervisor + build.json')
+    parser.add_argument('--assets-dir', type=Path, default=ROOT / 'firmware/55a7kau-09.09o/directfb-launcher/assets',
+                        help='Static assets directory to install')
+    parser.add_argument('--hook-script', default=None, help='Optional shell boot script on TV to hook reversibly')
+    parser.add_argument('--ipk-path', default=None, help='Optional boot IPK archive on TV (e.g. /APPS/installer.ipk) to hook reversibly')
+    parser.add_argument('--no-enable', action='store_true', help='Stage install without creating enabled flag')
+    parser.add_argument('--clear-fallback', action='store_true', help='Clear per-boot fallback marker on enable')
+    parser.add_argument('--keep-prefs', action='store_true', help='Backup alvidaa-prefs.json before uninstall')
+    parser.add_argument('--local-root', type=Path, default=None, help='Offline local root directory representing TV /')
+    parser.add_argument('--host', default=None, help='TV LAN IP for live SSH deployment')
+    parser.add_argument('--port', type=int, default=8008, help='TV SSH port (default 8008)')
+    parser.add_argument('--key', type=Path, default=None, help='SSH private key path')
+    parser.add_argument('--known-hosts', type=Path, default=None, help='SSH known_hosts path')
+    parser.add_argument('--execute', action='store_true', help='Required to execute live SSH changes on a TV')
+    args = parser.parse_args(argv)
+
+    install_dir = guard.assert_allowed(args.install_dir)
+
+    if args.action == 'plan':
+        plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                                  args.hook_script, args.ipk_path, guard)
+        printable = {k: v for k, v in plan.items() if k != 'files'}
+        printable['files'] = [{k: str(v) if isinstance(v, Path) else v for k, v in f.items()} for f in plan['files']]
+        print(json.dumps(printable, indent=2))
+        return 0
+
+    backend = make_backend(args, guard)
+    if args.action == 'install':
+        plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                                  args.hook_script, args.ipk_path, guard)
+        res = do_install(plan, backend, enable=not args.no_enable)
+    elif args.action == 'disable':
+        res = do_disable(install_dir, backend)
+    elif args.action == 'enable':
+        res = do_enable(install_dir, backend, clear_fallback=args.clear_fallback)
+    elif args.action == 'uninstall':
+        res = do_uninstall(install_dir, backend, keep_prefs=args.keep_prefs)
+    elif args.action == 'status':
+        res = do_status(install_dir, backend)
+    else:
+        raise AssertionError('unreachable')
+
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

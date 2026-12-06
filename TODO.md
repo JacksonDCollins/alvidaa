@@ -10,6 +10,30 @@ without a device observation stays labelled as a claim.
 
 ## Now — correctness
 
+- [ ] **Bug: native Home misses live input signal and custom/CEC labels on 50A51HUV**
+      (logged 2026-11-20 while WiFi is down; see
+      [findings 13 §10](docs/models/50A51HUV/09.01O.P0813/findings/13-native-home.md#10-input-signal--custom-label-detection-bug-2026-11-20)).
+      Pre-existing in `native-alvidaa.js` (present in both the Nov 9 `after-alvidaa-v3.png`
+      and Nov 19 captures — not introduced by the `a937790` UI redesign):
+      1. **Confirmed root cause (signal detection):** stock `operation-ui` `app.js`
+         reads camelCase `hasSignal` from `all-inputs.getAllInputsData()`, whereas
+         `native-alvidaa.js` (`signalOf()`) only checks MQTT snake_case
+         `is_signal` / `has_signal` (and uses a ternary instead of ORing them,
+         violating `findings/01-mqtt-bridge.md`). Result: PlayStation / Fire TV /
+         HDMI2 always render as `no signal` / standby on the native Home even when
+         MQTT `/api/sources` reports `signal: true`, breaking `LIVE` badges,
+         `smartIndex()`, and auto-switch on boot.
+      2. **Offline patch landed, pending hardware check once WiFi returns:**
+         `signalOf()` now ORs `hasSignal`/`isSignal`/`has_signal`/`is_signal`/`signal`;
+         `sourceName()` resolves `displayname`/`displayName`, case-insensitive
+         `sourceId` in `alvidaa_custom_names`, and explicit TV `rename` over
+         generic port echoes; `deviceArtPngForInput()` falls back to raw CEC
+         fields (`deviceName`, `displayname2`, etc.) plus Amazon `AFT*` / `PS3`–`PS5`
+         patterns; `native-platform.js` subscribes to `o2n://launcher/show`.
+         Once WiFi is back: dump raw `all-inputs.getAllInputsData()` +
+         `alvidaa_custom_names` from `.starboard.*.storage` on 50A51HUV while
+         PlayStation and Fire TV are connected, deploy via `native-install.cjs`,
+         and confirm live `LIVE` badges + labels via `tools/screenshot.sh`.
 - [x] **`scripts/report.py`** — a scaffolder for the report flow: prompt for
       model / firmware / SoC / region, validate the firmware string, append to
       `inventory.json`, run both generators, run `check.sh`. Turns a 40-minute
@@ -73,6 +97,88 @@ without a device observation stays labelled as a claim.
       server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
       aggregates MQTT/pairing/hook state so the app still renders when the
       bridge is down. No key material, and remember the Pi port is LAN-reachable.
+- [ ] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
+      Remote hotkeys (`native_hotkeys.hpp`, `Shell::hotkey`, `source_overlay_key`,
+      `CECVolKey` toast) are implemented, host-tested (`test_native_hotkeys.py`),
+      and cross-compiled based on the live 55A7KAU capture
+      (`fmtv-20261202T100325Z`; see
+      [finding 148](docs/models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)).
+      Still needs one short interactive TV run to confirm end-to-end: Source
+      cycling, Settings toggle, installed app button launch/return, uninstalled
+      app toast, `CECVolKey` toast with soundbar (and TV-speaker Volume/Mute),
+      and hotkey wake from an unplugged HDMI input.
+- [ ] **DirectFB launcher: live 55A7KAU verification of Group 3 C++ supervisor and boot-time install.**
+      The standalone C++11 root supervisor (`backends/directfb-launcher/supervisor/`,
+      245,708 B ARMv7 binary, ABI-verified against pinned TV `libstdc++.so.6`)
+      and reversible installer (`tv-runner/install-standalone.py`,
+      `alvidaa-directfb-boot.sh`, `alvidaa-directfb-hook.sh`) are implemented
+      and offline-tested (`test_supervisor_broker.py`,
+      `test_supervisor_lifecycle.py`, `test_install_standalone.py`; see
+      [finding 149](docs/models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)).
+      When ready to test on 55A7KAU (in order):
+      1. Run `alvidaa-supervisor --self-check` and `--status` read-only on TV.
+      2. Run one ephemeral `/dev/shm` session with `alvidaa-supervisor --run`
+         (zero persistent changes) and verify UI startup, catalog, app
+         launch/return, clean stop-file restore, and a forced fallback drill
+         back to stock `hisenseUI`.
+      3. Check `/var/local` free space (`totalBytes + 32 MiB` reserve), test
+         `install-standalone.py install --no-enable` -> `status` -> `uninstall`
+         rollback before enabling boot-time startup or cold-boot testing.
+
+## Next — from the Android TV launchers
+
+Two audits of [dumbtv](https://github.com/humblemuzzu/dumbtv) (Fire TV, ADB, no
+root) and [CleanMyTV](https://github.com/wingedpanther/cleanmytv) (Android TV /
+Google TV, Electron) on 2026-11-10. Neither supports VIDAA and neither is a port
+candidate — they are the design and operations reference. The comparison and the
+per-device data-model analysis are in
+[EXISTING-LAUNCHERS.md](docs/launcher/EXISTING-LAUNCHERS.md); these are the items
+worth taking. The two audits were independent and **ranked the same thing
+first**, which is the strongest signal in the list.
+
+- [x] **Post-install verification gate.** (issue #49) After `install`/`switch`/`rollback`,
+      prove the candidate is actually the component in front: bundle md5 is the
+      candidate's, the engine pid changed and is alive, and a HAL frame comes
+      back non-black. On failure, roll back automatically and say so.
+      *(done — `tools/launcher-host/verify-install.cjs` wired into `native-install.cjs`)*
+- [x] **Drift check: "what came back".** (issue #50) One read-only command comparing live
+      state against the last-known-good: bundle md5 vs stock vs candidate,
+      watcher on/off vs expected, backup present, hook installed. Prints the
+      named repair per failure. *(done — `tools/launcher-host/drift-check.cjs` + `native-install.cjs status`)*
+- [x] **Host-side recovery record, keyed by device.** (issue #51) Keep a second copy of what
+      was on the TV before alvidaa touched it (stock/candidate md5, watcher and
+      bridge state) on the host, keyed by model+serial and refusing another
+      device. *(done — `tools/launcher-host/recovery-record.cjs`)*
+- [x] **Setup doctor.** (issue #52) `native-install.cjs doctor`: name the likely cause from
+      what the host can observe — TV napping with every port closed, a second
+      MQTT server already holding the paired identity, wrong IP, watcher on,
+      dropbear with no PATH. *(done — `tools/launcher-host/doctor.cjs`)*
+- [x] **Enforced never-touch list.** (issue #53) Turn AGENTS.md's hard rules (never `/OAD`,
+      never a read-only partition, never the stock bundle without a backup) into
+      a checked-in list that the install paths consult and refuse against.
+      *(done — `tools/launcher-host/never-touch.json` + `never-touch.cjs`)*
+- [x] **Recently-used ordering in the apps overlay.** (issue #55) Record launch timestamps
+      to `sdk.storage` (lane 3 already writes on every `launchApp`) and sort
+      newest-first with a stable fallback, behind a settings toggle.
+      *(done — `alvidaa_recent` / `alvidaa_recent_order` in `native-alvidaa.js`)*
+- [x] **First-frame art discipline.** (issue #54) Resolve the art of on-screen tiles before
+      the first paint, or paint final-geometry placeholders, so tiles do not pop
+      from letter badge to icon after the platform callback lands.
+      *(done — dock & saved favorite slot placeholders in `native-alvidaa.js`, `d67a3c8`)*
+- [x] **Per-app colour extraction.** (issue #56) Precompute a dominant-colour map host-side
+      from allowlisted icons (same shape as `AlvidaaNativeInputArt`) and fade the
+      background toward the focused app's colour. *(done — `tools/launcher-host/app-colours.cjs`, `7606a3a`)*
+- [x] **Folders, or named rows, in the apps overlay.** (issue #57) Config-ordered groups plus
+      an automatic "Other apps" folder for apps with no art.
+      *(done — `alvidaa_groups` / `overlayGroups()` in `native-alvidaa.js`)*
+- [x] **Idle screen that swallows the wake key.** (issue #58) Wallpaper plus a big clock
+      after N minutes; the transferable detail is that the waking keypress only
+      wakes and does not also activate whatever it landed on.
+      *(done — drifting OLED-safe idle screen in `native-alvidaa.js`)*
+- [x] **A fake TV for integration tests.** (issue #59) A scripted TV that speaks
+      the switch script's file protocol end to end — with failure flags like
+      `homeStuck` and `crashing` — so the whole CLI can be tested with no
+      hardware. *(done — `tools/launcher-host/fake-tv.cjs`)*
 
 ## Next — research structure
 
@@ -117,6 +223,26 @@ without a device observation stays labelled as a claim.
       community reports; the site could render "verified" and "unconfirmed" as
       two tables from the same JSON, and the README could keep only the
       verified ones with a link to the rest.
+- [ ] **Technique × build status view — build it when closed lanes start
+      reporting.** The matrix says what worked on each unit; it does not say
+      whether a lane is still open on a newer build. A generated table (last
+      build observed working, first build observed closed, vendor ticket)
+      would answer that — but only once there are negatives to compare
+      against. *Trigger:* the first technique with a positive on one build and
+      a negative on another. Until then every row is `unknown`, which is the
+      honest value anyway.
+      Why not a hand-maintained "fixed" column: "fixed" is a property of a
+      technique on a build, not of a firmware version, and OTA stagger means
+      two units of the same model sit on different builds. A fix is only
+      provable by a negative test on that exact build; absence of a report is
+      not evidence of a fix. Map the vendor ticket to the technique, not the
+      firmware — `VIDAA-PSIRT-2026-005` covers two different things (the root
+      path and the MQTT auth issue). Generate from `inventory.json`; the only
+      manual field is the ticket map, which changes a few times a year.
+      *Cheap prep now:* when a closed-lane report arrives, require the exact
+      firmware string and the technique token in the row. That pair is the
+      datapoint, and it is what the future generator reads. A "didn't work on
+      my TV" comment without the build string is useless in six months.
 - [ ] **75UR9S OTA freeze.** The record relies on the owner's settings-menu
       toggle. Write the router-side block down as the recommended steady state,
       and note that `/var/local/etc/resolv.conf` is a writable symlink — a

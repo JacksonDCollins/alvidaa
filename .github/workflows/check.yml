@@ -33,3 +33,77 @@ jobs:
 
       - name: scripts/check.sh
         run: ./scripts/check.sh
+
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfreetype-dev libharfbuzz-dev pkg-config librsvg2-bin
+          python3 -m pip install --disable-pip-version-check paho-mqtt
+
+      - name: Server and launcher-host Python tests
+        run: |
+          python3 -m unittest server.test_watcher_settings
+          python3 -m unittest discover -s tools/launcher-host -p 'test_*.py'
+
+      - name: Launcher and launcher-host Node tests
+        run: |
+          node --test launcher/*.test.cjs
+          node --test tools/launcher-host/*.test.cjs
+
+      - name: Go bridge and image helper tests
+        run: |
+          (cd bridge && go test ./...)
+          (cd tools/launcher-host/native-image && go test ./...)
+          (cd backends/directfb-launcher/fmtv/image && go test ./...)
+
+      - name: DirectFB launcher host tests
+        run: |
+          python3 -m unittest \
+            backends/directfb-launcher/test_supervisor_broker.py \
+            backends/directfb-launcher/test_supervisor_lifecycle.py \
+            backends/directfb-launcher/test_install_standalone.py \
+            backends/directfb-launcher/test_native_hotkeys.py \
+            backends/directfb-launcher/test_native_navigation.py \
+            backends/directfb-launcher/test_native_session.py \
+            backends/directfb-launcher/test_native_browser_profile.py \
+            backends/directfb-launcher/test_native_ui_gate.py \
+            backends/directfb-launcher/test_native_callback_lifetime.py \
+            backends/directfb-launcher/test_native_app_interface.py \
+            backends/directfb-launcher/test_native_model_interface.py \
+            backends/directfb-launcher/test_native_model_service.py \
+            backends/directfb-launcher/test_native_replacement.py \
+            backends/directfb-launcher/test_native_source_rpc.py \
+            backends/directfb-launcher/test_native_settings.py \
+            backends/directfb-launcher/test_native_settings_adapter.py \
+            backends/directfb-launcher/test_native_settings_workflows.py
+          python3 -m unittest discover -s backends/directfb-launcher/tv-runner -p 'test_*.py'
+          node --test \
+            backends/directfb-launcher/native_app_message.test.cjs \
+            backends/directfb-launcher/native_app_profile.test.cjs \
+            backends/directfb-launcher/native_artwork.test.cjs \
+            backends/directfb-launcher/native_catalog.test.cjs \
+            backends/directfb-launcher/native_exit_keys.test.cjs \
+            backends/directfb-launcher/native_idle.test.cjs \
+            backends/directfb-launcher/native_plex_profile.test.cjs \
+            backends/directfb-launcher/native_repeat.test.cjs \
+            backends/directfb-launcher/native_service.test.cjs \
+            backends/directfb-launcher/native_service_embed.test.cjs \
+            backends/directfb-launcher/fmtv_upload.test.cjs \
+            backends/directfb-launcher/tv-runner/*.test.cjs

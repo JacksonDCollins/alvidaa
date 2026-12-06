@@ -1,0 +1,2 @@
+/* Keep the compatibility entry point private to this executable. */
+{ local: __cxa_call_terminate; };

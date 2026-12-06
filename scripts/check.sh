@@ -9,6 +9,8 @@
 #   6. every model guide is indexed
 #   7. no secrets or vendor binaries
 #   8. no duplicate firmware rows in the inventory
+#   9. inventory capability values stay in the status vocabulary
+#  10. no payloads from scripts/payloads.deny are tracked
 #
 # Usage: scripts/check.sh          (from any directory)
 # Exit 0 = clean, 1 = at least one failure. Writes nothing to the tree.
@@ -20,11 +22,11 @@ fail=0
 
 step() { printf '\n==> %s\n' "$*"; }
 
-step "1/8 generated tables vs JSON sources"
+step "1/10 generated tables vs JSON sources"
 python3 scripts/gen-inventory.py --check || fail=1
 python3 scripts/gen-exploits.py --check || fail=1
 
-step "2/8 python syntax"
+step "2/10 python syntax"
 python3 - <<'PY' || fail=1
 import ast, subprocess, sys
 
@@ -43,7 +45,7 @@ print("\n".join(bad) if bad else f"   {len(files)} files parsed")
 sys.exit(1 if bad else 0)
 PY
 
-step "3/8 shell syntax"
+step "3/10 shell syntax"
 shells=0
 while IFS= read -r f; do
   shells=$((shells + 1))
@@ -51,7 +53,7 @@ while IFS= read -r f; do
 done < <(git ls-files '*.sh')
 echo "   $shells scripts checked"
 
-step "4/8 relative markdown links"
+step "4/10 relative markdown links"
 python3 - <<'PY' || fail=1
 import pathlib, re, subprocess, sys
 
@@ -81,14 +83,14 @@ print("\n".join(bad) if bad else f"   {len(files)} markdown files checked")
 sys.exit(1 if bad else 0)
 PY
 
-step "5/8 docs site (needs: pip install markdown)"
+step "5/10 docs site (needs: pip install markdown)"
 if python3 -c "import markdown" 2>/dev/null; then
   python3 scripts/gen-site.py --check || fail=1
 else
   echo "   skipped — python3 -m pip install markdown"
 fi
 
-step "6/8 model guides are indexed"
+step "6/10 model guides are indexed"
 python3 - <<'PY' || fail=1
 import pathlib, sys
 
@@ -101,9 +103,9 @@ print("\n".join(missing) if missing else f"   {len(guides)} guides indexed")
 sys.exit(1 if missing else 0)
 PY
 
-step "7/8 no secrets or vendor binaries"
+step "7/10 no secrets, MACs, or vendor binaries"
 python3 - <<'PY' || fail=1
-import pathlib, subprocess, sys
+import pathlib, re, subprocess, sys
 
 LIMIT = 2 * 1024 * 1024
 BAD_EXT = {".ipk", ".apk", ".pkg", ".img", ".elf", ".so", ".o", ".a", ".bin", ".ko", ".deb"}
@@ -114,6 +116,14 @@ PATTERNS = (MARK + b"OPENSSH PRIVATE KEY", MARK + b"RSA PRIVATE KEY",
             MARK + b"EC PRIVATE KEY", MARK + b"PGP PRIVATE KEY",
             MARK + b"CERTIFICATE")
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".ico", ".gif"}
+MAC_RE = re.compile(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b")
+PLACEHOLDER_MACS = {
+    "00:00:00:00:00:00",
+    "ff:ff:ff:ff:ff:ff",
+    "aa:bb:cc:dd:ee:ff",
+    "11:22:33:44:55:66",
+    "de:ad:be:ef:00:01",
+}
 
 files = [p for p in subprocess.run(["git", "ls-files", "-z"], capture_output=True,
                                    check=True).stdout.split(b"\0") if p]
@@ -136,11 +146,17 @@ for raw in files:
         if pat in blob:
             bad.append(f"   FAIL {path}: contains '{pat.decode()}'")
             break
+    if path.startswith("docs/models/") and f.suffix.lower() == ".md":
+        text = blob.decode("utf-8", errors="ignore")
+        for m in MAC_RE.findall(text):
+            if m.lower() not in PLACEHOLDER_MACS:
+                bad.append(f"   FAIL {path}: raw MAC address '{m}' — replace with a placeholder like <tv-wifi-mac>")
+                break
 print("\n".join(bad) if bad else f"   {len(files)} files scanned")
 sys.exit(1 if bad else 0)
 PY
 
-step "8/8 no duplicate firmware rows"
+step "8/10 no duplicate firmware rows"
 python3 - <<'PY' || fail=1
 # Two layers, both hard failures (this is how 43Q60SEVS nearly landed as a
 # second entry for 09.60W.Q0612):
@@ -196,6 +212,58 @@ for base, models in by_base.items():
 print("\n".join(bad) if bad else f"   {len(rows)} rows, no collisions")
 sys.exit(1 if bad else 0)
 PY
+
+step "9/10 capability status vocabulary"
+python3 - <<'PY' || fail=1
+# The matrix columns are machine-readable, which only holds while every
+# capability value is exactly one vocabulary token. Drift looks like
+# "achieved + boot-persistent (...)" — prose belongs in the row's
+# capability_detail object, which TESTED-MODELS.md renders.
+import json, sys
+
+VOCAB = {"working", "gated", "closed", "open", "armed", "achieved",
+         "blocked", "untested", "n-a"}
+
+try:
+    inv = json.load(open("docs/research/inventory.json", encoding="utf-8"))
+except (OSError, ValueError) as e:
+    print(f"   FAIL inventory.json unreadable: {e}")
+    sys.exit(1)
+
+legend = set(inv.get("capabilities", {})) - {"notes"}
+bad, checked = [], 0
+for f in inv.get("firmwares", []):
+    row = f"{f.get('model', '?')} {f.get('id', '?')}"
+    for cap, val in f.get("capabilities", {}).items():
+        if cap == "notes":
+            if not isinstance(val, str):
+                bad.append(f"   FAIL {row}: notes must be a string")
+            continue
+        checked += 1
+        if cap not in legend:
+            bad.append(f"   FAIL {row}: capability {cap!r} is not in the legend "
+                       f"(add it to 'capabilities' and the skill together)")
+        if not isinstance(val, str) or val.strip() not in VOCAB:
+            bad.append(f"   FAIL {row}: {cap}={val!r} is not one of "
+                       f"{' '.join(sorted(VOCAB))} — move the prose to capability_detail")
+    detail = f.get("capability_detail", {})
+    if not isinstance(detail, dict):
+        bad.append(f"   FAIL {row}: capability_detail must be an object")
+        continue
+    for cap, text in detail.items():
+        if cap not in legend:
+            bad.append(f"   FAIL {row}: capability_detail key {cap!r} is not in the legend")
+        if not isinstance(text, str) or not text.strip():
+            bad.append(f"   FAIL {row}: capability_detail.{cap} must be a non-empty string")
+        elif cap not in f.get("capabilities", {}):
+            bad.append(f"   FAIL {row}: capability_detail.{cap} has no matching capability")
+
+print("\n".join(bad) if bad else f"   {checked} capability cells, all in vocabulary")
+sys.exit(1 if bad else 0)
+PY
+
+step "10/10 no payloads from the denylist"
+bash scripts/check-payloads.sh || fail=1
 
 if [ "$fail" -eq 0 ]; then
   printf '\nOK — repo checks clean\n'

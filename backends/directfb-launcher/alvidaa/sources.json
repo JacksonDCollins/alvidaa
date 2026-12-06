@@ -1,0 +1,25 @@
+{
+  "upstream": "https://github.com/carteakey/alvidaa",
+  "revision": "28e771c8fbb6e10bbbfc5a3a63d78a2e9a614163",
+  "referenceFiles": {
+    "LICENSE": "a4b4558d77d6874e5bf64d2c9e2d68dae19a962398de7638b13b75a908543d24",
+    "device-art.cjs": "3ed5ef9f9ae6d481f3c4e4160b7eeae607b16bb00476a3a61393c0df4b34b862",
+    "input-art/README.md": "42529086ee9ff3ac6b502b726c34cc52edc07f04cae58df997b7f84d8a97d8ac",
+    "input-art/box.svg": "1ab81236e5851de311c482acdae414b02599289d1133170909ac108b35a6034e",
+    "input-art/cast.svg": "0889fbcc982d733d1099de6bb3042f9996985bd72115f2721f5a1134d7582e0d",
+    "input-art/cpu.svg": "1774ab1ec29aea60b01c660b6a21a79402e74c1f4be151035edc7779d2439c77",
+    "input-art/disc.svg": "1b39368f9bf95fed432a71aba057c36142f442eb48d361711935eb1f8b94ed54",
+    "input-art/gamepad-2.svg": "7771f61906f9a7721169f2698eda544a56adbd2c7fb697a89de32dfad2794bb8",
+    "input-art/monitor.svg": "3a13af1a7b33750cc5afacb620d62cd0bcd6516e87dfb77a973a1b464ecf3484",
+    "input-art/tv.svg": "b339526e65ad51f986531402a3ad784804354d1060d0dc0d9e16021550dba336",
+    "input-art/usb.svg": "ebd7623773b5e2b5babb62d74645833535bd94d97afe24f7a681ba093244c1d9",
+    "wallpaper.cjs": "068df2f8688e075d1a7b9fa2a29d370b028a6423f4edb306f776ee95a4d2c7c7"
+  },
+  "jsonLibrary": {
+    "url": "https://raw.githubusercontent.com/kazuho/picojson/v1.3.0/picojson.h",
+    "sha256": "5ddf7276d04926da7be243e7af49258e78cc27278ee9097ba45b942c7a6b5f9d",
+    "license": "BSD-2-Clause (included in header)",
+    "localPatch": "vendor/initialize-null.patch",
+    "patchedSha256": "ed0cc0add93d06627f6a54359137d4296b595031403f4d7932f704b3cf4a3ad7"
+  }
+}
