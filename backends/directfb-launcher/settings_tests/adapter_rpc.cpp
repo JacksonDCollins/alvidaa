@@ -789,11 +789,14 @@ static void capabilityDiscoveryTests(){
         ui.activate(unsigned(Category::Sound));
         // Before worker finishes probing, Sound has rows; ticking dynamically hides unsupported DTS/Headphone/Bluetooth rows.
         bool changed=false;
-        for(int i=0;i<150;++i){
+        for(int i=0;i<400;++i){
             service.ownership(true,1);
             if(ui.tick(settingsMonotonicMs()))changed=true;
             auto rows=ui.rows();
-            if(!hasLabel(rows,"Bluetooth audio devices")&&!hasLabel(rows,"Headphone volume")&&!hasLabel(rows,"Surround sound"))break;
+            if(!hasLabel(rows,"Bluetooth audio devices")&&!hasLabel(rows,"Headphone volume")&&
+               !hasLabel(rows,"HDMI eARC")&&!hasLabel(rows,"Surround sound")&&
+               !hasLabel(rows,"Dialogue clarity")&&!hasLabel(rows,"Bass boost")&&
+               !hasLabel(rows,"TruVolume"))break;
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         assert(changed);
