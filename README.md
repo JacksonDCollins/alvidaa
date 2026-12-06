@@ -1,129 +1,136 @@
-# alvidaa 👋
+# alvidaa
 
-![alvidaa launcher, live on a Hisense VIDAA TV — clock, inputs with live
-signal, and real app icons, captured from the TV itself](docs/img/launcher-home.png)
+**Replace the ad-filled VIDAA home screen with your own.** A clock, your HDMI
+inputs, your real apps — nothing sponsored, nothing recommended, running on a
+Hisense TV you own.
 
-Two projects in one repo. 
+![The alvidaa launcher live on a Hisense VIDAA TV: a clock, HDMI inputs with
+live signal, and real app icons — captured from the TV itself](docs/img/launcher-home.png)
 
-1. **A launcher** — a self-installed, self-hosted home screen for Hisense
-   **VIDAA** TVs: a clock, your HDMI inputs with live signal, your real
-   apps. Nothing sponsored. The TV installs the page itself as a native
-   app through its own hidden APIs (or over a bridge without root)
-   
-2. **Root** — and more importantly: the first publicly documented root
-   path for 2024+ VIDAA firmware (as far as public record shows). A
-   browser-exposed file bridge, a sandbox escape found by reading an
-   errno, a production boot hook, and a key-only SSH shell — no hardware,
-   no flashed partitions, verified boot still green.
+Every Hisense VIDAA TV boots to the same thing: sponsored tiles, an app store
+you never open, "recommendations" for services you don't pay for. alvidaa gives
+you a home screen that is only what you put on it, installed by the TV itself
+through its own APIs, and designed so every step can be undone.
 
-Everything runs on a TV you own, through the TV's own APIs, and every step is designed to be undone. Built with — and designed for — AI coding sessions: point your agent at [AGENTS.md](AGENTS.md); the prompt ladder  that worked is in [the prompt ladder](docs/project/HACK-YOUR-OWN.md).
+**Read it as a site:** <https://carteakey.github.io/alvidaa/>
 
-What this repo publishes, and what it deliberately does not:[docs/DISCLOSURE.md](docs/DISCLOSURE.md).
+---
 
-**Read it as a site:** <https://carteakey.github.io/alvidaa/> 
+## What you get
 
-## Start here
+- A full-screen home: **clock, your HDMI inputs** (with live-signal detection
+  and auto-focus), and **your real apps** as tiles. No ads, no store, no feed.
+- **Installs itself** as a native "Home" app through VIDAA's own web-app APIs.
+- **Reversible by design** — uninstall the app or stop the server and the stock
+  home returns. Nothing is flashed; verified boot stays untouched.
+- Runs **entirely on your LAN**, on a TV you own, over the same control channel
+  the official Hisense remote app uses.
 
-| If you want to… | Go to |
+## What works, and what it doesn't
+
+Set expectations before you install — especially if your reason for installing
+is a cleaner, calmer screen for the family.
+
+**Still works, untouched:**
+
+| | |
 | --- | --- |
-| **replace your home screen** — no root, reversible | [Quickstart — the launcher](#quickstart--the-launcher) |
-| **root the TV** | [docs/models/](docs/models/) — match your model *and* firmware string, then read [SECURITY.md](SECURITY.md) |
-| **see what works on which TV** | [Tested models](#tested-models) and [EXPLOITS.md](docs/research/EXPLOITS.md) |
-| **contribute a report** | [TESTED-MODELS.md](docs/research/TESTED-MODELS.md) — PR, not issue |
-| **understand what's published and why** | [DISCLOSURE.md](docs/DISCLOSURE.md) |
+| **Netflix and every other app** | They open exactly as before. alvidaa only replaces the *home screen*; app tiles come from the TV's own catalogue and launch over the normal channel. |
+| **Live TV, HDMI inputs, Settings** | All native functions stay. The remote works as usual; keys `1`–`9` become tile shortcuts. |
+| **Going back** | Uninstall the Home app (Lane 1) or flip the kill-switch (Lane 2) and the stock launcher is back. |
 
-## The two lanes
+**What it does *not* do — read this:**
 
-```
-LANE 1 — the launcher (no root needed)
+- **It is not a content filter or parental control.** alvidaa removes the
+  sponsored tiles and recommendations *on the home screen* — the billboard you
+  see every time the TV turns on. It does **not** filter ads or content *inside*
+  apps (Netflix, YouTube and the rest show whatever they show). If you need
+  in-app content controls, use each app's own parental settings.
+- **Ads and telemetry at the network level** are a separate job. Pair alvidaa
+  with **DNS blocking** on your router to stop the TV phoning home; see
+  [Configure & harden](#configure--harden).
+- **Lane 1 shows the stock home for about a second** before the launcher takes
+  over, and needs an always-on box (a Pi or spare PC) to stay up. The rooted
+  Lane 2 removes both limits.
 
-┌─────────────┐   WebSocket    ┌──────────────────┐   MQTT/TLS 36669   ┌─────────┐
-│ TV browser  │ ◄────────────► │ server (Pi)      │ ◄────────────────► │ VIDAA   │
-│ canvas page │  JSON pushes   │ config + watcher │  RemoteNow control │ TV      │
-└─────────────┘                └──────────────────┘                    └─────────┘
+## Two ways to run it
 
-LANE 2 — the root chain (see the 50A51HUV guide)
+| | **Lane 1 — launcher (recommended)** | **Lane 2 — native on-TV (advanced)** |
+| --- | --- | --- |
+| **Root needed** | No | Yes |
+| **Needs** | Paired TV + a small always-on box (Pi/PC) | A root hook on the TV |
+| **Reversible** | Uninstall the app / stop the server | Kill-switch; backups kept on-device |
+| **Works on** | This VIDAA generation broadly (see matrix) | Model- and firmware-specific |
+| **Status** | Safe, the 90% path | The 2.0 end state; root path is being patched by the vendor |
 
-cert-gated MQTT ─► browser file bridge ─► ../ escape ─► unauth local API
-    ─► rc.local boot hook ─► root at every boot ─► key-only SSH
-```
+**Start with Lane 1.** It needs no root and is fully reversible. Lane 2 turns
+the TV into a standalone appliance but requires the model-specific root chain —
+most people never need it. Details: [the two lanes](docs/launcher/LANES.md).
 
-Lane 1 has been tested on the model below; compatibility with other models and firmware remains to be established. Lane 2 is **model-specific** (SoC and
-partition layout bite there) and is documented stage by stage in [the 50A51HUV guide](docs/models/50A51HUV/09.01O.P0813/README.md).
+## Quickstart — Lane 1
 
-## Quickstart — the launcher
+You need the VIDAA client certificate (extracted from the official app), then
+you pair, serve, and install. About ten minutes.
+
+**1. Extract the 2024 client certificate.** Unzip
+`res/raw/client_mobile_android.p12` from the VIDAA Smart TV APK, then:
 
 ```sh
-# 1. the 2024 client cert (the full story: docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md)
-#    unzip res/raw/client_mobile_android.p12 from the VIDAA Smart TV APK, then
 openssl pkcs12 -legacy -in client_mobile_android.p12 \
   -passin pass:186e990688070325a1c4b0ce275d2388 \
   -clcerts -nokeys -out server/keys/vidaa_cert.pem
 openssl pkcs12 -legacy -in client_mobile_android.p12 \
   -passin pass:186e990688070325a1c4b0ce275d2388 \
   -nocerts -nodes -out server/keys/vidaa_key.pem
-
-# 2. pair (TV shows a 4-digit code; type it when asked)
-cd server && python3 -m venv venv && ./venv/bin/pip install paho-mqtt
-TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
-
-# 3. serve
-./venv/bin/python vidaa_server.py <tv-ip> 8765
-
-# 4. on the TV: browser -> http://<server-ip>:8765/ -> "+ INSTALL AS APP"
-#    -> OK -> restart TV -> open "Home"
 ```
 
-Harden `server/config.json` (hide preset apps, rename tiles, set `"autoSwitch": true` to auto-jump to a single active HDMI input on boot, or toggle the watcher) — it is read live. The launcher renders at 1080p (`?540p` fallback), caches tiles in `localStorage` for instant cold paint, auto-focuses active HDMI signals, and binds remote keys `1`–`9` as tile hotkeys. Production deployment on an always-on box:
+> The full story of why this cert exists:
+> [findings 01 — the MQTT bridge](docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md).
 
-[DEPLOY.md](docs/launcher/DEPLOY.md). Roadmap for shimming and modifying the native stock launcher (`/APPS/channelA/hisenseUI/`) directly on rooted TVs: [LAUNCHER_V2.md](docs/launcher/LAUNCHER_V2.md). One server per TV — the paired MQTT identity is exclusive.
+**2. Pair with the TV.** It shows a 4-digit code; type it when asked.
 
-## Quickstart — root
+```sh
+cd server && python3 -m venv venv && ./venv/bin/pip install paho-mqtt
+TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
+```
 
-Root is **model- and firmware-specific**: the chain that works on a 50A51HUV
-does nothing on a 100U7Q. Start at [docs/models/](docs/models/), match the model
-*and* the firmware string exactly, and read that guide end to end before
-touching anything. [SECURITY.md](SECURITY.md) has the disclosure stance.
+**3. Serve the launcher.**
 
-The MTK9602 chain in one line: the browser bridge that installs the launcher can
-be walked past its sandbox (`../`), the file API behind it is unauthenticated,
-and a boot script executes a writable file as root — after that it is a static
-dropbear and five hook versions. Full detail:
-[the 50A51HUV guide](docs/models/50A51HUV/09.01O.P0813/README.md).
+```sh
+./venv/bin/python vidaa_server.py <tv-ip> 8765
+```
 
-The recon probe ([launcher/recon.html](launcher/recon.html)) includes write
-probes and a root hook installation action; inspect it before use. Installing
-the hook changes your TV's boot behaviour.
+**4. Install it on the TV.** Open the TV browser →
+`http://<server-ip>:8765/` → **+ INSTALL AS APP** → OK → restart the TV →
+open **Home**.
 
-## The docs
+For an always-on deployment (systemd on a Pi), see
+[DEPLOY.md](docs/launcher/DEPLOY.md). **One server per TV** — the paired MQTT
+identity is exclusive, and two servers kick each other off the broker.
 
-| Doc | What it is |
-| --- | --- |
-| [docs/](docs/README.md) | **The map** — every guide, finding and tool, with where to start |
-| [docs/models/](docs/models/) | Model- and firmware-specific root guides — 50A51HUV, HE40, 100U7Q, 75UR9S, 43Q60SEVS |
-| [EXPLOITS.md](docs/research/EXPLOITS.md) | Method inventory: tested devices, evidence, outcomes and limits |
-| [AGENTS.md](AGENTS.md) | Briefing for AI sessions working in this repo |
-| [TODO.md](TODO.md) | Open work, ordered — loose ends and the catalogue refactor plan |
+## Configure & harden
 
-## Repo layout
+`server/config.json` is read live — edit it and the launcher updates:
 
-The repository root is the launcher product; the root research is filed by
-model and firmware.
+- **`only` / `hidden` / `rename`** — show just the apps you want, hide the rest,
+  rename tiles.
+- **`autoSwitch: true`** — jump straight to a single active HDMI input on boot.
+- **`watcher`** — the poll that bounces the TV back to your Home screen.
 
-| Path | What |
-| --- | --- |
-| `launcher/`, `server/` | the launcher (the default, no-root lane) |
-| `docs/models/<Model>/<FW>/` | per-model root guides, evidence and modding |
-| `docs/research/` | cross-model inventory, method catalogue, tested-models guide, patched-firmware playbook |
-| `docs/launcher/` | launcher deployment and v2 roadmap |
-| `docs/project/` | story and the AI prompt ladder |
-| `tools/` | scripts used by the guides |
+The launcher renders at 1080p (`?540p` fallback), caches tiles for an instant
+cold paint, and binds remote keys `1`–`9` as hotkeys.
 
-## Tested models
+**For the ad/telemetry side of privacy**, block VIDAA's telemetry and ad
+endpoints at your router's DNS. The launcher removes the home-screen billboard;
+DNS blocking stops the data going out. Context and endpoint notes live in
+[the project story](docs/project/STORY.md) and
+[SECURITY.md](SECURITY.md).
 
-The compact scan — model / firmware / launcher / root / who. The full table
-with every field lives in [TESTED-MODELS.md](docs/research/TESTED-MODELS.md);
-both regenerate from `docs/research/inventory.json`.
+## Compatibility
+
+Model / firmware / launcher / root / who. The full table with every field is in
+[TESTED-MODELS.md](docs/research/TESTED-MODELS.md); both regenerate from
+[`inventory.json`](docs/research/inventory.json).
 
 <!-- INVENTORY:START -->
 | Model | Firmware | Launcher | Root | Tested by |
@@ -146,9 +153,73 @@ both regenerate from `docs/research/inventory.json`.
 | 43A5FE | V0010.09.09A.P0930 | working | achieved | @community |
 <!-- INVENTORY:END -->
 
-**Report yours by PR, not issue** — add a firmware entry to [inventory.json](docs/research/inventory.json) (single source of truth; fields and where to find them: [TESTED-MODELS.md](docs/research/TESTED-MODELS.md)) and run `scripts/gen-inventory.py` — every table in the repo regenerates from it.
+**Report yours by PR, not issue** — add a firmware entry to
+[inventory.json](docs/research/inventory.json) (the single source of truth) and
+run `scripts/gen-inventory.py`; every table in the repo regenerates from it. A
+report without a model and firmware string stays in
+[TESTED-MODELS.md](docs/research/TESTED-MODELS.md) until someone fills the gaps —
+that is the entry bar, not a judgement on the report.
 
-## Contributors
+## Root research (advanced — own-TV only)
+
+Beyond the launcher, this repo documents the first publicly recorded root path
+for 2024+ VIDAA firmware: a browser-exposed file bridge, a sandbox escape found
+by reading an errno, a production boot hook, and a key-only SSH shell — **no
+hardware, no flashed partitions, verified boot still green.**
+
+Root is **model- and firmware-specific**: the chain that works on a 50A51HUV
+does nothing on a 100U7Q. If you go here, start at [docs/models/](docs/models/),
+match your model **and** firmware string exactly, read that guide end to end,
+and read [SECURITY.md](SECURITY.md) first. The recon probe
+([launcher/recon.html](launcher/recon.html)) includes write probes and a
+hook-install action — inspect it before use; installing the hook changes your
+TV's boot behaviour.
+
+The reference chain, stage by stage:
+[the 50A51HUV guide](docs/models/50A51HUV/09.01O.P0813/README.md).
+
+## Security & disclosure
+
+The weaknesses behind the root path were reported to Hisense/VIDAA Product
+Security on 2026-10-29 and logged as **`VIDAA-PSIRT-2026-005`**. The vendor
+considers the root path already fixed on most devices, with OTA fixes landing
+for the rest; the MQTT authentication issue is under investigation. This repo
+stays public because the material was already public and mirrored before the
+report.
+
+Accepting Hisense's OTA fixes means giving up root; keeping root means declining
+those patches. Both are defensible — choose deliberately. Full stance:
+[SECURITY.md](SECURITY.md) · what is and isn't published:
+[DISCLOSURE.md](docs/DISCLOSURE.md).
+
+Everything here is for a TV **you own**, LAN-local, with no DRM circumvention.
+Device keys and tokens live in `server/keys/` (gitignored) — never commit them.
+
+## Docs
+
+| Doc | What it is |
+| --- | --- |
+| [docs/](docs/README.md) | The full map — every guide, finding and tool |
+| [docs/models/](docs/models/) | Per-model, per-firmware root guides |
+| [LANES.md](docs/launcher/LANES.md) | The two launcher lanes, in depth |
+| [DEPLOY.md](docs/launcher/DEPLOY.md) | Always-on launcher deployment |
+| [EXPLOITS.md](docs/research/EXPLOITS.md) | Method inventory: devices, evidence, outcomes |
+| [STORY.md](docs/project/STORY.md) | How this was found — the build log turned write-up |
+| [AGENTS.md](AGENTS.md) | Briefing for AI sessions working in this repo |
+| [TODO.md](TODO.md) | Open work, ordered |
+
+Both JSON files in `docs/research/` are the source of truth; the tables are
+generated. Edit the JSON, never the tables.
+
+## Credits
+
+Built on the shoulders of
+[Bananamafia's hisensehax](https://bananamafia.dev/post/hisensehax/),
+[d3nd3/Hisense-mqtt-keyfiles](https://github.com/d3nd3/Hisense-mqtt-keyfiles),
+[Krazy998/mqtt-hisensetv](https://github.com/Krazy998/mqtt-hisensetv),
+[stevene1919/hisense_vidaa](https://github.com/stevene1919/hisense_vidaa) and
+[Zfinix/vidaa-launcher](https://github.com/Zfinix/vidaa-launcher) (mechanism
+reference only — this is an independent implementation).
 
 <p class="contrib">
 <a href="https://github.com/carteakey" title="carteakey — the project, 50A51HUV / MTK9602"><img src="https://github.com/carteakey.png?size=96" width="56" height="56" alt="carteakey"></a>
@@ -163,48 +234,8 @@ Community reports: [u/pavanjadhaw](https://reddit.com/user/pavanjadhaw) ·
 [u/LulzTigre](https://reddit.com/user/LulzTigre) ·
 u/Affectionate-End-601 · u/Wing-Tsit-Chong · u/____dls · u/uzueta
 
-A report without a model and firmware string stays in
-[TESTED-MODELS.md](docs/research/TESTED-MODELS.md) until someone fills in the
-gaps; that is the entry bar, not a judgement on the report.
-
-### Finding your way around
-
-The repo is growing faster than its layout, so start from the index rather
-than the tree:
-
-- [docs/models/](docs/models/) — one page per **model and** firmware string. If your model is not listed there, it is not documented yet.
-- [EXPLOITS.md](docs/research/EXPLOITS.md) — every method, its evidence grade, and what already failed.
-- [inventory.json](docs/research/inventory.json) — the single source for every table in the repo. Edit the JSON; never the tables.
-- [AGENTS.md](AGENTS.md) — the briefing, including for an AI session doing the work.
-
-Prior art and the safety stance are in [Credits & safety](#credits--safety) below.
-
-## Credits & safety
-
-Built on the shoulders of [Bananamafia's hisensehax](https://bananamafia.dev/post/hisensehax/),
-[d3nd3/Hisense-mqtt-keyfiles](https://github.com/d3nd3/Hisense-mqtt-keyfiles),
-[Krazy998/mqtt-hisensetv](https://github.com/Krazy998/mqtt-hisensetv),
-[stevene1919/hisense_vidaa](https://github.com/stevene1919/hisense_vidaa) and
-[Zfinix/vidaa-launcher](https://github.com/Zfinix/vidaa-launcher) (mechanism
-reference only — this is an independent implementation).
-
-### How this was produced
-
-This project was built in AI coding sessions, and it seems dishonest not to
-say so plainly. The main models were **DeepSeek 4.1 Flash** and **GLM 5.3 Flash**, with
-others used for smaller pieces along the way.
-
-No system partitions were written during this research; verified boot stayed
-locked and green. Changes were designed to be reversible, but a complete
-teardown has not been verified: it also requires restoring any edited UI files
-and removing the root hook and its associated tools and configuration. The
-certificates and tokens in `server/keys/` are device credentials — never
-commit them.
-
-### Disclosure
-
-The findings here were reported to Hisense/VIDAA Product Security on
-2026-10-29 and logged as **`VIDAA-PSIRT-2026-005`**; their response is
-recorded in [docs/DISCLOSURE.md](docs/DISCLOSURE.md), which also states what
-this repo publishes and what it withholds. The reasoning behind publishing in
-parallel rather than waiting: [SECURITY.md](SECURITY.md).
+**How it was built:** this project was produced in AI coding sessions — mainly
+DeepSeek 4.1 Flash and GLM 5.3 Flash, with others for smaller pieces. No system
+partitions were written; verified boot stayed green. Point your own agent at
+[AGENTS.md](AGENTS.md); the prompt ladder that worked is in
+[HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md).
