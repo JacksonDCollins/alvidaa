@@ -1,6 +1,6 @@
 # alvidaa 👋
 
-![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
+![The alvidaa home screen on a Hisense VIDAA TV — a clock, HDMI inputs with live-signal badges, and your own apps, in place of the stock launcher's sponsored tiles. Captured from the TV itself.](docs/img/launcher-home.png)
 
 **[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->40<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->37<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
@@ -43,15 +43,27 @@ Two honest limits:
 
 ## Requirements
 
-**Lane 1 — the launcher (no root):**
+### Lane 1 — the launcher (no root)
 
-- A Hisense VIDAA TV you own, on the same LAN as the server — plus its **IP address** and **Wi-Fi MAC** (pairing needs the MAC).
-- The official **VIDAA Smart TV mobile app** package — the client certificate is extracted from it (`res/raw/client_mobile_android.p12`).
-- `openssl` with `-legacy` support, to read that certificate.
-- **Python 3** and `paho-mqtt`, for the server.
-- A small **always-on host** — a Raspberry Pi, NAS, or spare PC — so the launcher outlives your laptop sleeping. Any machine works for a quick trial.
+**One computer to act as the "server."** Besides the TV, this is the only machine you need. It runs a small program (`server/vidaa_server.py`) that talks to the TV and serves your home-screen page. Pick whatever you have:
 
-**Root lanes (2–4):** an exact **model + firmware** match in [docs/models/](docs/models/); Lane 2 additionally needs a **Go toolchain** to build the on-TV bridge. Root is model-specific — confirm your firmware string before starting.
+- a **Raspberry Pi** or **NAS** — cheap, silent, already on 24/7, so the launcher is always ready (best for daily use);
+- a **spare PC, Mac, or your laptop** — fine for trying it out, but the launcher only works while that machine is awake and on the network.
+
+It must be on the **same Wi-Fi / LAN as the TV**, and you run every command in **a terminal on that machine** — never on the TV itself.
+
+On that machine you'll also need:
+
+- **Python 3** and the `paho-mqtt` package (installed in step 2).
+- **`openssl`** with `-legacy` support, to read the TV certificate.
+- The official **VIDAA / RemoteNow mobile-app package**, to extract that certificate once (`res/raw/client_mobile_android.p12`).
+- Your **TV's IP address and Wi-Fi MAC** (both under Settings → Network on the TV; pairing needs the MAC).
+
+**Comfort level:** if you can open a terminal, run a few copy-paste commands, and edit a JSON file, Lane 1 is for you — no programming required.
+
+### Root lanes (2–4)
+
+An exact **model + firmware** match in [docs/models/](docs/models/) — root is model-specific, so confirm your firmware string first. Lane 2 also needs a **Go toolchain** to build the on-TV bridge. **Comfort level:** higher — you'll work in an SSH shell, follow a model-specific guide closely, and accept the trade-offs below.
 
 ---
 
@@ -71,6 +83,11 @@ All four deliver the same launcher UX. Lanes 1–2 share the canvas page, protoc
 </picture>
 
 Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](launcher/README.md), [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md), and [docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md).
+
+### What each lane costs you
+
+- **Lane 1 (no root) — lowest risk.** No firmware is modified and nothing is flashed; the TV keeps receiving updates and the warranty is untouched. Undo it any time by uninstalling the Home app. The only catch: the stock home flashes for about a second before the launcher loads, and your server machine has to stay on.
+- **Lanes 2–4 (root) — you take the TV off the leash.** These modify the TV's software to run the launcher (and more) on the set itself. In exchange you give up two things: **Hisense's OTA security updates** — accepting an update removes root, so keeping root means declining patches ([SECURITY.md](SECURITY.md)) — and, realistically, **your warranty**, since modifying the software is on you. The research writes nothing to read-only partitions and keeps verified boot green, so a permanent brick is unlikely but not impossible; a wrong step can leave the TV needing a documented recovery. Do this only on a set you own and don't mind tinkering with.
 
 ---
 
