@@ -202,9 +202,13 @@ static void test_trusted_paths(const std::string& tmp) {
     // A read-only view of writable storage is not an immutable system partition.
     const std::string ro_bind = "17 9 8:1 / /opt ro,nosuid shared:1 - ext4 /dev/a rw,data=ordered\n";
     const std::string ro_fs = "18 9 8:1 / /opt ro - ext4 /dev/a ro,data=ordered\n";
-    assert(!readonly_system_mount(ro_bind + ro_fs, "17"));
-    assert(readonly_system_mount(ro_bind + ro_fs, "18"));
-    assert(!readonly_system_mount(ro_bind + ro_fs, "19"));
+    const std::string ro_erofs = "19 9 8:2 / /mnt/tvroot ro - erofs /dev/block/dm-0 ro\n";
+    const std::string ro_erofs_bind = "20 9 8:2 / /mnt/tvroot ro - erofs /dev/block/dm-0 rw\n";
+    assert(!readonly_system_mount(ro_bind + ro_fs + ro_erofs + ro_erofs_bind, "17"));
+    assert(readonly_system_mount(ro_bind + ro_fs + ro_erofs + ro_erofs_bind, "18"));
+    assert(readonly_system_mount(ro_bind + ro_fs + ro_erofs + ro_erofs_bind, "19"));
+    assert(!readonly_system_mount(ro_bind + ro_fs + ro_erofs + ro_erofs_bind, "20"));
+    assert(!readonly_system_mount(ro_bind + ro_fs + ro_erofs + ro_erofs_bind, "21"));
     assert(!readonly_system_mount("18 9 8:1 / /opt rw - ext4 /dev/a ro\n", "18"));
     // Owner decision: only the mount root of a vendor data partition may be writable by others.
     const std::string data = "30 17 179:39 / /var/local rw,relatime - ext4 /dev/mmcblk0p39 rw\n"
@@ -231,6 +235,7 @@ static void test_trusted_paths(const std::string& tmp) {
     GuardConfig cfg;
     cfg.trusted_path_uid = me;
     cfg.startgui_path = base + "/opt/hisenseUI/startgui.sh";
+    cfg.secure_exec_path = base + "/mnt/tvroot/opt/hisenseUI/startgui.sh";
     cfg.stock_ui_exes.clear();
     cfg.stock_ui_exes.push_back(base + "/opt/hisenseUI/bin/SystemUI");
     cfg.lower_exes.clear();

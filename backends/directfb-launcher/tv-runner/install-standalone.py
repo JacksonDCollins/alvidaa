@@ -512,7 +512,7 @@ class SshBackend:
         cmd = (remote_applet('stat') + 'ro_root() { count=0; while read -r id parent dev root point flags rest; do '
                '[ "$point" = / ] || continue; root_id=$id; count=$((count+1)); set -- $rest; '
                'while [ "$#" -gt 3 ] && [ "$1" != - ]; do shift; done; '
-               '[ "$#" = 4 ] && [ "$1" = - ] && { [ "$2" = squashfs ] || [ "$2" = ext4 ]; } || return 1; '
+               '[ "$#" = 4 ] && [ "$1" = - ] && { [ "$2" = squashfs ] || [ "$2" = ext4 ] || [ "$2" = erofs ]; } || return 1; '
                'case ",$flags," in *,rw,*) return 1;; *,ro,*) :;; *) return 1;; esac; '
                'case ",$4," in *,rw,*) return 1;; *,ro,*) :;; *) return 1;; esac; '
                'done < /proc/self/mountinfo && [ "$count" = 1 ]; }; '

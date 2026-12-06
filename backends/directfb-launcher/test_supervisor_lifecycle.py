@@ -717,13 +717,20 @@ class SupervisorLifecycleTests(unittest.TestCase):
     def test_07_model_profile_loading_validation_and_systemui_handoff(self) -> None:
         models_json = HERE / 'models.json'
         # 1) All checked-in profiles load cleanly via --status.
+        status_env = self._make_env('t07_status')
+        hermetic_status = [
+            '--test-relaxed',
+            '--test-startgui', str(status_env['startgui']),
+            '--test-secure-exec', str(status_env['secure_exec']),
+            '--test-hisense-exe', str(self.fake_stock),
+        ]
         for pid, expected_q, expected_r, expected_rt in (
             ('mtk9602-hisenseui', 'lmq', 'lomodelrpc', '/dev/shm'),
             ('mtk9655-systemui', 'kmq', 'kimodelrpc', '/APPS/alvidaa/directfb/runtime'),
             ('mtk9618-systemui', 'auto', 'auto', '/dev/shm'),
         ):
             r = subprocess.run(
-                [str(self.supervisor), '--status', '--profile', str(models_json), '--profile-id', pid],
+                [str(self.supervisor), '--status', '--profile', str(models_json), '--profile-id', pid] + hermetic_status,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -738,7 +745,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
         # Explicit --runtime-dir overrides profile runtimeDir.
         r_override = subprocess.run(
             [str(self.supervisor), '--status', '--profile', str(models_json),
-             '--profile-id', 'mtk9655-systemui', '--runtime-dir', '/APPS/.alvidaa-test/runtime'],
+             '--profile-id', 'mtk9655-systemui', '--runtime-dir', '/APPS/.alvidaa-test/runtime'] + hermetic_status,
             check=True,
             capture_output=True,
             text=True,
@@ -817,7 +824,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
             'modelRpc': 'kimodelrpc',
             'procName': 'SystemUI',
             'startguiPath': str(env['startgui']),
-            'stockUiExes': ['/opt/hisenseUI/bin/SystemUI', str(fake_sysui)],
+            'stockUiExes': [str(env['dir'] / 'missing_SystemUI'), str(fake_sysui)],
             'lowerExes': ['/usr/local/bin/systemserver'],
             'uiUid': os.getuid(),
             'secureExecPath': str(env['secure_exec']),

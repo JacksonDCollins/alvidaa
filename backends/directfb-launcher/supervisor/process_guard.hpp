@@ -93,7 +93,7 @@ inline bool readonly_system_mount(const std::string& info, const std::string& id
         std::string mount_id, parent, dev, root, point, opts, sep, fs, source, super;
         if (!(fields >> mount_id >> parent >> dev >> root >> point >> opts) || mount_id != id) continue;
         while (fields >> sep && sep != "-") {}
-        if (!(fields >> fs >> source >> super) || (fs != "ext4" && fs != "squashfs")) return false;
+        if (!(fields >> fs >> source >> super) || (fs != "ext4" && fs != "squashfs" && fs != "erofs")) return false;
         auto ro = [](const std::string& flags) {
             std::string words = "," + flags + ",";
             return words.find(",ro,") != std::string::npos && words.find(",rw,") == std::string::npos;
@@ -534,7 +534,9 @@ struct GuardConfig {
 // the stock GUI and lower-service executables and the startgui.sh bind-mount target.
 inline bool resolve_guard_paths(GuardConfig& cfg, std::string& err) {
     std::vector<std::string> paths = cfg.configured_stock_ui_exes();
-    paths.insert(paths.end(), cfg.lower_exes.begin(), cfg.lower_exes.end());
+    if (cfg.require_lower_baseline) {
+        paths.insert(paths.end(), cfg.lower_exes.begin(), cfg.lower_exes.end());
+    }
     paths.push_back(cfg.startgui_path);
     paths.push_back(cfg.secure_exec_path);
     cfg.resolved_paths.clear();

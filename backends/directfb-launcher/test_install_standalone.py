@@ -849,10 +849,13 @@ case "$tool" in stat|rmdir) exec /usr/bin/"$tool" "$@";; *) exit 127;; esac''')
         self.root.chmod(0o1777)
         parent = str(self.root)
         row = '42 11 8:1 / / ro - squashfs /dev/sda1 '
-        for info in (row + 'rw\n', row + 'ro\n' + row + 'ro\n'):
+        erofs_row = '42 11 8:1 / / ro - erofs /dev/block/dm-0 '
+        for info in (row + 'rw\n', row + 'ro\n' + row + 'ro\n', erofs_row + 'rw\n'):
             mountinfo.write_text(info)
             with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
                 self.backend.check_rollback_paths([parent], sticky_leaf=parent)
+        mountinfo.write_text(erofs_row + 'ro\n')
+        self.backend.check_rollback_paths([parent], sticky_leaf=parent)
         mountinfo.write_text(row + 'ro\n')
         self.backend.check_rollback_paths([parent], sticky_leaf=parent)
         self.root.chmod(0o777)

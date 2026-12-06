@@ -93,11 +93,40 @@ That evidence should tell the two suspected causes apart:
 - a clean environment that still aborts, which would be a SystemUI teardown
   limitation.
 
+## Third trial (2026-12-04, `2fd7c05`, `trial --allow-reboot`)
+
+@rtype-cpu ran the integrated branch via `install-standalone.py trial --allow-reboot`
+(boot hook not installed):
+
+- `doctor` and `mktemp`-free staging passed.
+- Takeover, GPU first frame, catalogue (`available: true`, `sideLoadedTiles: 13`,
+  `sideLoadedTilesRefused: 1`), YouTube → Home (`native-return`, rule `launcher`),
+  and `tile_psx` → self-exit → `native-return` (`tile_<Id>` end-to-end) all passed.
+- Stop file triggered `supervisor-exit` (override removed, lower services unchanged,
+  `rebootRequired`) → `controlled-reboot` (`stop-file`), installer exited `3` as
+  designed, and the TV booted back into stock/Lane 3 cleanly.
+- `diag-restore.json` recorded `stockRespawns: []` and `stockSurvivedWindow: false`
+  (APM did not respawn `SystemUI` within the 8 s window).
+
+Two path-trust blockers surfaced during that trial and are now integrated:
+
+1. **Read-only `erofs` mounts rejected (`process_guard.hpp`, `install-standalone.py`):**
+   `/` (`root 775`), `/mnt/tvroot` (`root 777`), and `/mnt/tvroot/opt/hisenseUI`
+   (`uid 311`, `0551`) all sit on read-only `erofs` mounts. Both
+   `readonly_system_mount()` (checking `/proc/self/mountinfo` by `mnt_id` with
+   `ro` mount + `ro` superblock, avoiding 32-bit `statvfs()` `EOVERFLOW` on
+   `erofs`) and `install-standalone.py`'s `ro_root()` check now whitelist `erofs`
+   alongside `ext4` and `squashfs`.
+2. **World-writable `/APPS` mount root:** `/APPS` (and `/var/local`) is `root 777`
+   with no sticky bit on writable `ext4`. Both `resolve_trusted_path()`
+   (`vendor_data_root()`) and `install-standalone.py` now tolerate exactly a
+   vendor data mount root (with a warning) while still requiring root ownership
+   and `chattr +i` folder protection on subdirectories beneath it.
+
 ## Not run
 
-- The integrated code on this TV: symlink resolution, the model-record rule,
-  `tile_<Id>` ids, the profile switches, the reboot restore and its cooldown,
-  and the diagnostics.
+- The integrated `erofs` + `vendor_data_root()` path-trust fixes without any
+  test-only exception, plus the `d652f50` in-process STR standby/resume fix.
 - Standby/power-off with the launcher active; required before enabling the boot hook.
 - The boot hook and cold boot.
 - The Exit key, since the remote has none.
