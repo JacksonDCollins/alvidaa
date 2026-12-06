@@ -124,8 +124,11 @@ Settings handoff, explicitly consented trial expiry or explicit restore can requ
 unmount, the original script hash (when a takeover occurred), unchanged lower
 services and a persistent marker. A concurrent restore or same-boot request
 cannot issue a second reboot. An unreadable/corrupt marker blocks takeover;
-a prior failure marker keeps the next boot on stock. Inspect the state before
-using `enable --clear-fallback`. MTK9602 always restores in place.
+on that profile a failure keeps the rest of that boot on stock and the reboot
+marker's cooldown covers later boots; inspect the state before using
+`enable --clear-fallback`. MTK9602 always restores in place:
+after a failure the supervisor restores stock and takes over again, and keeps
+stock for the rest of the boot only after three short-lived restarts in a row.
 
 A UI exit, first-frame timeout, supervisor/watchdog loss or stop signal cannot distinguish
 standby from a crash. These do **not** trigger an automatic reboot. If stock

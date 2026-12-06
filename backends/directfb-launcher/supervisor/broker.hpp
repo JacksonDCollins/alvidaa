@@ -115,10 +115,33 @@ public:
     bool settle_armed() const { return settle_armed_; }
     uint64_t settle_deadline_ms() const { return settle_deadline_ms_; }
 
-    bool fail() {
+    // The UI ended its session itself; its reason is a short fixed word, not vendor data.
+    void log_session_end(const std::string& action, const std::string& detail) {
+        if (!cb_.log_json) return;
+        picojson::object o;
+        o["stage"] = picojson::value(std::string("session-ended"));
+        o["action"] = picojson::value(action);
+        o["detail"] = picojson::value(detail.substr(0, 64));
+        o["pending"] = picojson::value(pending_);
+        o["native"] = picojson::value(native_);
+        o["route"] = picojson::value(route_);
+        cb_.log_json(picojson::value(o).serialize());
+    }
+
+    // The caller's line and the row being handled name which rule failed in the log.
+    bool fail(int line = __builtin_LINE()) {
         cancel_settle();
         if (!failed_) {
             failed_ = true;
+            if (cb_.log_json) {
+                picojson::object o;
+                o["stage"] = picojson::value(std::string("broker-fail"));
+                o["line"] = picojson::value(static_cast<double>(line));
+                o["row"] = picojson::value(row_stage_);
+                o["pending"] = picojson::value(pending_);
+                o["native"] = picojson::value(native_);
+                cb_.log_json(picojson::value(o).serialize());
+            }
             if (cb_.send) {
                 cb_.send("cancel\n");
             }
@@ -147,6 +170,9 @@ public:
         if (failed_) return false;
         std::string stage;
         if (!json_string(row, "stage", stage)) return true;
+        row_stage_ = stage;
+        std::string action;
+        if (json_string(row, "action", action) && action.size() <= 32) row_stage_ += ":" + action;
 
         if (stage == "session") {
             return handle_session(row);
@@ -612,7 +638,7 @@ private:
             return true;
         }
         if (source_generation_ != 0 && has_gen && gen == source_generation_) {
-            if (action == "stop" || action == "failure") failed_ = true;
+            if (action == "stop" || action == "failure") { log_session_end(action, detail); failed_ = true; }
             return true;
         }
         if (source_generation_ != 0 && has_gen && gen > source_generation_) {
@@ -708,6 +734,7 @@ private:
             return true;
         }
         if (action == "stop" || action == "failure") {
+            log_session_end(action, detail);
             failed_ = true;
             return true;
         }
@@ -1006,6 +1033,16 @@ private:
         }
 
         // activation
+        if (!active) {
+            // Says which condition a launch that never confirms is stuck on (finding 151).
+            const bool session_ok = cur_session == std::to_string(timestamp_);
+            const bool fresh = current_.valid && status_.valid &&
+                               current_.revision > baseline_ && status_.revision > baseline_;
+            log_waiting(std::string("activation") + (session_ok ? "" : " session") + (fresh ? "" : " stale") +
+                            (cur_source == source_name_ ? "" : " source") +
+                            (is_our_app_status_id(st_app_id) ? "" : " app"),
+                        cur_source, st_app_id, st_status);
+        }
         activated_ = active;
         if (activated_) active_revision_ = rev;
         send_line("state " + std::to_string(generation_) + " " + (active ? route_ : std::string("none")) +
@@ -1079,6 +1116,7 @@ private:
     std::string settle_key_;
     uint64_t left_at_;
     std::set<std::string> wait_logged_;
+    std::string row_stage_;
     std::map<std::string, std::string> idle_app_status_;
     bool has_return_receipt_;
     std::string return_receipt_rule_;

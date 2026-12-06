@@ -547,10 +547,13 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 self._base_args(env) + ['--run', '--first-frame-timeout-ms', '600'],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=90,
             )
             self.assertEqual(r.returncode, 1)
             self.assertIn('first-frame-timeout', r.stdout)
+            # The launcher goes back up three times before stock is kept.
+            self.assertEqual(r.stdout.count('"stage":"launcher-restart"'), 3)
+            self.assertEqual(r.stdout.count('"stage":"watchdog-armed"'), 4)
             self.assertFalse(env['sim_mount'].exists())
             restored_pids = find_pids_for_exe(self.fake_stock)
             self.assertEqual(len(restored_pids), 1, 'stock must be restored after first-frame timeout')
@@ -559,17 +562,6 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertEqual(fb['bootId'], 'boot-1111-aaaa')
             self.assertEqual(fb['reason'], 'first-frame-timeout')
             self.assertTrue(fb['recovered'])
-
-            # Second run on the SAME boot_id must refuse takeover to prevent boot loops.
-            r2 = subprocess.run(
-                self._base_args(env) + ['--run', '--first-frame-timeout-ms', '600'],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(r2.returncode, 0)
-            self.assertIn('fallback-active-for-boot', r2.stdout)
-            self.assertEqual(find_pids_for_exe(self.fake_stock), restored_pids, 'stock PID must remain untouched')
         finally:
             stock.poll()
             self._kill_all_stock()
@@ -583,10 +575,11 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 self._base_args(env) + ['--run', '--first-frame-timeout-ms', '5000'],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=90,
             )
             self.assertEqual(r.returncode, 1)
             self.assertIn('ui-exited-code-139', r.stdout)
+            self.assertEqual(r.stdout.count('"stage":"launcher-restart"'), 3)
             self.assertFalse(env['sim_mount'].exists())
             self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
             fb = json.loads((env['boot_state'] / 'fallback.json').read_text(encoding='utf-8'))

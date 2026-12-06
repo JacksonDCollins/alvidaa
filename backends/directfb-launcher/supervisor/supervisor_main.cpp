@@ -734,9 +734,10 @@ int run_supervisor(const CliOptions& opt) {
         emit_stage("disabled", "uninstall in progress");
         return 0;
     }
-    // Boot-loop prevention: if fallback already triggered on this boot, stay on stock.
+    // Profiles that restore stock by rebooting cannot retry in place: a failure on this
+    // boot still means stock for the rest of it (later boots: the reboot marker cooldown).
     FallbackMarker prev_fb = read_fallback_marker(opt.guard);
-    if (prev_fb.valid && prev_fb.boot_id == boot_id) {
+    if (opt.guard.restore_reboot && prev_fb.valid && prev_fb.boot_id == boot_id) {
         picojson::object o;
         o["stage"] = picojson::value(std::string("fallback-active-for-boot"));
         o["bootId"] = picojson::value(boot_id);
@@ -923,6 +924,31 @@ int run_supervisor(const CliOptions& opt) {
     std::string stop_cause;
     bool settings_reboot = false;
     RestoreResult restored;
+    // Owner decision (finding 151): a launcher that fails goes back up, not to stock for
+    // good. Stock is kept only after three restarts in a row that did not last a minute.
+    uint64_t frame_ms = 0;
+    int failed_starts = 0;
+    auto rediscover_stock = [&]() -> bool {
+        std::vector<ProcIdentity> found;
+        const std::vector<std::string> return_exes = opt.guard.effective_stock_ui_exes();
+        for (int i = 0; i < 50; ++i) {
+            found = scan_processes_by_exes(opt.guard.proc_root, return_exes);
+            if (found.size() == 1) break;
+            sleep_ms(100);
+        }
+        if (found.size() != 1) {
+            is_failure = true;
+            failure_reason = found.empty() ? "stock-missing-on-return" : "stock-ambiguous-on-return";
+            return false;
+        }
+        if (opt.guard.require_stock_uid311 && !found[0].all_uids_equal(opt.guard.ui_uid)) {
+            is_failure = true;
+            failure_reason = "stock-uid-mismatch-on-return";
+            return false;
+        }
+        stock_gui = found[0];
+        return true;
+    };
     // Tail of the UI's stdout/stderr, kept for the restore diagnostics only.
     std::string ui_output_tail;
     auto keep_ui_output = [&](const char* data, size_t n) {
@@ -965,6 +991,7 @@ int run_supervisor(const CliOptions& opt) {
 
         is_failure = false;
         failure_reason.clear();
+        frame_ms = 0;
         bool stock_settings_handoff = false;
         pid_t ui_pid = -1;
         int fd1_r = -1, fd2_r = -1, fd3_r = -1, fd4_w = -1, fd6_w = -1, fd8_r = -1;
@@ -1405,6 +1432,7 @@ int run_supervisor(const CliOptions& opt) {
                             registered = json_int(obj, "result", res_code) && res_code == 0;
                         } else if (stage == "first-frame") {
                             first_frame = true;
+                            frame_ms = monotonic_ms();
                             native_drawing = ready && registered;
                             emit_stage("first-frame");
                         } else if (stage == "redraw") {
@@ -1522,25 +1550,18 @@ int run_supervisor(const CliOptions& opt) {
         ret_ev["trigger"] = picojson::value(trigger);
         emit_json(ret_ev);
 
-        // Re-discover the current stock UI identity before re-takeover.
-        std::vector<ProcIdentity> found;
-        const std::vector<std::string> return_exes = opt.guard.effective_stock_ui_exes();
-        for (int i = 0; i < 50; ++i) {
-            found = scan_processes_by_exes(opt.guard.proc_root, return_exes);
-            if (found.size() == 1) break;
-            sleep_ms(100);
-        }
-        if (found.size() != 1) {
-            is_failure = true;
-            failure_reason = found.empty() ? "stock-missing-on-return" : "stock-ambiguous-on-return";
-            break;
-        }
-        if (opt.guard.require_stock_uid311 && !found[0].all_uids_equal(opt.guard.ui_uid)) {
-            is_failure = true;
-            failure_reason = "stock-uid-mismatch-on-return";
-            break;
-        }
-        stock_gui = found[0];
+        if (!rediscover_stock()) break;
+        continue;
+    }
+
+    if (frame_ms && monotonic_ms() - frame_ms >= 60000) failed_starts = 0;
+    if (is_failure && stop_cause.empty() && restored.ok && !restored.reboot_required && ++failed_starts <= 3) {
+        picojson::object ev;
+        ev["stage"] = picojson::value(std::string("launcher-restart"));
+        ev["reason"] = picojson::value(failure_reason);
+        ev["failedStarts"] = picojson::value(double(failed_starts));
+        emit_json(ev);
+        if (!rediscover_stock()) break;
         continue;
     }
 

@@ -136,6 +136,29 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('--execute', r.stderr)
 
+    def test_restore_waits_for_supervisor_to_stop_itself(self) -> None:
+        mod = load_installer()
+        calls = []
+
+        class Backend:
+            def read_bytes(self, path):
+                raise FileNotFoundError(path)
+
+            def exists(self, path):
+                return False
+
+            def run_supervisor_cmd(self, path, args):
+                calls.append(args[0])
+                running = calls.count('--status') < 3
+                return {'rc': 0, 'json': {'supervisorRunning': running}}
+
+        with patch.object(mod.time, 'sleep', lambda s: None):
+            mod._run_restore('/var/local/alvidaa/directfb', Backend(), wait_stop=True)
+        self.assertEqual(calls, ['--status', '--status', '--status', '--restore'])
+        calls.clear()
+        mod._run_restore('/var/local/alvidaa/directfb', Backend())
+        self.assertEqual(calls, ['--restore'])
+
     def test_install_status_disable_enable_uninstall_with_shell_hook(self) -> None:
         hook_rel = 'var/local/alvidaa/boot-hook.sh'
         hook_host = self.local_tv / hook_rel
@@ -280,14 +303,11 @@ class InstallStandaloneTests(unittest.TestCase):
         subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
         self.assertFalse(called.exists())
 
-        # A failure recorded on an earlier boot keeps stock until it is cleared.
+        # A recorded failure does not keep the launcher off (owner decision, finding 151).
         (d / 'disabled').unlink()
         (d / 'runtime/fallback.json').write_text('{"bootId":"older-boot"}\n', encoding='utf-8')
-        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
-        self.assertFalse(called.exists())
-        (d / 'runtime/fallback.json').unlink()
 
-        # With neither marker -> calls supervisor with --run and expected paths.
+        # With neither flag -> calls supervisor with --run and expected paths.
         subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
         self.assertTrue(called.exists())
         args_str = called.read_text(encoding='utf-8')

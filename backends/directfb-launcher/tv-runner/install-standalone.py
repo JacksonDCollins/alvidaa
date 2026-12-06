@@ -933,13 +933,25 @@ def do_disable(install_dir: str, backend, profile: dict | None = None, allow_reb
     require_reboot_consent(install_dir, backend, profile or {}, allow_reboot, 'disable')
     backend.remove_file(f'{install_dir}/enabled')
     backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
-    restore = _run_restore(install_dir, backend)
+    restore = _run_restore(install_dir, backend, wait_stop=restore_strategy(profile or {}) != 'reboot')
     if restore.get('rc', 0) != 0:
         raise RuntimeError('Launcher disabled but rollback not confirmed; keep files and power-cycle manually')
     return {'action': 'disable', 'ok': True, 'restore': restore}
 
 
-def _run_restore(install_dir: str, backend, *, defer_reboot: bool = False) -> dict:
+def _run_restore(install_dir: str, backend, *, defer_reboot: bool = False, wait_stop: bool = False) -> dict:
+    # The running supervisor restores stock itself once it sees the stop file. --restore
+    # kills a supervisor that is still alive, which hands the job to the watchdog: stock
+    # returns, but with a fallback marker and a failed result (finding 151). Let it finish.
+    deadline = time.monotonic() + 45
+    while wait_stop and time.monotonic() < deadline:
+        status = backend.run_supervisor_cmd(
+            f'{install_dir}/bin/alvidaa-supervisor',
+            ['--status', '--boot-state', f'{install_dir}/runtime', '--stop-file', f'{install_dir}/disabled',
+             '--pid-file', f'{install_dir}/runtime/supervisor.pid'] + _profile_args(install_dir, backend))
+        if (status.get('json') or {}).get('supervisorRunning') is not True:
+            break
+        time.sleep(1)
     return backend.run_supervisor_cmd(
         f'{install_dir}/bin/alvidaa-supervisor',
         ['--restore', '--boot-state', f'{install_dir}/runtime', '--pid-file', f'{install_dir}/runtime/supervisor.pid']
@@ -1019,7 +1031,8 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
             raise RuntimeError('Restored hook target SHA-256 verification failed')
         hook_restored = True
 
-    restore = _run_restore(install_dir, backend, defer_reboot=True)
+    restore = _run_restore(install_dir, backend, defer_reboot=True,
+                           wait_stop=restore_strategy(profile or {}) != 'reboot')
     result = (restore.get('json') or {}).get('result', {})
     offline = isinstance(backend, LocalRootBackend) and restore.get('skipped') is True
     if not offline and (restore.get('rc') != 0 or result.get('ok') is not True or result.get('overrideRemoved') is not True):

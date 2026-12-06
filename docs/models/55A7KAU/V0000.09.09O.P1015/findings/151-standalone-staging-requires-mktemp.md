@@ -98,3 +98,23 @@ With `residentIdleStatus: ["browser:background", "AirPlayBridge:background"]` ad
 ### Verified from an automatic boot start
 
 A supervisor-only updater was attempted and abandoned (P1015 has no `readlink` and no PID namespaces; a stale `supervisor.pid` left by the watchdog restore blocked it). Instead: `uninstall --keep-prefs` (hook package byte-identical to the original) and a fresh enabled install with supervisor `4cd04c4e2a9a` (package byte-identical to the verified patched one, `filesIntact`, `hookIntact`, no fallback marker, preferences put back). After an owner power cycle (boot `8feb5f8c-303c-42ab-a9e2-1ae0c4b0b079`) Lane 4 started on its own; the owner opened YouTube from the Apps grid and one physical Home press returned to Lane 4. The boot log has no refusal and records `native-return` for route `3` (`Youtube/paused`). The owner then reported that Plex also started and closed without trouble in the same session (owner observation; no log excerpt taken). Other apps and standby/warm reboot are still untested from a boot start. The updater code was removed from the tree unused.
+
+### Standby, a launch that never confirmed, and no more parking on stock
+
+Same day, boot `8feb5f8c`: after the YouTube and Plex round trips the owner put the TV in standby. On wake stock Home was up with a fallback marker `broker-failed`. The broker had not failed a rule: the UI ended its own session and the broker records that as failed. The broker now logs `session-ended` with the UI's reason and `broker-fail` with the source line.
+
+Two different reasons were then seen:
+
+- **Launch never confirmed (`service-timeout`).** In two RAM trials later in that boot (after the standby cycle) YouTube opened but the launcher never saw the activation it waits for; after its timeout it ended the session and stock was restored underneath YouTube, so Home had nothing to return to. Not reproduced after a fresh boot. On the next boot the wait log showed the status record still `QDA/paused` while the source was already `youtube`, and the launch then confirmed. Why confirmation stayed missing in the earlier boot is not established.
+- **Standby (`display-cleanup-failed`).** On boot `0a7ca705` the standby press ended the session with this reason.
+
+Owner decision: a failed launcher must not leave the TV on stock, because nobody installs Lane 4 next to another lane. Changes:
+
+- After a failure the supervisor restores stock, then takes over again (`launcher-restart`). Stock is kept for the rest of the boot only after three restarts in a row that each lasted under a minute, or when the supervisor itself dies (watchdog).
+- A recorded fallback marker no longer blocks a later start, in the supervisor or in the boot script.
+
+Verified on the TV from a boot start (boot `0a7ca705`): YouTube and physical Home; standby then wake came back to Lane 4, the log showing `session-ended display-cleanup-failed`, `launcher-restart`, and a second first frame. The restart passes through stock Home; whether that was visible during standby is not known.
+
+### Disable no longer races the supervisor
+
+`disable` wrote the stop file and at once ran `--restore`, which kills a supervisor that is still alive. That supervisor was already restoring stock; killing it handed the job to the watchdog, which left a fallback marker and a stale `supervisor.pid`, and `--restore` then found the state lock busy. The installer now waits up to 45 s for the supervisor to finish (profiles that restore in place only). On the TV: `disable` returned success in 23 s, log `supervisor-exit` with `failure:false`, stock running, no override, no marker, no PID file. Re-enabled afterwards.
