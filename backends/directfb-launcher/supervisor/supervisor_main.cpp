@@ -1264,9 +1264,9 @@ int run_supervisor(const CliOptions& opt) {
         };
         // Logged once per change: a refused launch otherwise says only "qualified:false".
         std::string qualify_refusal;
-        auto qualify_reason = [&](const std::string& route) -> std::string {
+        auto qualify_reason = [&](const std::string& route, bool check_mem) -> std::string {
             if (!ready || !registered || !first_frame || child_exited) return "ui-not-ready";
-            if (opt.guard.check_memory_floor &&
+            if (check_mem && opt.guard.check_memory_floor &&
                 read_mem_available_kib(opt.guard.meminfo_path) < opt.guard.runtime_mem_kib) {
                 return "memory-floor";
             }
@@ -1278,13 +1278,19 @@ int run_supervisor(const CliOptions& opt) {
             return ((route == "42") ? browser_apps.check_plex_profile() : browser_apps.check_browser_firmware())
                        ? "" : "firmware-pins";
         };
-        bcb.qualify = [&](const std::string& route) -> bool {
-            const std::string reason = qualify_reason(route);
+        auto check_qualify = [&](const std::string& route, bool check_mem) -> bool {
+            const std::string reason = qualify_reason(route, check_mem);
             if (reason != qualify_refusal) {
                 qualify_refusal = reason;
                 if (!reason.empty()) emit_stage("qualify-refused", reason);
             }
             return reason.empty();
+        };
+        bcb.qualify = [&](const std::string& route) -> bool {
+            return check_qualify(route, true);
+        };
+        bcb.qualify_active = [&](const std::string& route) -> bool {
+            return check_qualify(route, false);
         };
         bcb.now_ms = []() -> uint64_t { return wall_ms(); };
         bcb.log_json = [](const std::string& line) {

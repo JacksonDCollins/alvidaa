@@ -53,6 +53,10 @@ public:
     struct Callbacks {
         std::function<void(const std::string&)> send;
         std::function<bool(const std::string&)> qualify;
+        // Qualification for an already-running app (exit/return/app-message).
+        // Omits the launch memory floor so returning from heavy resident apps
+        // succeeds in place instead of failing the broker. Defaults to qualify.
+        std::function<bool(const std::string&)> qualify_active;
         std::function<uint64_t()> now_ms;
         std::function<void(const std::string&)> log_json;
     };
@@ -331,7 +335,7 @@ public:
 
     bool request_exit() {
         if (!allow_exit_ || !native_ || !pending_.empty() || exit_requested_ || failed_) return false;
-        if (!qualified()) return fail();
+        if (!qualified_active()) return fail();
         exit_requested_ = true;
         pending_ = "exit";
         cancel_settle();
@@ -354,6 +358,10 @@ private:
 
     bool qualified() const {
         return cb_.qualify && cb_.qualify(route_);
+    }
+
+    bool qualified_active() const {
+        return cb_.qualify_active ? cb_.qualify_active(route_) : qualified();
     }
 
     uint64_t now_ms() const {
@@ -558,7 +566,7 @@ private:
 
     void submit_exit() {
         if (!exit_profile_.valid || !has_exit_snapshot_) return;
-        if (!native_ || pending_ != "exit" || revision_ > exit_snapshot_revision_ || !qualified()) {
+        if (!native_ || pending_ != "exit" || revision_ > exit_snapshot_revision_ || !qualified_active()) {
             fail();
             return;
         }
@@ -949,7 +957,7 @@ private:
         }
 
         if (pending == "return") {
-            if (!native_ || !exit_observed() || !profile_provided || !qualified() ||
+            if (!native_ || !exit_observed() || !profile_provided || !qualified_active() ||
                 cur_session != std::to_string(exit_timestamp_) || cur_source != "None" ||
                 !status_compatible(st_app_id) || !is_left_status(st_status)) {
                 return fail();
@@ -969,7 +977,7 @@ private:
 
         if (pending == "self-return") {
             bool home = exit_requested_;
-            if (!native_ || !self_returning_ || !allow_exit_ || !profile_provided || !qualified()) {
+            if (!native_ || !self_returning_ || !allow_exit_ || !profile_provided || !qualified_active()) {
                 return fail();
             }
             if (home) {
@@ -1006,7 +1014,7 @@ private:
 
         if (pending == "exit") {
             if (!active && allow_exit_ && native_ && profile_provided && idle_apps_stopped &&
-                qualified() && current_.valid && status_.valid &&
+                qualified_active() && current_.valid && status_.valid &&
                 current_.revision > active_revision_ && status_.revision > active_revision_ &&
                 model_left(cur_source, cur_session, st_app_id, st_status)) {
                 self_returning_ = true;
@@ -1023,7 +1031,7 @@ private:
         }
 
         if (pending == "app-message") {
-            if (!active || !native_ || !profile_provided || !qualified() ||
+            if (!active || !native_ || !profile_provided || !qualified_active() ||
                 !has_active_app_request_ || !browser_apps_) {
                 return fail();
             }

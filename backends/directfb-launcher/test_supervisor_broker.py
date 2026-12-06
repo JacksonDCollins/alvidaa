@@ -872,6 +872,57 @@ static void test_broker_mtk9655(const std::string& tmp) {
         assert(!b.app_event_line("{\"callback\":\"app-switch\",\"a\":\"" + hex_encode("not-a-number") + "\",\"b\":\"\"}"));
         assert(b.failed());
     }
+    // 8) Active-app exit/return uses qualify_active (omitting launch memory-floor):
+    //    even if qualify() drops false while heavy apps are resident, exiting the
+    //    running app returns cleanly in place; new launch admission stays refused,
+    //    and qualify_active=false still fails closed.
+    now += 10000;
+    {
+        bool launch_ok = true;
+        bool active_ok = true;
+        NativeBroker::Callbacks mcb = cb;
+        mcb.qualify = [&](const std::string&) { return launch_ok; };
+        mcb.qualify_active = [&](const std::string&) { return active_ok; };
+        NativeBroker b(mcb, &ba, true);
+        launch_route(b, sent, now, 7, "100", cur_json("1", "dmp"), st_json("launcher", "registered"), rev);
+        const std::string launch_ts = std::to_string(now);
+        // Resident apps push MemAvailable below launch floor.
+        launch_ok = false;
+        assert(b.app_event_line(key_route("1", "61445", "102,63051,761")));
+        assert(b.app_event_line(key_route("2", "61445", "102,63051,761")));
+        assert(!b.failed() && sent.back() == "model-exit-snapshot 7\n");
+        now += 5000;
+        std::string exit_ts = std::to_string(now);
+        assert(b.handle_line(snapshot_row(7, rev, false, cur_json(launch_ts, "browser", true), st_json("100", "started"))));
+        std::string last_src = hex_encode("{\"type\":\"lastsource\",\"sourceType\":\"launcher\",\"id\":\"206\",\"name\":\"launcher\"}");
+        assert(b.app_event_line("{\"callback\":\"exit-profile\",\"a\":\"" + last_src + "\",\"b\":\"" + hex_encode("HDMI1") + "\",\"c\":\"" + hex_encode("7") + "\"}"));
+        assert(!b.failed() && sent.back() == "model-exit 7 " + exit_ts + "\n");
+        assert(b.handle_line("{\"stage\":\"native-exit-submitted\",\"generation\":7,\"request\":91}"));
+        assert(b.handle_line("{\"stage\":\"native-model-event\",\"revision\":" + std::to_string(++rev) + ",\"kind\":2,\"request\":91,\"code\":0}"));
+        assert(b.handle_line(event_row(++rev, 0, cur_json(exit_ts, "None"))));
+        assert(b.handle_line(event_row(++rev, 1, st_json("100", "stopped"))));
+        std::string stop_evt = hex_encode("{\"type\":\"AppStatus\",\"source\":\"browser\",\"status\":\"stopped\",\"subAppId\":\"100\",\"parentId\":\"206\",\"exitway\":\"exitByApm\"}");
+        assert(b.app_event_line("{\"callback\":\"event\",\"a\":\"" + hex_encode("browser") + "\",\"b\":\"" + hex_encode("launcher") + "\",\"c\":\"" + stop_evt + "\"}"));
+        assert(!b.failed() && sent.back() == "model-return-snapshot 7\n");
+        assert(b.handle_line(snapshot_row(7, rev, true, cur_json(exit_ts, "None"), st_json("100", "stopped"))));
+        assert(!b.failed() && sent.back() == "model-return 7 " + std::to_string(rev) + "\n");
+        assert(b.handle_line("{\"stage\":\"session\",\"action\":\"phase\",\"generation\":8,\"detail\":\"launcher\"}"));
+        assert(!b.failed() && !b.is_native() && b.return_sent());
+
+        // While launch_ok stays false, admitting a NEW launch is refused cleanly without failing the broker.
+        assert(b.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":8,\"detail\":\"100\"}"));
+        assert(b.handle_line(snapshot_row(8, rev, true, cur_json(exit_ts, "None"), st_json("100", "stopped"))));
+        assert(!b.failed() && sent.back() == "admit 8 0\n");
+        assert(b.handle_line("{\"stage\":\"session\",\"action\":\"phase\",\"generation\":9,\"detail\":\"launcher\"}"));
+
+        // If qualify_active itself fails (e.g. stock UI present), exit fails closed.
+        launch_ok = true;
+        now += 5000;
+        launch_route(b, sent, now, 9, "100", cur_json(exit_ts, "None"), st_json("100", "stopped"), rev);
+        active_ok = false;
+        b.app_event_line("{\"callback\":\"app-switch\",\"a\":\"" + hex_encode("9") + "\",\"b\":\"" + hex_encode("1") + "\"}");
+        assert(b.failed());
+    }
 }
 
 int main(int argc, char** argv) {
