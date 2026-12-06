@@ -2,7 +2,7 @@
 
 ![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
 
-**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->40<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->38<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
+**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
 Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
 
@@ -102,7 +102,7 @@ Newer `09.09` / `09.60` / `09.62` builds use different paths (such as `basic/fet
 | `launcher/`, `server/`, `bridge/` | No-root web launcher, Python MQTT server, and Go loopback bridge |
 | `tools/launcher-host/` | Lane 3 native Home scaffold (`native-alvidaa`, `Free My TV`, rollback & verification) |
 | `backends/directfb-launcher/` | Lane 4 (experimental) standalone C++/GLES3 DirectFB launcher, C++ supervisor, and offline software-TV emulator |
-| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->38<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
+| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
 | `docs/research/` | `inventory.json`, `exploits.json`, [TESTED-MODELS.md](docs/research/TESTED-MODELS.md), [EXPLOITS.md](docs/research/EXPLOITS.md), and the patched-firmware playbook |
 | `docs/launcher/` | Deployment guides, lane architecture ([LANES.md](docs/launcher/LANES.md)), and Android launcher comparisons |
 | `docs/project/` | [STORY.md](docs/project/STORY.md) and the AI prompt ladder ([HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md)) |
@@ -157,6 +157,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 | 85U75LEVS | V0000.09.61B.Q0704 (EU_B) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
 | 55U61KEVS | V0000.07.50T.N1222 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 | 55U77SL | V0000.09.60B.Q0516 | working | achieved | [@Malifer1](https://github.com/Malifer1) |
+| VS1140FE2_0407 | V0000.09.09R.Q0107 | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
 <!-- INVENTORY:END -->
 
 **Report yours by PR, not issue** — run `python3 scripts/report.py` (or add a row to [inventory.json](docs/research/inventory.json) and run `scripts/gen-inventory.py`). Model report PRs are **docs + JSON only** (`./scripts/check.sh` enforces this).

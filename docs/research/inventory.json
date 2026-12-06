@@ -1191,6 +1191,35 @@
         "root": "Fetcher (basic/fetcher fetchFile, uid 314) → superwatch 83/82 → opkg postinst uid 0 (CapEff 0000003fffffffff) → key-only static ARMv7 Dropbear 2022.83 on :8008. Boot persistence via re_sshd serviceList autostart (re-arms ~30s after cold boot, verified across two cold boots).",
         "native_home": "Free My TV (75U8QTUK port) component swap into the CHB operation-ui app.js (byte-identical to 65A85QEVS / 09.60A); rendering + cold-boot survival verified."
       }
+    },
+    {
+      "id": "V0000.09.09R.Q0107",
+      "model": "VS1140FE2_0407 (Toshiba-Vestel, brand tve)",
+      "region": "EU (tve)",
+      "soc": "Novatek NT72690 (aarch64 kernel, armhf userland)",
+      "vidaa_os": "U09.09",
+      "transport_protocol": "2140",
+      "browser": "Chromium (armv7l)",
+      "build_date": "unknown",
+      "tested_by": [
+        "gh:jasimancas"
+      ],
+      "capabilities": {
+        "pairing": "working",
+        "launcher": "untested",
+        "native_home": "untested",
+        "file_bridge_traversal": "open",
+        "file_bridge_write": "open",
+        "identity_gate": "n-a",
+        "euladpp_untar": "untested",
+        "devtools_forge": "untested",
+        "root": "achieved",
+        "notes": "First Toshiba-Vestel (tve) / superwatch-family Novatek NT72690 root (alongside PFM-rooted 50A6Q). Brand tve (Toshiba-Vestel). Root = HiUtils_createRequest fileWrite (uid 314, writedata param) → knode FaaS module → superwatch commands 52/54/56/58 (RunIpkClearBackup/Uninstall/RecreateSoftlink/Install, unquoted shell composition) → uid 0. Boot-persistent via kilby debug hook: init_kilby.sh has kilbyDebug=1 and runs /OAD/start-kilby.sh (writable ext4 partition mmcblk0p40). SELinux disabled at boot. No telnetd/SSH/nc available; interactive shell via HTTP polling (browser → Mac server → FaaS). knode does not support Promises. TV blocks ICMP."
+      },
+      "capability_detail": {
+        "file_bridge_write": "HiUtils_createRequest fileWrite with writedata param (not data as on MTK builds); path traversal via ../ from /APPS/ chroot reaches system files.",
+        "root": "FaaS module dropped via file bridge → knode loads it at localhost:9009/function/basic/fetch/<name> → net.createConnection to /var/run/superwatch_socket → commands 52/54/56/58 compose shell unquoted → $() evaluated as root. Persistence: kilby debug boot hook (/OAD/start-kilby.sh on writable /vddt partition), verified across 3 reboots."
+      }
     }
   ]
 }

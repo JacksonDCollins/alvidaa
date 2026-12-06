@@ -59,6 +59,7 @@ builds.
 | 85U75LEVS (serial type 85U7LE) | EU_B (RUS) | MTK9618 (aarch64 kernel 5.4.302, armhf userland) | U09.61 | V0000.09.61B.Q0704 (EU_B) | ? | Chromium 111 "odin" (Browser/8.3.2, aarch64 UA) | untested | achieved | [@vitokornelio](https://github.com/vitokornelio) |
 | 55U61KEVS | EU_A (DNK) | MTK9618 | U07.50 | V0000.07.50T.N1222 | ? | Chromium 100.0.4896.127 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 | 55U77SL (internal 55U73SEVS_26, serial type 55U7SE) | EU_B (RUS) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | U09.60 | V0000.09.60B.Q0516 | ? | Chromium 111 "odin" (armv7l; UA PageReader/5.2.1) | working | achieved | [@Malifer1](https://github.com/Malifer1) |
+| VS1140FE2_0407 (Toshiba-Vestel, brand tve) | EU (tve) | Novatek NT72690 (aarch64 kernel, armhf userland) | U09.09 | V0000.09.09R.Q0107 | 2140 | Chromium (armv7l) | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit
@@ -261,6 +262,10 @@ never hand-edit between the markers.
 - `native_home` **working** — Free My TV (75U8QTUK port) component swap into the CHB operation-ui app.js (byte-identical to 65A85QEVS / 09.60A); rendering + cold-boot survival verified.
 - `file_bridge_write` **open** — basic/fetcher fetchFile wrote sw2.js and installer.ipk as uid 314 ('download finished'); direct hiutils.fileWrite was not probed.
 - `root` **achieved** — Fetcher (basic/fetcher fetchFile, uid 314) → superwatch 83/82 → opkg postinst uid 0 (CapEff 0000003fffffffff) → key-only static ARMv7 Dropbear 2022.83 on :8008. Boot persistence via re_sshd serviceList autostart (re-arms ~30s after cold boot, verified across two cold boots).
+
+**VS1140FE2_0407 (Toshiba-Vestel, brand tve) — V0000.09.09R.Q0107**
+- `file_bridge_write` **open** — HiUtils_createRequest fileWrite with writedata param (not data as on MTK builds); path traversal via ../ from /APPS/ chroot reaches system files.
+- `root` **achieved** — FaaS module dropped via file bridge → knode loads it at localhost:9009/function/basic/fetch/<name> → net.createConnection to /var/run/superwatch_socket → commands 52/54/56/58 compose shell unquoted → $() evaluated as root. Persistence: kilby debug boot hook (/OAD/start-kilby.sh on writable /vddt partition), verified across 3 reboots.
 <!-- INVENTORY_DETAIL:END -->
 
 ## Community reports awaiting details
