@@ -121,6 +121,10 @@ struct CliOptions {
     std::string ld_library_path;
     std::string hotkey_config_path;
     std::vector<std::string> extra_env;
+    uint64_t trial_deadline_ms = 0;
+    uint64_t trial_wrapper_pid = 0;
+    bool allow_trial_reboot = false;
+    bool trial_expired() const { return trial_deadline_ms && monotonic_ms() >= trial_deadline_ms; }
     bool defer_reboot = false;
     bool apm_arrow_keys;
     std::vector<std::string> resident_idle_status;
@@ -171,6 +175,11 @@ bool wait_for_stock_settings_return(const CliOptions& opt, std::string& trigger_
         }
         if (!opt.guard.stop_file.empty() && file_exists(opt.guard.stop_file)) {
             trigger_out = "stop-file";
+            close_ev();
+            return false;
+        }
+        if (opt.trial_expired()) {
+            trigger_out = "trial-expired";
             close_ev();
             return false;
         }
@@ -234,6 +243,7 @@ void print_usage() {
         "Modes:\n"
         "  --run          Take over from stock hisenseUI and supervise the UID-311 UI\n"
         "  --restore      Idempotent stock hisenseUI restoration\n"
+        "  --read-prefs   Snapshot bounded UI preferences from --state (3 if absent)\n"
         "  --status       Print JSON health status without changing TV state\n"
         "  --self-check   Verify SHA-256 and JSON primitives and exit 0\n"
         "Options:\n"
@@ -247,6 +257,8 @@ void print_usage() {
         "  --stop-file <path>           Kill-switch / stop request flag file\n"
         "  --return-file <path>         Flag file to return from temporary stock TV Settings\n"
         "  --pid-file <path>            Supervisor PID file path\n"
+        "  --trial-seconds <N>          Monotonic takeover limit; requires --trial-wrapper-pid <PID>\n"
+        "  --allow-reboot               Consent to intentional reboot-strategy trial restore\n"
         "  --first-frame-timeout-ms <N> Startup first-frame deadline (default 20000)\n"
         "  --heartbeat-ms <N>           Heartbeat interval (default 500)\n"
         "  --catalog-refresh-ms <N>     Catalog refresh interval (default 2000)\n";
@@ -297,6 +309,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         if (a == "--run") opt.mode = "run";
         else if (a == "--restore") opt.mode = "restore";
         else if (a == "--defer-reboot") opt.defer_reboot = true;
+        else if (a == "--read-prefs") opt.mode = "read-prefs";
         else if (a == "--status") opt.mode = "status";
         else if (a == "--self-check") opt.mode = "self-check";
         else if (a == "--profile") { std::string unused; if (!need_val(unused)) return false; }
@@ -312,7 +325,16 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--pid-file") { if (!need_val(opt.guard.pid_file)) return false; }
         else if (a == "--gpu-swap-interval") { if (!need_val(opt.gpu_swap_interval)) return false; }
         else if (a == "--gpu-finish") { opt.gpu_finish = true; }
-        else if (a == "--first-frame-timeout-ms") {
+        else if (a == "--allow-reboot") opt.allow_trial_reboot = true;
+        else if (a == "--trial-wrapper-pid") {
+            std::string v;
+            if (!need_val(v) || !parse_u64_strict(v, opt.trial_wrapper_pid) || opt.trial_wrapper_pid <= 1) return false;
+        } else if (a == "--trial-seconds") {
+            std::string v;
+            uint64_t seconds, now = monotonic_ms();
+            if (!now || !need_val(v) || !parse_u64_strict(v, seconds) || !seconds || seconds > (UINT64_MAX - now) / 1000) return false;
+            opt.trial_deadline_ms = now + seconds * 1000;
+        } else if (a == "--first-frame-timeout-ms") {
             std::string v;
             if (!need_val(v) || !parse_u64_strict(v, opt.guard.first_frame_timeout_ms)) return false;
         } else if (a == "--heartbeat-ms") {
@@ -382,6 +404,10 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
             return false;
         }
     }
+    if (opt.trial_deadline_ms || opt.trial_wrapper_pid || opt.allow_trial_reboot) {
+        if (opt.mode != "run" || !opt.trial_deadline_ms || !opt.trial_wrapper_pid ||
+            opt.guard.restore_reboot != opt.allow_trial_reboot) return false;
+    }
     return !opt.mode.empty() && (!opt.defer_reboot || opt.mode == "restore");
 }
 
@@ -398,6 +424,21 @@ int run_self_check() {
     emit_json(o);
     return ok ? 0 : 1;
 }
+
+// The same open-file-description lock stays with the forked watchdog until rollback
+// ends. Concurrent restores cannot race the marker or delete a still-active stage.
+struct BootStateLock {
+    int fd = -1;
+    ~BootStateLock() { if (fd >= 0) close(fd); }
+    bool acquire(const GuardConfig& cfg, bool create = true) {
+        if (cfg.boot_state_dir.empty()) return false;
+        if (create) mkdir(cfg.boot_state_dir.c_str(), 0700);
+        fd = open(cfg.boot_state_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat st = {};
+        return fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
+               flock(fd, LOCK_EX | LOCK_NB) == 0;
+    }
+};
 
 int run_status(const CliOptions& opt) {
     std::string boot_id = read_boot_id(opt.guard.boot_id_path);
@@ -440,6 +481,12 @@ int run_status(const CliOptions& opt) {
     o["bootId"] = picojson::value(boot_id);
     o["stockRunning"] = picojson::value(!guis.empty());
     o["stockCount"] = picojson::value(double(guis.size()));
+    BootStateLock lock;
+    if (!opt.ui_binary.empty()) {
+        o["bootStateIdle"] = picojson::value(lock.acquire(opt.guard, false));
+        o["replacementRunning"] = picojson::value(
+            !scan_processes_by_exes(opt.guard.proc_root, opt.guard.path_aliases(opt.ui_binary)).empty());
+    }
     if (!guis.empty()) o["stockPid"] = picojson::value(double(guis[0].pid));
     o["overrideMounted"] = picojson::value(override_mounted);
     o["disabled"] = picojson::value(disabled);
@@ -473,29 +520,7 @@ void report_manual_power_cycle(const GuardConfig& cfg, const RestoreResult& res)
                    "); stock GUI cannot start in place: power-cycle the TV by hand");
 }
 
-// The same open-file-description lock stays with the forked watchdog until rollback
-// ends. Concurrent restores cannot race the marker or delete a still-active stage.
-struct BootStateLock {
-    int fd = -1;
-    ~BootStateLock() { if (fd >= 0) close(fd); }
-    bool acquire(const GuardConfig& cfg) {
-        if (cfg.boot_state_dir.empty()) return false;
-        mkdir(cfg.boot_state_dir.c_str(), 0700);
-        fd = open(cfg.boot_state_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        struct stat st = {};
-        return fd >= 0 && fstat(fd, &st) == 0 && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-               flock(fd, LOCK_EX | LOCK_NB) == 0;
-    }
-};
-
 int run_restore(const CliOptions& opt) {
-    std::string verified, path_error;
-    for (const std::string& path : {opt.guard.boot_state_dir, opt.guard.runtime_dir, opt.guard.pid_file}) {
-        if (!path.empty() && !resolve_trusted_path(path, opt.guard.trusted_path_uid, verified, path_error)) {
-            emit_stage("manual-recovery-required", path_error + "; keep files and power-cycle manually");
-            return 1;
-        }
-    }
     bool supervisor_was_running = false;
     // Stop recorded supervisor first if still alive.  A supervisor stopped by a
     // signal never reboots (the signal may be system shutdown); this command does.
@@ -600,7 +625,7 @@ void run_watchdog_child(int read_fd,
                         const GuardConfig& cfg,
                         const ProcIdentity& parent_id,
                         RestorePlan plan,
-                        const std::string& stage_dir) {
+                        const std::string& stage_dir, uint64_t trial_deadline_ms) {
     signal(SIGINT, SIG_IGN);
     signal(SIGTERM, SIG_DFL);
     setsid();
@@ -626,6 +651,7 @@ void run_watchdog_child(int read_fd,
                         disarmed = true;
                         break;
                     }
+                    if (line == "RESTORING") trial_deadline_ms = 0;
                     if (line == "TAKEOVER") plan.takeover = true;
                     if (line.compare(0, 4, "ARM ") == 0) {
                         std::istringstream ss(line.substr(4));
@@ -649,6 +675,12 @@ void run_watchdog_child(int read_fd,
             if (!same_identity(read_proc_identity(cfg.proc_root, parent_id.pid), parent_id)) {
                 parent_lost = true;
             }
+        }
+        // A stuck setup must not outlive the trial. Allow the ordinary loop to begin
+        // verified rollback first; recovery itself is not subject to the trial limit.
+        uint64_t now = monotonic_ms();
+        if (pr == 0 && trial_deadline_ms && now >= trial_deadline_ms && now - trial_deadline_ms >= 1000) {
+            owned_kill(cfg.proc_root, parent_id, SIGKILL);
         }
     }
     close(read_fd);
@@ -825,7 +857,13 @@ int run_supervisor(const CliOptions& opt) {
     }
 
     ProcIdentity self_id = read_proc_identity(opt.guard.proc_root, getpid());
-    if (!opt.guard.pid_file.empty() && self_id.valid) {
+    if (!self_id.valid) {
+        unlink(override_path.c_str());
+        rmdir(stage_dir.c_str());
+        emit_stage("preparation-error", "cannot verify supervisor identity for watchdog");
+        return 1;
+    }
+    if (!opt.guard.pid_file.empty()) {
         picojson::object po;
         po["pid"] = picojson::value(double(self_id.pid));
         po["start"] = picojson::value(self_id.start);
@@ -860,7 +898,7 @@ int run_supervisor(const CliOptions& opt) {
         raw_seed = "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\"}],\"inputs\":[]}";
     }
     NativeCatalog catalog(opt.state_dir, seed_val, opt.catalog_paths, &browser_apps);
-    if (!catalog.valid() || !catalog.write_initial_seed(raw_seed)) {
+    if (!catalog.valid() || !catalog.publish(raw_seed)) {
         unlink(override_path.c_str());
         rmdir(stage_dir.c_str());
         if (!opt.guard.pid_file.empty()) unlink(opt.guard.pid_file.c_str());
@@ -894,6 +932,9 @@ int run_supervisor(const CliOptions& opt) {
     };
 
     while (true) {
+        plan.takeover = false;
+        plan.ui_child = ProcIdentity();
+        plan.original_stock = stock_gui;
         unlink(plan.restart_claim_path.c_str());
 
         // Arm independent forked watchdog BEFORE mounting override or stopping stock.
@@ -917,7 +958,7 @@ int run_supervisor(const CliOptions& opt) {
         }
         if (wd_pid == 0) {
             close(wd_pipe[1]);
-            run_watchdog_child(wd_pipe[0], opt.guard, self_id, plan, stage_dir);
+            run_watchdog_child(wd_pipe[0], opt.guard, self_id, plan, stage_dir, opt.trial_deadline_ms);
         }
         close(wd_pipe[0]);
         emit_stage("watchdog-armed");
@@ -928,7 +969,18 @@ int run_supervisor(const CliOptions& opt) {
         pid_t ui_pid = -1;
         int fd1_r = -1, fd2_r = -1, fd3_r = -1, fd4_w = -1, fd6_w = -1, fd8_r = -1;
 
+    auto setup_stopped = [&]() {
+        if (g_stop_signal) stop_cause = "stop-signal";
+        else if (opt.trial_wrapper_pid && static_cast<uint64_t>(getppid()) != opt.trial_wrapper_pid)
+            stop_cause = "trial-wrapper-lost";
+        else if (opt.trial_expired()) stop_cause = "trial-expired";
+        else if (file_exists(opt.guard.stop_file)) stop_cause = "stop-file";
+        else return false;
+        emit_stage(stop_cause);
+        return true;
+    };
     do {
+        if (setup_stopped()) break;
         // Bind-mount startgui.sh override.
         std::string mount_err;
         if (!mount_startgui_override(opt.guard, override_path, mount_err)) {
@@ -945,8 +997,13 @@ int run_supervisor(const CliOptions& opt) {
         }
         write_graphics_diagnostics(opt.guard, "pre-takeover");
         // From here on a stock GUI that shows up is a respawn, not the stock we stopped.
+        if (setup_stopped()) break;
+        if (!write_all_best_effort(wd_pipe[1], "TAKEOVER\n")) {
+            is_failure = true;
+            failure_reason = "watchdog unavailable before stock stop";
+            break;
+        }
         plan.takeover = true;
-        write_all_best_effort(wd_pipe[1], "TAKEOVER\n");
         if (!stop_owned_process(opt.guard.proc_root, stock_gui, 3000, 2000) ||
             !scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
             is_failure = true;
@@ -954,6 +1011,7 @@ int run_supervisor(const CliOptions& opt) {
             break;
         }
         emit_stage("stock-owner-stopped");
+        if (setup_stopped()) break;
         write_graphics_diagnostics(opt.guard, "stock-stopped");
 
         // Publish fresh catalog metadata before launching UI.
@@ -996,7 +1054,8 @@ int run_supervisor(const CliOptions& opt) {
         // Open FD 7 (42_config.json), FD 9 (assets), FD 10 (state) + pipes 1,2,3,4,6,8.
         int p1[2] = {-1, -1}, p2[2] = {-1, -1}, p3[2] = {-1, -1};
         int p4[2] = {-1, -1}, p6[2] = {-1, -1}, p8[2] = {-1, -1};
-        int profile_fd = open(opt.app_paths.config_path("42").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (setup_stopped()) break;
+        int profile_fd = open(opt.app_paths.config_path("42").c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
         if (profile_fd < 0 && opt.app_paths.skip_firmware_pins) {
             profile_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
         }
@@ -1189,7 +1248,7 @@ int run_supervisor(const CliOptions& opt) {
             ssize_t unused = write(STDOUT_FILENO, s.data(), s.size());
             (void)unused;
         };
-        NativeBroker broker(bcb, &browser_apps, true);
+        NativeBroker broker(bcb, &browser_apps, true, opt.profile_id);
 
         std::string pending3, pending8;
         char drain_buf[4096];
@@ -1206,6 +1265,11 @@ int run_supervisor(const CliOptions& opt) {
                 break;
             }
 
+            if (opt.trial_expired()) {
+                emit_stage("trial-expired");
+                stop_cause = "trial-expired";
+                break;
+            }
             // Reap UI if it exited.
             int status = 0;
             pid_t w = waitpid(ui_pid, &status, WNOHANG);
@@ -1399,6 +1463,8 @@ int run_supervisor(const CliOptions& opt) {
     if (fd3_r >= 0) close(fd3_r);
     if (fd8_r >= 0) close(fd8_r);
 
+    write_all_best_effort(wd_pipe[1], "RESTORING\n");
+
     // On voluntary stock-settings handoff, give alvidaa-ui a brief window to
     // finish its graceful unregister + exit before restarting stock hisenseUI.
     if (stock_settings_handoff && ui_pid > 0) {
@@ -1503,6 +1569,7 @@ int run_supervisor(const CliOptions& opt) {
     summary["stage"] = picojson::value(std::string("supervisor-exit"));
     summary["failure"] = picojson::value(is_failure);
     if (!failure_reason.empty()) summary["reason"] = picojson::value(failure_reason);
+    summary["bootId"] = picojson::value(boot_id);
     summary["recovery"] = rv;
     emit_json(summary);
     report_manual_power_cycle(opt.guard, restored);
@@ -1514,6 +1581,7 @@ int run_supervisor(const CliOptions& opt) {
         std::string reason = g_stop_signal != 0 ? std::string()
                            : is_failure ? std::string()
                            : settings_reboot ? std::string("stock-settings")
+                           : stop_cause == "trial-expired" && opt.allow_trial_reboot ? stop_cause
                            : stop_cause == "stop-file" ? std::string("stop-file") : std::string();
         if (reason.empty()) {
             emit_stage("controlled-reboot-skipped", g_stop_signal != 0 ? std::string("stop-signal")
@@ -1551,6 +1619,22 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.mode == "self-check") return run_self_check();
+    if (opt.mode == "read-prefs") {
+        // The installer proves the state directory's parent before invoking us.
+        int dir = open(opt.state_dir.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+        if (dir < 0) return 1;
+        struct stat state = {};
+        FileReadPolicy policy;
+        policy.check_uid = policy.check_nlink_one = policy.verify_lstat_path = true;
+        policy.uid = opt.guard.ui_uid;
+        std::string prefs;
+        int error = 0;
+        bool ok = fstat(dir, &state) == 0 && state.st_uid == policy.uid &&
+                  read_file_checked("alvidaa-prefs.json", policy, prefs, &error, dir);
+        close(dir);
+        if (!ok) return error == ENOENT ? 3 : 1;
+        return fwrite(prefs.data(), 1, prefs.size(), stdout) == prefs.size() && fflush(stdout) == 0 ? 0 : 1;
+    }
     {
         std::string err;
         if (!resolve_guard_paths(opt.guard, err)) {
@@ -1566,13 +1650,22 @@ int main(int argc, char** argv) {
                        err + "; no action taken: disable launcher autostart and power-cycle manually");
             return 1;
         }
-        if ((opt.mode == "run" || opt.defer_reboot) && !opt.ui_binary.empty()) {
+        if ((opt.mode == "run" || opt.mode == "status" || opt.defer_reboot) && !opt.ui_binary.empty()) {
             std::string real;
             if (!resolve_trusted_path(opt.ui_binary, opt.guard.trusted_path_uid, real, err)) {
                 emit_stage("preparation-error", err);
                 return 1;
             }
             opt.guard.resolved_paths[opt.ui_binary] = real;
+        }
+    }
+    if (opt.mode == "run" || opt.mode == "restore") {
+        std::string verified, path_error;
+        for (const std::string& path : {opt.guard.boot_state_dir, opt.guard.runtime_dir, opt.guard.pid_file}) {
+            if (!path.empty() && !resolve_trusted_path(path, opt.guard.trusted_path_uid, verified, path_error)) {
+                emit_stage("manual-recovery-required", path_error + "; keep files and power-cycle manually");
+                return 1;
+            }
         }
     }
     if (opt.mode == "status") return run_status(opt);

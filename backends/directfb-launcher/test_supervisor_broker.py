@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Offline host unit tests for supervisor C++11 headers: sha256, hex_json, app_profile, catalog, broker."""
 
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
@@ -199,6 +199,29 @@ static void test_trusted_paths(const std::string& tmp) {
     assert(symlink((base + "/mnt").c_str(), (base + "/open/link").c_str()) == 0);
     assert(!resolve_trusted_path(base + "/open/link/tvroot", me, out, err));
     assert(err.find("untrusted") != std::string::npos);
+    // A read-only view of writable storage is not an immutable system partition.
+    const std::string ro_bind = "17 9 8:1 / /opt ro,nosuid shared:1 - ext4 /dev/a rw,data=ordered\n";
+    const std::string ro_fs = "18 9 8:1 / /opt ro - ext4 /dev/a ro,data=ordered\n";
+    assert(!readonly_system_mount(ro_bind + ro_fs, "17"));
+    assert(readonly_system_mount(ro_bind + ro_fs, "18"));
+    assert(!readonly_system_mount(ro_bind + ro_fs, "19"));
+    assert(!readonly_system_mount("18 9 8:1 / /opt rw - ext4 /dev/a ro\n", "18"));
+    // Owner decision: only the mount root of a vendor data partition may be writable by others.
+    const std::string data = "30 17 179:39 / /var/local rw,relatime - ext4 /dev/mmcblk0p39 rw\n"
+                             "31 17 179:39 /sub /var/bind rw - ext4 /dev/mmcblk0p39 rw\n";
+    assert(mount_root_dir(data, "30", "/var/local"));
+    assert(!mount_root_dir(data, "30", "/var/local/alvidaa"));
+    assert(!mount_root_dir(data, "31", "/var/bind"));
+    assert(!mount_root_dir(data, "32", "/var/local"));
+    assert(!mount_root_dir("17 0 253:0 / / rw - ext4 /dev/root rw\n", "17", "/"));
+    // A world-writable directory that is not a mount root stays untrusted, links in it too.
+    assert(!vendor_data_root(base + "/open", [&] { struct stat s = {}; lstat((base + "/open").c_str(), &s); return s; }()));
+    assert(!resolve_trusted_path(base + "/nope/../open/link", me, out, err));
+    assert(!resolve_trusted_path(base + "/mnt/tvroot/opt/hisenseUI/startgui.sh/else", me, out, err));
+    assert(chmod((base + "/open").c_str(), 01777) == 0);
+    assert(!resolve_trusted_path(base + "/open/missing", me, out, err));
+    assert(mkfifo((base + "/pipe").c_str(), 0600) == 0);
+    assert(!resolve_trusted_path(base + "/pipe", me, out, err));
     // Loops end.
     assert(symlink((base + "/loop").c_str(), (base + "/loop").c_str()) == 0);
     assert(!resolve_trusted_path(base + "/loop/x", me, out, err));
@@ -365,6 +388,14 @@ static void test_app_profile_and_catalog(const std::string& tmp) {
     assert(parse_json("{\"apps\":[{\"id\":\"42\",\"iconKey\":\"plex_seed\"}],\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\"}]}", seed));
     NativeCatalog cat(tmp + "/state", seed, cp, &ba);
     assert(cat.valid());
+    const std::string dest = tmp + "/state/catalog.json", other = tmp + "/unrelated";
+    write_file(other, "original", 0600);
+    assert(link(other.c_str(), dest.c_str()) == 0);
+    assert(cat.publish(seed.serialize()) && read_file(dest) == seed.serialize());
+    struct stat st = {};
+    assert(read_file(other) == "original" && stat(other.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    assert(unlink(dest.c_str()) == 0 && mkfifo(dest.c_str(), 0600) == 0);
+    assert(cat.publish(seed.serialize()) && read_file(dest) == seed.serialize());
     std::map<std::string, std::string> art;
     art["3"] = "photo_" + std::string(64, 'a');
     assert(cat.set_artwork(art));
@@ -684,6 +715,21 @@ static void test_broker_mtk9655(const std::string& tmp) {
     cb.qualify = [](const std::string&) { return true; };
     cb.now_ms = [&]() { return now; };
     cb.log_json = [&](const std::string& line) { logs.push_back(line); };
+
+    auto qda_admits = [&](const char* profile, const char* source, const char* id, const char* state, bool resident_idle) {
+        NativeBroker b(cb, &ba, true, profile);
+        assert(b.handle_line(R"({"stage":"session","action":"prepare","generation":1,"detail":"100"})"));
+        assert(b.handle_line(snapshot_row(1, 10, resident_idle, cur_json("1", source), st_json(id, state))));
+        return sent.back() == "admit 1 1\n";
+    };
+    const char* p = "mtk9602-hisenseui";
+    assert(qda_admits(p, "dmp", "QDA", "paused", true));
+    assert(!qda_admits("mtk9655-systemui", "dmp", "QDA", "paused", true));
+    assert(!qda_admits(p, "HDMI1", "QDA", "paused", true));
+    assert(!qda_admits(p, "dmp", "QDA", "started", true));
+    assert(!qda_admits(p, "dmp", "other", "paused", true));
+    assert(!qda_admits(p, "dmp", "QDA", "paused", false));
+    sent.clear(); logs.clear();
 
     // 1) Three-key current record admits a launch; ai_manager/registered is idle.
     int rev = 10;

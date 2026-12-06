@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline tests for install-standalone.py (never-touch.json enforcement, install/disable/enable/uninstall, IPK/shell hook rollback) and alvidaa-directfb-boot.sh."""
 
-from pathlib import Path
 import gzip
 import hashlib
 import importlib.util
@@ -12,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
@@ -232,6 +232,23 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(json.loads(un.stdout)['hookRestored'])
         self.assertEqual(ipk_host.read_bytes(), orig_ipk)
 
+        # Another tool rewrote the package: uninstall changes nothing and can be retried afterwards.
+        subprocess.run(common + ['install', '--ipk-path', '/' + ipk_rel], check=True, capture_output=True, text=True)
+        patched = ipk_host.read_bytes()
+        ipk_host.write_bytes(patched + b'\n')
+        install = self.local_tv / 'var/local/alvidaa/directfb'
+        refused = subprocess.run(common + ['uninstall'], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('nothing was modified', refused.stderr)
+        self.assertTrue((install / 'enabled').exists())
+        self.assertFalse((install / 'disabled').exists())
+        self.assertFalse((install / 'runtime/uninstalling').exists())
+        ipk_host.write_bytes(patched)
+        subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True)
+        self.assertEqual(ipk_host.read_bytes(), orig_ipk)
+        with self.assertRaises(SystemExit):
+            self.mod.render_hook_fragment('/var/local/x; reboot')
+
     def test_boot_script_kill_switch_and_invocation(self) -> None:
         d = self.root / 'boot_test'
         for sub in ('bin', 'assets', 'state', 'runtime'):
@@ -263,8 +280,14 @@ class InstallStandaloneTests(unittest.TestCase):
         subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
         self.assertFalse(called.exists())
 
-        # Removing disabled -> calls supervisor with --run and expected paths.
+        # A failure recorded on an earlier boot keeps stock until it is cleared.
         (d / 'disabled').unlink()
+        (d / 'runtime/fallback.json').write_text('{"bootId":"older-boot"}\n', encoding='utf-8')
+        subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
+        self.assertFalse(called.exists())
+        (d / 'runtime/fallback.json').unlink()
+
+        # With neither marker -> calls supervisor with --run and expected paths.
         subprocess.run(['sh', str(BOOT_SCRIPT)], env=env, check=True)
         self.assertTrue(called.exists())
         args_str = called.read_text(encoding='utf-8')
@@ -318,6 +341,77 @@ class InstallStandaloneTests(unittest.TestCase):
                                 duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False, allow_reboot=True)
         self.assertTrue(res['rebootExpected'])
         self.assertFalse(res['cleanedUp'], 'the stage is kept for reading after the reboot')
+
+    def test_trial_removes_only_after_positive_restore_and_status(self):
+        guard = self.mod.NeverTouchGuard()
+        backend = self.mod.LocalRootBackend(self.local_tv, guard)
+        profile = self.mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')
+        post = {'stage': 'status', 'bootStateIdle': True, 'bootId': 'B', 'stockRunning': True, 'stockCount': 1,
+                'stockPid': 123, 'supervisorRunning': False, 'replacementRunning': False, 'overrideMounted': False}
+        recovery = {'ok': True, 'overrideRemoved': True, 'lowerUnchanged': True, 'sameBoot': True, 'stockPid': 123}
+        good = {'supervisorRc': 0, 'firstFrame': True, 'postRestoreStatus': post,
+                'events': [{'stage': 'supervisor-exit', 'bootId': 'B', 'failure': False, 'recovery': recovery}]}
+        def trial(path):
+            return self.mod.do_trial(path, self.ui_dir, self.sup_dir, self.assets_dir, profile,
+                                     backend, guard, 3, 1000, False)
+
+        for n, changes in enumerate([{'events': []}, {'supervisorRc': None}, {'supervisorRc': 1},
+                {'postRestoreStatus': None}, {'postRestoreStatus': {}}, {'postRestoreStatus': 'incomplete'},
+                {'supervisorRc': False}, {'postRestoreStatus': dict(post, stockCount=True)},
+                {'postRestoreStatus': dict(post, overrideMounted=True)},
+                {'postRestoreStatus': dict(post, replacementRunning=True)}, {'postRestoreStatus': dict(post, bootStateIdle=False)},
+                {'postRestoreStatus': dict(post, bootId='C')},
+                {'postRestoreStatus': dict(post, supervisorRunning=True)},
+                {'postRestoreStatus': dict(post, stockPid=456)}, {'skipped': True, 'events': []},
+                TimeoutError(), KeyboardInterrupt(), {}]):
+            path = f'/scratch/trial-{n}'
+            fault = isinstance(changes, BaseException)
+            with self.subTest(changes=changes), patch.object(backend, 'remove_tree', wraps=backend.remove_tree) as remove, \
+                    patch.object(backend, 'run_ephemeral_trial', side_effect=changes if fault else None,
+                                 return_value=None if fault else dict(good, **changes)):
+                if fault:
+                    with self.assertRaises(type(changes)):
+                        trial(path)
+                else:
+                    self.assertEqual(trial(path)['cleanedUp'], not changes)
+                self.assertEqual(remove.called, not changes)
+                self.assertEqual(backend.exists(path), bool(changes))
+
+        def replace_stage(path, *_args, **_kwargs):
+            stage = self.local_tv / path.lstrip('/')
+            stage.rename(stage.with_name('retained-original'))
+            stage.mkdir()
+            (stage / 'unrelated').write_text('keep')
+            return good
+        with (patch.object(backend, 'run_ephemeral_trial', side_effect=replace_stage),
+              self.assertRaisesRegex(RuntimeError, 'identity changed')):
+            self.mod.do_trial('/scratch/swapped', self.ui_dir, self.sup_dir, self.assets_dir, profile,
+                              backend, guard, 3, 1000, False)
+        self.assertEqual((self.local_tv / 'scratch/swapped/unrelated').read_text(), 'keep')
+
+    def test_interrupted_hook_install_retains_verified_rollback(self):
+        guard = self.mod.NeverTouchGuard()
+        backend = self.mod.LocalRootBackend(self.local_tv, guard)
+        target = '/boot-hook.sh'
+        original = b'#!/bin/sh\necho original\n'
+        backend.write_bytes(target, original, 0o755)
+        for cut in ('backup/hook.orig', 'backup/hook-target.json', 'manifest.json', target):
+            root = '/install-' + cut.replace('/', '-')
+            plan = self.mod.build_install_plan(root, self.ui_dir, self.sup_dir, self.assets_dir, target, None, guard)
+            def interrupted(path, data, mode, owner=None, write=backend.write_bytes, root=root, cut=cut):
+                if path == root + '/' + cut:
+                    write(path, data[:-1], mode)
+                else:
+                    write(path, data, mode)
+                if path == cut == target:
+                    raise InterruptedError('after hook replacement')
+            with (self.subTest(cut=cut), patch.object(backend, 'write_bytes', side_effect=interrupted),
+                  self.assertRaises((InterruptedError, RuntimeError))):
+                self.mod.do_install(plan, backend, False)
+            if cut == target:
+                self.assertNotEqual(backend.read_bytes(target), original)
+                self.assertTrue(self.mod.do_uninstall(root, backend, False)['hookRestored'])
+            self.assertEqual(backend.read_bytes(target), original)
 
     def test_model_profile_mtk9655_install_status_and_rollback(self) -> None:
         hook_rel = 'APPS/boot-hook.sh'
@@ -389,29 +483,56 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb').exists())
 
     def test_uninstall_prefs_snapshot_never_follows_ui_links(self) -> None:
-        # Execute only the file-copy helper in a host scratch tree; never instantiate SSH.
-        backend = object.__new__(self.mod.SshBackend)
-        backend.guard = self.mod.NeverTouchGuard()
-        backend._run = lambda cmd, **kw: subprocess.run(['/bin/sh', '-c', cmd], capture_output=True, **kw)
+        backend = self.mod.LocalRootBackend(self.local_tv, self.mod.NeverTouchGuard())
         root = self.local_tv
-        (root / 'backup').mkdir(parents=True)
         (root / 'state').mkdir()
         path = root / 'state/alvidaa-prefs.json'
-        self.assertIsNone(backend.read_prefs(str(path)))
+        name = '/state/alvidaa-prefs.json'
+        self.assertIsNone(backend.read_prefs(name))
         target = root / 'untouched'
         target.write_bytes(b'original')
         path.symlink_to(target)
         with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
-            backend.read_prefs(str(path))
+            backend.read_prefs(name)
         path.unlink()
         path.hardlink_to(target)
         with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
-            backend.read_prefs(str(path))
+            backend.read_prefs(name)
         path.unlink()
         path.write_bytes(b'prefs')
-        self.assertEqual(backend.read_prefs(str(path)), b'prefs')
+        self.assertEqual(backend.read_prefs(name), b'prefs')
         self.assertEqual(target.read_bytes(), b'original')
-        self.assertEqual(list((root / 'backup').iterdir()), [])
+        path.write_bytes(b'x' * 1048577)
+        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
+            backend.read_prefs(name)
+
+    def test_stage_requires_trusted_parent_and_fresh_leaf(self):
+        mod = self.mod
+        guard = mod.NeverTouchGuard()
+        backend = mod.LocalRootBackend(self.local_tv, guard)
+        profile = mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')
+        shared = self.local_tv / 'shared'
+        shared.mkdir()
+        shared.chmod(0o777)
+        plan = mod.build_install_plan('/shared/install', self.ui_dir, self.sup_dir, self.assets_dir,
+                                      None, None, guard, model_profile=profile)
+        def trial():
+            return mod.do_trial('/shared/install', self.ui_dir, self.sup_dir, self.assets_dir, profile,
+                                backend, guard, 3, 1000, True)
+        for action in (lambda: mod.do_install(plan, backend, False), trial,
+                       lambda: mod.do_uninstall('/shared/install', backend, False)):
+            with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+                action()
+            self.assertEqual(list(shared.iterdir()), [])
+        shared.chmod(0o1777)
+        (shared / 'install').symlink_to(shared / 'absent')
+        with self.assertRaises(FileExistsError):
+            trial()
+        self.assertFalse((shared / 'absent').exists())
+        (shared / 'install').unlink()
+        self.assertTrue(trial()['ok'])
+        with self.assertRaises(FileExistsError):
+            trial()
 
     def test_uninstall_defers_reboot_and_retains_backup_until_verified(self) -> None:
         mod = self.mod
@@ -434,7 +555,7 @@ class InstallStandaloneTests(unittest.TestCase):
             self.assertTrue((install / 'runtime/uninstalling').is_file())
             events.append(('restore', args[0], hook_host.read_bytes() == orig_hook,
                            (self.local_tv / 'APPS/alvidaa/directfb/disabled').exists()))
-            return {'rc': 0, 'json': {'result': dict(ok=True, overrideRemoved=True, rebootRequired=True)}}
+            return {'rc': 0, 'json': {'result': {'ok': True, 'overrideRemoved': True, 'rebootRequired': True}}}
 
         backend.run_supervisor_cmd = restore_cmd
         with self.assertRaises(SystemExit):
@@ -515,6 +636,36 @@ class SshStagingTests(unittest.TestCase):
         path.write_text('#!/bin/sh\n' + body + '\n')
         path.chmod(0o755)
 
+    def test_folder_protection_anchor_and_immutable_flag(self):
+        anchor = self.mod.protected_anchor
+        self.backend.path_warnings = {'/var/local'}
+        self.assertEqual(anchor('/var/local/alvidaa/directfb', self.backend), '/var/local/alvidaa')
+        # Directly in the mount root: protecting it would block our own writes.
+        self.assertIsNone(anchor('/var/local/directfb', self.backend))
+        self.assertIsNone(anchor('/data/alvidaa/directfb', self.backend))
+        self.assertIsNone(anchor('/var/localx/alvidaa/directfb', self.backend))
+        # Without lsattr/chattr the protection is unavailable, never an error.
+        target = self.root / 'alvidaa'
+        target.mkdir()
+        self.assertIsNone(self.backend.dir_immutable(str(target)))
+        self.assertFalse(self.backend.set_dir_immutable(str(target), True))
+        flag = self.root / 'flag'
+        self.script('lsattr', '[ "$1" = -d ] || exit 2; [ -e "$TV_ROOT/flag" ] && echo "----i--A------e----- $2" || echo "-------A------e----- $2"')
+        self.script('chattr', 'case "$1" in +i) : > "$TV_ROOT/flag";; -i) rm -f "$TV_ROOT/flag";; *) exit 2;; esac')
+        self.assertIs(self.backend.dir_immutable(str(target)), False)
+        self.assertTrue(self.backend.set_dir_immutable(str(target), True))
+        self.assertTrue(flag.exists())
+        self.assertIs(self.backend.dir_immutable(str(target)), True)
+        self.assertTrue(self.backend.set_dir_immutable(str(target), False))
+        self.assertFalse(flag.exists())
+        # A symlink is never flagged, and a chattr that silently does nothing is reported as failure.
+        link = self.root / 'link'
+        link.symlink_to(target)
+        self.assertIsNone(self.backend.dir_immutable(str(link)))
+        self.assertFalse(self.backend.set_dir_immutable(str(link), True))
+        self.script('chattr', 'exit 0')
+        self.assertFalse(self.backend.set_dir_immutable(str(target), True))
+
     def test_write_bytes_private_then_rename(self):
         dest = self.root / 'dest'
         dest.write_bytes(b'old')
@@ -536,6 +687,47 @@ class SshStagingTests(unittest.TestCase):
                 (self.tools / tool).unlink()
                 (self.tools / tool).symlink_to(Path('/usr/bin') / tool)
 
+    def test_remote_cleanup_refuses_different_stage_inode(self):
+        stage = self.root / 'trial'
+        with patch.object(self.backend, 'check_rollback_paths'):
+            identity = self.backend.create_stage(str(stage), trial=True)
+        stage.rename(self.root / 'original')
+        stage.mkdir()
+        (stage / 'unrelated').write_text('keep')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.backend.remove_tree(str(stage), expected_identity=identity)
+        self.assertEqual((stage / 'unrelated').read_text(), 'keep')
+        self.backend.remove_tree(str(self.root / 'original'), expected_identity=identity)
+        self.assertFalse((self.root / 'original').exists())
+
+    def test_trial_wrapper_forwards_deadline_consent_and_transport_failure(self):
+        script = self.root / 'bin/alvidaa-supervisor'
+        script.parent.mkdir()
+        script.write_text('''#!/bin/sh
+if [ "$1" = --run ]; then printf '%s\\n' "$@" > "$TV_ROOT/args"; else echo '{"stage":"status"}'; fi
+''')
+        script.chmod(0o755)
+        for consent in (True, False):
+            res = self.backend.run_ephemeral_trial(str(self.root), 3, 1000, allow_reboot=consent)
+            self.assertEqual(res['supervisorRc'], 0)
+            self.assertEqual(res['postRestoreStatus'], {'stage': 'status'})
+            args = (self.root / 'args').read_text().splitlines()
+            self.assertEqual(args[args.index('--trial-seconds') + 1], '3')
+            self.assertGreater(int(args[args.index('--trial-wrapper-pid') + 1]), 1)
+            self.assertEqual('--allow-reboot' in args, consent)
+        lost = subprocess.CompletedProcess([], 255, b'__ALVIDAA_RC__=0\n', b'transport lost')
+        with patch.object(self.backend, '_run', return_value=lost), self.assertRaises(subprocess.CalledProcessError):
+            self.backend.run_ephemeral_trial(str(self.root), 3, 1000)
+
+    def test_short_input_cannot_publish_partial_replacement(self):
+        dest = self.root / 'dest'
+        dest.write_bytes(b'original')
+        self.script('cat', 'printf prefix')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.backend.write_bytes(str(dest), b'complete replacement', 0o755)
+        self.assertEqual(dest.read_bytes(), b'original')
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
     def test_collisions_are_neither_used_nor_cleaned(self):
         backup = self.root / 'backup'
         backup.mkdir()
@@ -549,11 +741,8 @@ class SshStagingTests(unittest.TestCase):
         collision.symlink_to(state, target_is_directory=True)
         sentinel = state / 'file'
         sentinel.write_bytes(b'untouched')
-        with patch.object(self.mod.secrets, 'token_hex', return_value='fixed'):
-            with self.assertRaises(subprocess.CalledProcessError):
-                self.backend.write_bytes(str(dest), b'new', 0o600)
-            with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
-                self.backend.read_prefs(str(prefs))
+        with patch.object(self.mod.secrets, 'token_hex', return_value='fixed'), self.assertRaises(subprocess.CalledProcessError):
+            self.backend.write_bytes(str(dest), b'new', 0o600)
         self.assertEqual(dest.read_bytes(), b'old')
         self.assertEqual(prefs.read_bytes(), b'prefs')
         self.assertTrue(collision.is_symlink())
@@ -581,25 +770,95 @@ case "$tool" in stat|rmdir) exec /usr/bin/"$tool" "$@";; *) exit 127;; esac''')
         status = self.mod.do_status(str(install), self.backend)
         self.assertTrue(status['filesIntact'])
         self.assertEqual(status['supervisor']['rc'], 0)
-        self.script('ln', 'exit 3')  # An ln without -P must not turn a failed pin into absent prefs.
+        # An older/missing snapshot helper must retain the tree; no fallback to cat/ln.
+        restore_helper = supervisor.read_text()
+        supervisor.write_text(restore_helper.replace('echo ', '[ "$1" != --read-prefs ] || exit 2\necho '))
         with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
             self.mod.do_uninstall(str(install), self.backend, keep_prefs=True)
         self.assertEqual((install / 'state/alvidaa-prefs.json').read_bytes(), b'prefs')
         self.assertTrue((install / 'disabled').is_file())
-        (self.tools / 'ln').unlink()
-        (self.tools / 'ln').symlink_to('/usr/bin/ln')
+        supervisor.write_text(restore_helper.replace('echo ', '[ "$1" != --read-prefs ] || { printf prefs; exit; }\necho '))
         un = self.mod.do_uninstall(str(install), self.backend, keep_prefs=True)
         self.assertFalse(install.exists())
         saved = Path(un['prefsBackup'])
         self.assertEqual(saved.read_bytes(), b'prefs')
         self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
 
-    def test_preference_pin_and_rollback_stat_with_sparse_toolboxes(self):
-        backup = self.root / 'backup'
-        backup.mkdir()
-        prefs = self.root / 'state' / 'prefs'
-        prefs.parent.mkdir()
-        prefs.write_bytes(b'prefs')
+    def test_remote_preflight_requires_ro_root_superblock_and_exclusive_sticky_stage(self):
+        mountinfo = self.root / 'mountinfo'
+        run = self.backend._run
+        # Both / and /tmp model components of the immutable root; the stage parent is another mount.
+        (self.root / 'fd-root').write_text('mnt_id: 42\n')
+        (self.root / 'fd-other').write_text('mnt_id: 99\n')
+        def simulated(cmd, **kw):
+            cmd = cmd.replace('/proc/self/mountinfo', '"$TV_ROOT/mountinfo"')
+            return run(cmd.replace('exec 9<"$p"', 'case "$p" in /|/tmp) f=fd-root;; *) f=fd-other;; esac; exec 9<"$p"')
+                       .replace('exec 9<"$1"', 'f=fd-other; exec 9<"$1"')
+                       .replace('/proc/self/fdinfo/9', '"$TV_ROOT/$f"'), **kw)
+        self.backend._run = simulated
+        self.script('stat', '''case "$3" in
+/) echo '0 775 2';; /tmp) echo '999 775 2';; "$TV_ROOT") exec /usr/bin/stat -c '0 %a %h' "$3";; *) echo '0 755 2';; esac''')
+        self.root.chmod(0o1777)
+        parent = str(self.root)
+        row = '42 11 8:1 / / ro - squashfs /dev/sda1 '
+        for info in (row + 'rw\n', row + 'ro\n' + row + 'ro\n'):
+            mountinfo.write_text(info)
+            with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+                self.backend.check_rollback_paths([parent], sticky_leaf=parent)
+        mountinfo.write_text(row + 'ro\n')
+        self.backend.check_rollback_paths([parent], sticky_leaf=parent)
+        self.root.chmod(0o777)
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([parent], sticky_leaf=parent)
+        # Owner decision: a writable vendor data mount root is tolerated with a warning.
+        # A bind of a subdirectory, or a writable directory below the mount root, is not.
+        # (mountinfo escapes spaces, so the fixture's mount root is a sibling without any.)
+        data = self.root.parent / 'data'
+        inner = data / 'inner'
+        inner.mkdir(parents=True)
+        data.chmod(0o777)
+        inner.chmod(0o777)
+        self.script('stat', f'''case "$3" in
+/) echo '0 775 2';; /tmp) echo '999 775 2';; "$TV_ROOT"|{data}|{data}/*) exec /usr/bin/stat -c '0 %a %h' "$3";; *) echo '0 755 2';; esac''')
+        mountinfo.write_text(row + 'ro\n' + f'99 42 8:9 /sub {data} rw - ext4 /dev/sda9 rw\n')
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([str(data)])
+        mountinfo.write_text(row + 'ro\n' + f'99 42 8:9 / {data} rw - ext4 /dev/sda9 rw\n')
+        self.backend.check_rollback_paths([str(data)])
+        self.assertEqual(self.backend.path_warnings, {str(data)})
+        res = {}
+        self.mod.note_path_warnings(res, self.backend)
+        self.assertIn('writable by other users', res['pathWarnings'][0])
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([str(inner)])
+        inner.chmod(0o755)
+        self.backend.check_rollback_paths([str(inner)])
+        # The boot hook target may belong to the vendor's user, but only as a plain single-link file.
+        hook = inner / 'installer.ipk'
+        hook.write_bytes(b'ipk')
+        self.script('stat', f'''case "$3" in
+/) echo '0 775 2';; /tmp) echo '999 775 2';; {hook}) exec /usr/bin/stat -c '314 %a %h' "$3";; "$TV_ROOT"|{data}|{data}/*) exec /usr/bin/stat -c '0 %a %h' "$3";; *) echo '0 755 2';; esac''')
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([str(hook)])
+        self.backend.check_rollback_paths([str(hook)], vendor_file=str(hook))
+        self.assertEqual(self.backend.hook_warnings, {str(hook)})
+        os.link(hook, inner / 'second-name')
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([str(hook)], vendor_file=str(hook))
+        (inner / 'second-name').unlink()
+        hook.unlink()
+        hook.symlink_to(inner / 'elsewhere')
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.backend.check_rollback_paths([str(hook)], vendor_file=str(hook))
+        mountinfo.write_text(row + 'ro\n')
+        self.root.chmod(0o1777)
+        stage = self.root / 'stage'
+        stage.symlink_to(self.root / 'untouched')
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.backend.create_stage(str(stage), trial=True)
+        self.assertFalse((self.root / 'untouched').exists())
+
+    def test_rollback_stat_with_sparse_toolboxes(self):
         self.root.chmod(0o777)
         for toolbox in ('applets only', 'PATH only'):
             with self.subTest(toolbox=toolbox):
@@ -607,18 +866,10 @@ case "$tool" in stat|rmdir) exec /usr/bin/"$tool" "$@";; *) exit 127;; esac''')
                     Path(self.mod.BUSYBOX).unlink()
                     for name in ('stat', 'rmdir'):
                         (self.tools / name).symlink_to(Path('/usr/bin') / name)
-                self.assertEqual(self.backend.read_prefs(str(prefs)), b'prefs')
-                self.assertEqual(list(backup.iterdir()), [])
                 self.backend.check_rollback_paths(['/usr'])
                 with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
                     self.backend.check_rollback_paths([str(self.root)])
 
-        self.script('stat', 'echo 2; exit 3')
-        with self.assertRaisesRegex(RuntimeError, 'manual recovery'):
-            self.backend.read_prefs(str(prefs))
-        self.assertEqual(list(backup.iterdir()), [])
-        self.assertEqual(prefs.stat().st_nlink, 1)
-        self.assertEqual(prefs.read_bytes(), b'prefs')
         (self.tools / 'stat').unlink()
         with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
             self.backend.check_rollback_paths(['/usr'])

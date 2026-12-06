@@ -8,6 +8,7 @@
       "description": "MTK9602 / VIDAA U7 hisenseUI stack (verified on 55A7KAU 09.09O.P1015)",
       "soc": "MTK9602",
       "installDir": "/var/local/alvidaa/directfb",
+      "residentIdleStatus": ["browser:background", "AirPlayBridge:background"],
       "ipcQueue": "lmq",
       "modelRpc": "lomodelrpc",
       "procName": "hisenseUI",

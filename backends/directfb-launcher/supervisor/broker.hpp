@@ -59,10 +59,11 @@ public:
 
     NativeBroker(const Callbacks& cb,
                  const BrowserApps* browser_apps,
-                 bool allow_exit = true)
+                 bool allow_exit = true, const std::string& profile_id = "")
         : cb_(cb),
           browser_apps_(browser_apps),
           allow_exit_(allow_exit),
+          qda_idle_profile_(profile_id == "mtk9602-hisenseui"),
           route_("42"),
           app_id_("42"),
           source_name_("browser"),
@@ -219,6 +220,15 @@ public:
         std::string cb_kind;
         if (!json_string(route, "callback", cb_kind)) return true;
 
+        if (cb_kind == "app-status") {
+            // Remembered only to explain a refused launch in the log; never an input to a decision.
+            std::string a_hex, b_hex, target, value;
+            if (json_string(route, "a", a_hex) && json_string(route, "b", b_hex) &&
+                hex_decode_utf8(a_hex, 32, target) && hex_decode_utf8(b_hex, 32, value) &&
+                (idle_app_status_.size() < 8 || idle_app_status_.count(target))) {
+                idle_app_status_[target] = value;
+            }
+        }
         if (cb_kind == "key") {
             if (!allow_exit_ || !native_ || exit_requested_) return true;
             bool mal1 = false, mal2 = false;
@@ -838,6 +848,9 @@ private:
                               // launcher and was seen as the last status app (rtype-cpu).
                               (st_id == "ai_manager" && st_st == "registered") ||
                               (st_id == "AirPlayDaemon" && st_st == "started") ||
+                              // P1015 boot Home: the shared status retains paused QDA while dmp is current.
+                              (qda_idle_profile_ && cur_map["sourceName"] == "dmp" &&
+                               st_id == "QDA" && st_st == "paused") ||
                               (st_st == "paused" && browser_apps_ != nullptr && is_native_family_status_id(st_id));
             }
             admitted_ = decoded_ok && policy && profile_provided && idle_apps_stopped &&
@@ -850,6 +863,30 @@ private:
                 prepared_source_ = cur_map["sourceName"];
                 prepared_app_id_ = st_map["appId"];
                 prepared_app_status_ = st_map["appStatus"];
+            }
+            if (!admitted_ && cb_.log_json) {
+                // A refusal shows the user only a generic notice: record which gate said no.
+                picojson::object o;
+                o["stage"] = picojson::value(std::string("native-launch-refused"));
+                o["route"] = picojson::value(route_);
+                o["decoded"] = picojson::value(decoded_ok);
+                o["policy"] = picojson::value(bool(policy));
+                o["profileProvided"] = picojson::value(bool(profile_provided));
+                o["idleAppsStopped"] = picojson::value(idle_apps_stopped);
+                o["idleStatus"] = picojson::value(idle_status);
+                o["sourceFree"] = picojson::value(cur_map["sourceName"] != source_name_);
+                o["catalogApp"] = picojson::value(route_ == "42" || catalog_app_.valid);
+                o["qualified"] = picojson::value(qualified());
+                o["sourceName"] = picojson::value(cur_map["sourceName"]);
+                o["statusAppId"] = picojson::value(st_map["appId"]);
+                o["appStatus"] = picojson::value(st_map["appStatus"]);
+                std::string apps;
+                for (std::map<std::string, std::string>::const_iterator it = idle_app_status_.begin();
+                     it != idle_app_status_.end(); ++it) {
+                    apps += (apps.empty() ? "" : ",") + it->first + "=" + it->second;
+                }
+                o["appStatuses"] = picojson::value(apps);
+                cb_.log_json(picojson::value(o).serialize());
             }
             send_line("admit " + std::to_string(generation_) + (admitted_ ? " 1\n" : " 0\n"));
             return true;
@@ -979,6 +1016,7 @@ private:
     Callbacks cb_;
     const BrowserApps* browser_apps_;
     bool allow_exit_;
+    const bool qda_idle_profile_;
 
     ResolvedApp catalog_app_;
     std::string route_;
@@ -1041,6 +1079,7 @@ private:
     std::string settle_key_;
     uint64_t left_at_;
     std::set<std::string> wait_logged_;
+    std::map<std::string, std::string> idle_app_status_;
     bool has_return_receipt_;
     std::string return_receipt_rule_;
     std::string return_receipt_source_;

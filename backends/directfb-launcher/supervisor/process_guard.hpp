@@ -8,6 +8,7 @@
 #include "hex_json.hpp"
 #include "sha256.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -76,20 +77,79 @@ inline bool same_identity(const ProcIdentity& a, const ProcIdentity& b) {
 inline bool read_symlink_path(const std::string& path, std::string& out) {
     char buf[4096];
     ssize_t n = readlink(path.c_str(), buf, sizeof(buf) - 1);
-    if (n <= 0) return false;
+    if (n <= 0 || static_cast<size_t>(n) == sizeof(buf) - 1) return false;
     buf[n] = '\0';
     out.assign(buf, static_cast<size_t>(n));
     return true;
 }
 
-// Resolves the symlinks in an absolute profile path the way the kernel reports it
-// (readlink /proc/PID/exe, mountinfo). On MTK9655 /opt and /usr/local/bin are
-// symlinks into /mnt/tvroot (rtype-cpu). Only links a less privileged user cannot
-// have planted are followed: the link and the directory holding it must be owned by
-// root (or trusted_uid, host tests only) and that directory must not be group or
-// world writable; anything else is an error, never a silent redirect. A missing
-// component ends resolution and the rest is kept literally. Existing components must
-// be trusted; sticky shared directories can contain trusted, non-replaceable entries.
+// A read-only bind of a writable filesystem is not immutable. Match the opened
+// inode's mount ID, not a device number or a textual path prefix (binds/overmounts).
+inline bool readonly_system_mount(const std::string& info, const std::string& id) {
+    std::istringstream lines(info);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string mount_id, parent, dev, root, point, opts, sep, fs, source, super;
+        if (!(fields >> mount_id >> parent >> dev >> root >> point >> opts) || mount_id != id) continue;
+        while (fields >> sep && sep != "-") {}
+        if (!(fields >> fs >> source >> super) || (fs != "ext4" && fs != "squashfs")) return false;
+        auto ro = [](const std::string& flags) {
+            std::string words = "," + flags + ",";
+            return words.find(",ro,") != std::string::npos && words.find(",rw,") == std::string::npos;
+        };
+        return ro(opts) && ro(super);
+    }
+    return false;
+}
+
+// Owner decision (55A7KAU finding 151): vendor data partitions (/var/local, /APPS) are
+// world-writable at their mount root. Tolerate exactly that directory; entries below it
+// must still pass the ordinary ownership checks, and links or missing names in it are refused.
+inline bool mount_root_dir(const std::string& info, const std::string& id, const std::string& path) {
+    std::istringstream lines(info);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string mount_id, parent, dev, root, point;
+        if (!(fields >> mount_id >> parent >> dev >> root >> point) || mount_id != id) continue;
+        return root == "/" && point == path && path != "/";
+    }
+    return false;
+}
+
+// Mount ID of the opened inode plus the mount table, or false if either is unavailable.
+inline bool component_mount(const std::string& path, const struct stat& observed, std::string& id, std::string& mounts) {
+    int fd = open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st = {};
+    std::string fdinfo, line;
+    bool ok = fstat(fd, &st) == 0 && st.st_dev == observed.st_dev && st.st_ino == observed.st_ino &&
+              read_proc_file("/proc/self/fdinfo/" + std::to_string(fd), fdinfo, 4096) &&
+              read_proc_file("/proc/self/mountinfo", mounts, 1048576);
+    close(fd);
+    if (!ok) return false;
+    std::istringstream lines(fdinfo);
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        if (fields >> key >> id && key == "mnt_id:") return true;
+    }
+    return false;
+}
+
+inline bool immutable_system_component(const std::string& path, const struct stat& observed) {
+    std::string id, mounts;
+    return component_mount(path, observed, id, mounts) && readonly_system_mount(mounts, id);
+}
+
+inline bool vendor_data_root(const std::string& path, const struct stat& observed) {
+    std::string id, mounts;
+    return S_ISDIR(observed.st_mode) && component_mount(path, observed, id, mounts) && mount_root_dir(mounts, id, path);
+}
+
+// Walk from a proven root. A missing optional name is stable only below a
+// protected, non-shared directory; never skip unresolved '..' on a missing tail.
 inline bool resolve_trusted_path(const std::string& path, uid_t trusted_uid, std::string& out, std::string& err) {
     if (path.empty() || path[0] != '/') {
         err = "not an absolute path: " + path;
@@ -112,10 +172,25 @@ inline bool resolve_trusted_path(const std::string& path, uid_t trusted_uid, std
     std::deque<std::string> todo;
     split(path, todo, false);
     std::string cur;  // resolved so far, no symlinks; "" is "/"
+    struct stat parent = {};
+    auto trusted = [&](const std::string& p, const struct stat& st) {
+        return (owner_ok(st.st_uid) && (S_ISLNK(st.st_mode) || !(st.st_mode & 0022) ||
+                (S_ISDIR(st.st_mode) && (st.st_mode & S_ISVTX)))) || immutable_system_component(p, st) ||
+               vendor_data_root(p, st);
+    };
+    if (lstat("/", &parent) || !trusted("/", parent)) {
+        err = "untrusted rollback path component: /";
+        return false;
+    }
     int links = 0;
     while (!todo.empty()) {
         const std::string c = todo.front();
         todo.pop_front();
+        const std::string dir = cur.empty() ? "/" : cur;
+        if (lstat(dir.c_str(), &parent) != 0 || !S_ISDIR(parent.st_mode)) {
+            err = "not a verified directory: " + dir;
+            return false;
+        }
         if (c == "..") {
             size_t slash = cur.rfind('/');
             cur = (slash == std::string::npos) ? std::string() : cur.substr(0, slash);
@@ -124,19 +199,20 @@ inline bool resolve_trusted_path(const std::string& path, uid_t trusted_uid, std
         const std::string next = cur + "/" + c;
         struct stat st = {};
         if (lstat(next.c_str(), &st) != 0) {
-            if (errno != ENOENT && errno != ENOTDIR) {
-                err = "cannot inspect " + next + ": " + std::strerror(errno);
+            if (errno != ENOENT || ((parent.st_mode & 0022) && !immutable_system_component(dir, parent)) ||
+                std::find(todo.begin(), todo.end(), "..") != todo.end()) {
+                err = "cannot verify missing component: " + next;
                 return false;
             }
             out = next;
             for (size_t i = 0; i < todo.size(); ++i) out += "/" + todo[i];
             return true;
         }
+        if ((!S_ISLNK(st.st_mode) && !S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) || !trusted(next, st)) {
+            err = "untrusted rollback path component: " + next;
+            return false;
+        }
         if (!S_ISLNK(st.st_mode)) {
-            if (!owner_ok(st.st_uid) || ((st.st_mode & 0022) && !(S_ISDIR(st.st_mode) && (st.st_mode & S_ISVTX)))) {
-                err = "untrusted rollback path component: " + next;
-                return false;
-            }
             cur = next;
             continue;
         }
@@ -144,10 +220,7 @@ inline bool resolve_trusted_path(const std::string& path, uid_t trusted_uid, std
             err = "too many symlinks in " + path;
             return false;
         }
-        struct stat dir = {};
-        const std::string parent = cur.empty() ? std::string("/") : cur;
-        if (lstat(parent.c_str(), &dir) != 0 || !owner_ok(st.st_uid) || !owner_ok(dir.st_uid) ||
-            (dir.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+        if ((parent.st_mode & 0022) && !immutable_system_component(dir, parent)) {
             err = "untrusted symlink in profile path: " + next;
             return false;
         }
@@ -317,8 +390,9 @@ inline bool is_mountpoint_in_mountinfo(const std::string& mountinfo_path, const 
     return false;
 }
 
-inline bool write_atomic_file(const std::string& path, const std::string& data, mode_t mode) {
-    std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+inline bool write_atomic_file(const std::string& path, const std::string& data, mode_t mode,
+                              const std::string& staging_base = "") {
+    std::string tmp = (staging_base.empty() ? path : staging_base) + ".tmp." + std::to_string(static_cast<long>(getpid()));
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
     if (fd < 0) return false;
     size_t off = 0;
@@ -333,7 +407,7 @@ inline bool write_atomic_file(const std::string& path, const std::string& data, 
         off += static_cast<size_t>(n);
     }
     if (ok && (fchmod(fd, mode) != 0 || fsync(fd) != 0)) ok = false;
-    close(fd);
+    if (close(fd) != 0) ok = false;
     if (ok && rename(tmp.c_str(), path.c_str()) == 0) return true;
     unlink(tmp.c_str());
     return false;
@@ -566,8 +640,7 @@ inline bool mount_startgui_override(const GuardConfig& cfg,
     struct stat a = {}, b = {};
     if (stat(override_path.c_str(), &a) != 0 || stat(target.c_str(), &b) != 0 ||
         a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
-        umount2(target.c_str(), 0);
-        err = "override not mounted";
+        err = "override ownership not verified; manual recovery required";
         return false;
     }
     return true;
@@ -581,7 +654,7 @@ inline bool unmount_startgui_override(const GuardConfig& cfg,
         std::string content;
         if (read_proc_file(cfg.sim_mount_file, content, 4096)) {
             while (!content.empty() && (content.back() == '\n' || content.back() == '\r')) content.pop_back();
-            if (!override_path.empty() && content != override_path) {
+            if (override_path.empty() || expected_original_hash.empty() || content != override_path) {
                 err = "unowned sim launch override";
                 return false;
             }
@@ -589,13 +662,12 @@ inline bool unmount_startgui_override(const GuardConfig& cfg,
         }
     } else if (startgui_in_mountinfo(cfg)) {
         const std::string target = cfg.startgui_real_path();
-        if (!override_path.empty()) {
-            struct stat a = {}, b = {};
-            if (stat(override_path.c_str(), &a) != 0 || stat(target.c_str(), &b) != 0 ||
-                a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
-                err = "unowned launch override";
-                return false;
-            }
+        struct stat a = {}, b = {};
+        if (override_path.empty() || expected_original_hash.empty() ||
+            stat(override_path.c_str(), &a) != 0 || stat(target.c_str(), &b) != 0 ||
+            a.st_dev != b.st_dev || a.st_ino != b.st_ino) {
+            err = "unowned launch override";
+            return false;
         }
         if (umount2(target.c_str(), 0) != 0) {
             if (startgui_in_mountinfo(cfg)) {
@@ -609,10 +681,14 @@ inline bool unmount_startgui_override(const GuardConfig& cfg,
         return false;
     }
     if (!expected_original_hash.empty()) {
-        std::string current_hash;
-        if (!sha256_file(cfg.startgui_real_path(), current_hash, 1024u * 1024u) ||
+        // The mounted override hid the original leaf during the first trust walk.
+        std::string original, current_hash;
+        struct stat st = {};
+        if (!resolve_trusted_path(cfg.startgui_path, cfg.trusted_path_uid, original, err)) return false;
+        if (original != cfg.startgui_real_path() || lstat(original.c_str(), &st) || !S_ISREG(st.st_mode) ||
+            !sha256_file(original, current_hash, 1024u * 1024u) ||
             current_hash != expected_original_hash) {
-            err = "original launch script hash mismatch after unmount";
+            err = "original launch script path or hash mismatch after unmount";
             return false;
         }
     }
@@ -626,6 +702,7 @@ struct RestorePlan {
     std::string restart_claim_path;
     std::vector<ProcIdentity> lower;
     ProcIdentity ui_child;
+    ProcIdentity original_stock;
     // Stock was stopped (or may have been) by this session: under restoreStrategy
     // "reboot" a stock GUI seen afterwards is an APM respawn, not a restored stock.
     bool takeover;
@@ -712,6 +789,16 @@ inline RestoreResult restore_stock_gui(const GuardConfig& cfg, const RestorePlan
         return res;
     }
     res.override_removed = true;
+    if (!plan.takeover && plan.original_stock.valid) {
+        // Setup never stopped stock: undo the mount, but do not launch or reboot anything.
+        res.same_boot = read_boot_id(cfg.boot_id_path) == plan.boot_id;
+        res.lower_unchanged = check_lower_unchanged(cfg, plan.lower);
+        res.ok = res.same_boot && res.lower_unchanged &&
+                 same_identity(read_proc_identity(cfg.proc_root, plan.original_stock.pid), plan.original_stock);
+        if (res.ok) res.stock_pid = plan.original_stock.pid;
+        else res.error = "stock baseline changed during setup";
+        return res;
+    }
 
     if (cfg.restore_reboot) {
         // Without a takeover in this call, a stock GUI that is up and stays up with the
@@ -1070,7 +1157,7 @@ inline bool controlled_reboot(const GuardConfig& cfg, const RestorePlan& plan, c
         err = "restore strategy is in-place";
         return false;
     }
-    if (reason != "restore-command" && reason != "stop-file" && reason != "stock-settings") {
+    if (reason != "restore-command" && reason != "stop-file" && reason != "stock-settings" && reason != "trial-expired") {
         err = "no deliberate restore request; not rebooting";
         return false;
     }
@@ -1123,7 +1210,8 @@ inline bool controlled_reboot(const GuardConfig& cfg, const RestorePlan& plan, c
         return false;
     }
     if (cfg.sim_reboot_file.empty()) sync();
-    if ((stop_signal && *stop_signal != 0) || lstat((cfg.boot_state_dir + "/uninstalling").c_str(), &st) == 0 || errno != ENOENT) {
+    if (!check_lower_unchanged(cfg, plan.lower) || (stop_signal && *stop_signal != 0) ||
+        lstat((cfg.boot_state_dir + "/uninstalling").c_str(), &st) == 0 || errno != ENOENT) {
         err = "shutdown or uninstall pending; reboot marker retained, not rebooting";
         return false;
     }

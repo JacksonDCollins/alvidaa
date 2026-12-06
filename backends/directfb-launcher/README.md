@@ -120,14 +120,14 @@ including watchdog fallbacks, on any profile that can restart stock in place
 (`mtk9602-hisenseui`). The one exception is opt-in per profile:
 `mtk9655-systemui` explicitly selects `restoreStrategy: "reboot"` because
 stock SystemUI cannot restart in place. Only an intentional stop-file, stock
-Settings handoff or explicit restore can request a reboot, after verified
+Settings handoff, explicitly consented trial expiry or explicit restore can request a reboot, after verified
 unmount, the original script hash (when a takeover occurred), unchanged lower
 services and a persistent marker. A concurrent restore or same-boot request
 cannot issue a second reboot. An unreadable/corrupt marker blocks takeover;
 a prior failure marker keeps the next boot on stock. Inspect the state before
 using `enable --clear-fallback`. MTK9602 always restores in place.
 
-A UI exit, timeout, supervisor/watchdog loss or stop signal cannot distinguish
+A UI exit, first-frame timeout, supervisor/watchdog loss or stop signal cannot distinguish
 standby from a crash. These do **not** trigger an automatic reboot. If stock
 stays dark, disable autostart and power-cycle manually. An untrusted rollback
 path, unknown mount owner or hash mismatch also requires manual recovery;

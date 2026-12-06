@@ -6,8 +6,8 @@ Supports offline staging and integration testing via --local-root <dir> (zero SS
 and dry-run planning by default; live TV changes require --host ... --execute.
 """
 
-from pathlib import Path
 import argparse
+import contextlib
 import fnmatch
 import gzip
 import hashlib
@@ -15,6 +15,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import secrets
 import shlex
 import shutil
@@ -22,7 +23,9 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -55,6 +58,9 @@ def load_model_profile(models_path: Path, profile_id: str | None) -> dict:
 
 
 def render_hook_fragment(install_dir: str) -> bytes:
+    # The path is pasted unquoted into a root boot script.
+    if not re.fullmatch(r'/[A-Za-z0-9._/-]+', install_dir):
+        raise SystemExit(f'Install directory {install_dir!r} has characters that are unsafe in the boot hook')
     raw = HOOK_FRAGMENT_SRC.read_text(encoding='utf-8')
     rendered = raw.replace(DEFAULT_INSTALL_DIR, install_dir).encode('utf-8')
     subprocess.run(['sh', '-n'], input=rendered, check=True, capture_output=True)
@@ -298,7 +304,7 @@ def patch_ipk_postinst(ipk_data: bytes, fragment: bytes, remove: bool = False) -
 # --- Target filesystem backends (offline local-root vs SSH) ---
 
 def rollback_components(guard, paths: list[str]) -> list[str]:
-    components = set()
+    components = {'/'}
     for path in paths:
         if path.startswith('//') or guard.assert_allowed(path) != path:
             raise RuntimeError('Noncanonical rollback path; manual recovery required')
@@ -323,15 +329,32 @@ class LocalRootBackend:
             raise NeverTouchError(f'Path escaped local_root: {tv_path!r}')
         return resolved
 
-    def check_rollback_paths(self, paths: list[str]) -> None:
+    def check_rollback_paths(self, paths: list[str], *, sticky_leaf: str = '', vendor_file: str = '') -> None:
         for path in rollback_components(self.guard, paths):
             try:
                 st = (self.root / path.lstrip('/')).lstat()
             except FileNotFoundError:
                 continue
+            if path == vendor_file and stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                continue
             if (not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode) and st.st_nlink == 1)
-                    or st.st_uid != os.geteuid() or st.st_mode & 0o022):
+                    or st.st_uid != os.geteuid() or (st.st_mode & 0o022 and not (
+                        path == sticky_leaf and stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX))):
                 raise RuntimeError(f'Untrusted rollback path {path}; manual recovery required')
+
+    def dir_immutable(self, path: str) -> bool | None:
+        return None  # Offline staging has no vendor mount root to protect against.
+
+    def set_dir_immutable(self, path: str, on: bool) -> bool:
+        return False
+
+    def create_stage(self, path: str, *, trial: bool = False) -> str:
+        parent, leaf = posixpath.split(self.guard.assert_allowed(path))
+        self.check_rollback_paths([parent], sticky_leaf=parent if trial else '')
+        stage = self._host_path(parent, for_write=True) / leaf
+        stage.mkdir(mode=0o700, parents=True, exist_ok=False)
+        st = stage.lstat()
+        return f'{st.st_dev}:{st.st_ino}'
 
     def is_real_dir(self, path: str) -> bool:
         return stat.S_ISDIR((self.root / path.lstrip('/')).lstat().st_mode)
@@ -343,9 +366,16 @@ class LocalRootBackend:
                 st = os.fstat(f.fileno())
                 if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.geteuid():
                     raise RuntimeError('Untrusted preferences file; manual recovery required')
-                return f.read()
+                if st.st_size > 1048576:
+                    raise RuntimeError('Oversized preferences; manual recovery required')
+                data = f.read(1048577)
+                if len(data) != st.st_size:
+                    raise RuntimeError('Preferences changed; manual recovery required')
+                return data
         except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise RuntimeError('Cannot safely read preferences; manual recovery required') from exc
 
     def exists(self, tv_path: str) -> bool:
         return self._host_path(tv_path, for_write=False).exists()
@@ -359,21 +389,35 @@ class LocalRootBackend:
         os.chmod(hp, mode)
         _ = owner  # Non-root host tests do not chown.
 
-    def write_bytes(self, tv_path: str, data: bytes, mode: int) -> None:
+    def stat_owner(self, tv_path: str) -> str | None:
+        return None  # Offline staging cannot chown.
+
+    def write_bytes(self, tv_path: str, data: bytes, mode: int, owner: str | None = None) -> None:
         hp = self._host_path(tv_path, for_write=True)
         hp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = hp.with_name(hp.name + f'.tmp.{os.getpid()}')
-        tmp.write_bytes(data)
-        os.chmod(tmp, mode)
-        os.replace(tmp, hp)
+        with tempfile.NamedTemporaryFile(dir=hp.parent, delete=False) as f:
+            try:
+                f.write(data)
+                f.flush()
+                os.fchmod(f.fileno(), mode)
+                os.replace(f.name, hp)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+
+    def sync(self) -> None:
+        os.sync()
 
     def remove_file(self, tv_path: str) -> None:
         hp = self._host_path(tv_path, for_write=True)
         if hp.is_file() or hp.is_symlink():
             hp.unlink()
 
-    def remove_tree(self, tv_path: str) -> None:
+    def remove_tree(self, tv_path: str, *, expected_identity: str | None = None) -> None:
         hp = self._host_path(tv_path, for_write=True)
+        if expected_identity is not None:
+            st = (self.root / tv_path.lstrip('/')).lstat()
+            if not stat.S_ISDIR(st.st_mode) or f'{st.st_dev}:{st.st_ino}' != expected_identity:
+                raise RuntimeError('Trial directory identity changed; files retained')
         if hp.exists():
             shutil.rmtree(hp)
 
@@ -387,7 +431,8 @@ class LocalRootBackend:
             tv_path = f'{tv_assets_dir}/{a["rel"]}'
             self.write_bytes(tv_path, Path(a['src']).read_bytes(), 0o644)
 
-    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int) -> dict:
+    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int,
+                            allow_reboot: bool = False) -> dict:
         _ = (trial_dir, duration_s, first_frame_timeout_ms)
         return {'skipped': True, 'reason': 'offline local-root backend'}
 
@@ -413,6 +458,7 @@ class SshBackend:
 
     def __init__(self, host: str, port: int, key: Path, known_hosts: Path, guard: NeverTouchGuard) -> None:
         self.guard = guard
+        self.path_warnings: set[str] = set()
         self.ssh_base = [
             'ssh',
             '-i', str(key),
@@ -435,30 +481,79 @@ class SshBackend:
             timeout=timeout,
         )
 
-    def check_rollback_paths(self, paths: list[str]) -> None:
+    def check_rollback_paths(self, paths: list[str], *, sticky_leaf: str = '', vendor_file: str = '') -> None:
         # Check parents first. No less-privileged process can replace the next component.
+        # vendor_file: the boot hook target. On P1015 it is the root-SSH package, owned by the
+        # vendor's app user by design; require only a plain single-link file there, and warn.
         names = ' '.join(shlex.quote(p) for p in rollback_components(self.guard, paths))
-        cmd = (remote_applet('stat') + 'for p in ' + names + '; do [ ! -L "$p" ] || exit 1; [ -e "$p" ] || continue; '
-               'attrs=$(tv_stat -c "%u %a %h" "$p") || exit 1; set -- $attrs; [ "$#" = 3 ] && [ "$1" = 0 ] && '
-               '[ $((0$2 & 022)) = 0 ] && { [ -d "$p" ] || { [ -f "$p" ] && [ "$3" = 1 ]; }; } || exit 1; done')
-        if self._run(cmd, check=False).returncode != 0:
+        # An ancestor can share the immutable root mount without being root-owned.
+        # Require one unambiguous local ro:ro root mount; reject stacked roots.
+        cmd = (remote_applet('stat') + 'ro_root() { count=0; while read -r id parent dev root point flags rest; do '
+               '[ "$point" = / ] || continue; root_id=$id; count=$((count+1)); set -- $rest; '
+               'while [ "$#" -gt 3 ] && [ "$1" != - ]; do shift; done; '
+               '[ "$#" = 4 ] && [ "$1" = - ] && { [ "$2" = squashfs ] || [ "$2" = ext4 ]; } || return 1; '
+               'case ",$flags," in *,rw,*) return 1;; *,ro,*) :;; *) return 1;; esac; '
+               'case ",$4," in *,rw,*) return 1;; *,ro,*) :;; *) return 1;; esac; '
+               'done < /proc/self/mountinfo && [ "$count" = 1 ]; }; '
+               # Owner decision (finding 151): the vendor's data partitions (/var/local, /APPS) are
+               # world-writable at their mount root. Tolerate exactly that directory, with a warning;
+               # everything below it must still be root-owned and not writable by others.
+               'mount_root() { (exec 9<"$1" || exit 1; mid=; while read -r key value; do '
+               '[ "$key" != mnt_id: ] || mid=$value; done < /proc/self/fdinfo/9; [ -n "$mid" ] || exit 1; '
+               'while read -r id parent dev root point rest; do [ "$id" = "$mid" ] || continue; '
+               '[ "$root" = / ] && [ "$point" = "$1" ]; exit $?; done < /proc/self/mountinfo; exit 1); }; '
+               'set -f; for p in ' + names + '; do [ ! -L "$p" ] || exit 1; [ -e "$p" ] || continue; '
+               'attrs=$(tv_stat -c "%u %a %h" "$p") || exit 1; set -- $attrs; [ "$#" = 3 ] || exit 1; '
+               'if [ -d "$p" ] && ro_root; then (exec 9<"$p" || exit 1; '
+               'while read -r key value; do [ "$key" != mnt_id: ] || { [ "$value" = "$root_id" ]; exit $?; }; '
+               'done < /proc/self/fdinfo/9; exit 1) && continue; fi; '
+               '{ [ "$1" = 0 ] && { [ $((0$2 & 022)) = 0 ] || '
+               f'{{ [ "$p" = {shlex.quote(sticky_leaf)} ] && [ -d "$p" ] && [ $((0$2 & 01000)) != 0 ]; }}; }} && '
+               '{ [ -d "$p" ] || { [ -f "$p" ] && [ "$3" = 1 ]; }; }; } && continue; '
+               '[ "$p" != / ] && [ -d "$p" ] && mount_root "$p" && { echo "WARN $p"; continue; }; '
+               f'[ "$p" = {shlex.quote(vendor_file)} ] && [ -f "$p" ] && [ "$3" = 1 ] && {{ echo "HOOK $p"; continue; }}; '
+               'exit 1; done')
+        r = self._run(cmd, check=False)
+        if r.returncode != 0:
             raise RuntimeError('Untrusted rollback path; keep files and recover manually')
+        lines = r.stdout.decode('utf-8', 'replace').splitlines()
+        vars(self).setdefault('path_warnings', set()).update(line[5:] for line in lines if line.startswith('WARN '))
+        vars(self).setdefault('hook_warnings', set()).update(line[5:] for line in lines if line.startswith('HOOK '))
+
+    # shortcut: needs lsattr/chattr on PATH or in the TV's busybox; move to an ioctl in the
+    # supervisor when a TV has neither (protection is then reported as unavailable, not fatal).
+    def dir_immutable(self, path: str) -> bool | None:
+        p = shlex.quote(self.guard.normalize_tv_path(path))
+        r = self._run(remote_applet('lsattr') + f'[ -d {p} ] && [ ! -L {p} ] || exit 3; flags=$(tv_lsattr -d {p}) || exit 3; '
+                      'set -- $flags; case "$1" in *i*) echo yes;; *) echo no;; esac', check=False)
+        return {'yes': True, 'no': False}.get(r.stdout.decode('ascii', 'replace').strip()) if r.returncode == 0 else None
+
+    def set_dir_immutable(self, path: str, on: bool) -> bool:
+        p = shlex.quote(self.guard.assert_allowed(path))
+        r = self._run(remote_applet('chattr') + f'[ -d {p} ] && [ ! -L {p} ] && tv_chattr {"+i" if on else "-i"} {p}', check=False)
+        return r.returncode == 0 and self.dir_immutable(path) is on
+
+    def create_stage(self, path: str, *, trial: bool = False) -> str:
+        p = self.guard.assert_allowed(path)
+        parent = posixpath.dirname(p)
+        self.check_rollback_paths([parent], sticky_leaf=parent if trial else '')
+        q = shlex.quote(p)
+        self._run(f'umask 022; mkdir -p {shlex.quote(parent)}')
+        # A parent we just created inside a writable mount root could have been planted in the gap:
+        # verify what is really there before putting anything in it.
+        self.check_rollback_paths([parent], sticky_leaf=parent if trial else '')
+        result = self._run(remote_applet('stat') + f'umask 077 && mkdir {q} && tv_stat -c "%d:%i" {q}')
+        return result.stdout.decode('ascii').strip()
 
     def is_real_dir(self, path: str) -> bool:
         p = shlex.quote(self.guard.normalize_tv_path(path))
         return self._run(f'test ! -L {p} && test -d {p}', check=False).returncode == 0
 
     def read_prefs(self, path: str) -> bytes | None:
-        # Pin the UI-controlled name in a root-only directory before inspecting or reading it.
-        # Linking physically leaves the original in place and never traverses a final symlink.
-        backup = posixpath.join(posixpath.dirname(posixpath.dirname(path)), 'backup')
-        cmd = (f'p={shlex.quote(self.guard.normalize_tv_path(path))}; [ ! -L "$p" ] || exit 1; '
-               '[ -e "$p" ] || exit 3; ' + private_staging_dir(backup) + remote_applet('stat') +
-               'ln -P "$p" "$d/file" && [ ! -L "$d/file" ] && [ -f "$d/file" ] && '
-               'owner=$(tv_stat -c %u "$d/file") && parent_owner=$(tv_stat -c %u "${p%/*}") && '
-               '[ -n "$owner" ] && [ "$owner" = "$parent_owner" ] && '
-               'links=$(tv_stat -c %h "$d/file") && [ "$links" = 2 ] && cat "$d/file" || exit 1')
-        r = self._run(cmd, check=False)
+        state = posixpath.dirname(self.guard.normalize_tv_path(path))
+        install = posixpath.dirname(state)
+        args = [f'{install}/bin/alvidaa-supervisor', '--read-prefs', '--state', state] + _profile_args(install, self)
+        r = self._run(shlex.join(args), check=False)
         if r.returncode == 3:
             return None
         if r.returncode != 0:
@@ -468,6 +563,8 @@ class SshBackend:
     def exists(self, tv_path: str) -> bool:
         norm = self.guard.normalize_tv_path(tv_path)
         r = self._run(f'test -e {shlex.quote(norm)}', check=False)
+        if r.returncode not in (0, 1):
+            raise RuntimeError(f'Cannot check existence of {norm}')
         return r.returncode == 0
 
     def read_bytes(self, tv_path: str) -> bytes:
@@ -481,12 +578,21 @@ class SshBackend:
             cmd += f' && chown {shlex.quote(owner)} {shlex.quote(norm)}'
         self._run(cmd)
 
-    def write_bytes(self, tv_path: str, data: bytes, mode: int) -> None:
+    def stat_owner(self, tv_path: str) -> str | None:
+        p = shlex.quote(self.guard.normalize_tv_path(tv_path))
+        out = self._run(remote_applet('stat') + f'tv_stat -c "%u:%g" {p}', check=False).stdout.decode('ascii', 'replace').strip()
+        return out if re.fullmatch(r'\d+:\d+', out) else None
+
+    def write_bytes(self, tv_path: str, data: bytes, mode: int, owner: str | None = None) -> None:
         norm = self.guard.assert_allowed(tv_path)
         parent = posixpath.dirname(norm)
         self.guard.assert_allowed(parent)
+        if owner is not None and not re.fullmatch(r'\d+:\d+', owner):
+            raise RuntimeError(f'Invalid owner {owner!r}')
+        chown = f'chown {owner} "$d/file" && ' if owner else ''
         cmd = (f'mkdir -p {shlex.quote(parent)} || exit 1; ' + private_staging_dir(parent) +
-               f'cat > "$d/file" && chmod {mode:o} "$d/file" && [ ! -d {shlex.quote(norm)} ] && '
+               remote_applet('stat') + f'cat > "$d/file" && [ "$(tv_stat -c %s "$d/file")" = {len(data)} ] && '
+               f'chmod {mode:o} "$d/file" && {chown}[ ! -d {shlex.quote(norm)} ] && '
                f'mv -f "$d/file" {shlex.quote(norm)}')
         self._run(cmd, stdin_bytes=data)
 
@@ -511,15 +617,22 @@ class SshBackend:
         cmd = f'mkdir -p {q} && tar -C {q} -xf - && chown -R 0:0 {q} && chmod 755 {q}'
         self._run(cmd, stdin_bytes=buf.getvalue(), timeout=120)
 
+    def sync(self) -> None:
+        self._run(remote_applet('sync') + 'tv_sync')
+
     def remove_file(self, tv_path: str) -> None:
         norm = self.guard.assert_allowed(tv_path)
         self._run(f'rm -f {shlex.quote(norm)}')
 
-    def remove_tree(self, tv_path: str) -> None:
+    def remove_tree(self, tv_path: str, *, expected_identity: str | None = None) -> None:
         norm = self.guard.assert_allowed(tv_path)
-        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa', '/APPS', '/APPS/alvidaa', '/dev', '/dev/shm'):
+        if norm in ('/', '/var', '/var/local', '/var/local/alvidaa', '/APPS', '/APPS/alvidaa', '/dev', '/dev/shm'):  # noqa: S108
             raise NeverTouchError(f'Refusing broad recursive delete of {norm}')
-        self._run(f'rm -rf {shlex.quote(norm)}')
+        q = shlex.quote(norm)
+        verify = '' if expected_identity is None else (
+            remote_applet('stat') + f'[ ! -L {q} ] && [ -d {q} ] && '
+            f'id=$(tv_stat -c "%d:%i" {q}) && [ "$id" = {shlex.quote(expected_identity)} ] || exit 1; ')
+        self._run(verify + f'rm -rf {q}')
 
     def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
         norm = self.guard.normalize_tv_path(supervisor_tv_path)
@@ -531,13 +644,12 @@ class SshBackend:
         except json.JSONDecodeError:
             return {'rc': r.returncode, 'stdout': out, 'stderr': r.stderr.decode('utf-8', errors='replace')}
 
-    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int) -> dict:
+    def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int,
+                            allow_reboot: bool = False) -> dict:
         norm = self.guard.assert_allowed(trial_dir)
         q = shlex.quote(norm)
         script = (
             f'set -u; ROOT={q}; '
-            'rm -f "$ROOT/stop" "$ROOT/run.log" "$ROOT/runtime/supervisor.pid" "$ROOT/boot-state/fallback.json"; '
-            'cleanup() { touch "$ROOT/stop" 2>/dev/null || true; }; trap cleanup EXIT; '
             '"$ROOT/bin/alvidaa-supervisor" --run '
             '--profile "$ROOT/model-profile.json" '
             '--ui "$ROOT/bin/alvidaa-ui" '
@@ -547,36 +659,30 @@ class SshBackend:
             '--stop-file "$ROOT/stop" '
             '--pid-file "$ROOT/runtime/supervisor.pid" '
             f'--first-frame-timeout-ms {int(first_frame_timeout_ms)} '
+            f'--trial-seconds {int(duration_s)} --trial-wrapper-pid "$$" '
+            f'{"--allow-reboot " if allow_reboot else ""}'
             '>"$ROOT/run.log" 2>&1 & '
             'SUP_PID=$!; '
-            f'elapsed=0; limit={int(duration_s)}; '
-            'while [ "$elapsed" -lt "$limit" ]; do '
-            '  if ! kill -0 "$SUP_PID" 2>/dev/null; then break; fi; '
-            '  sleep 1; elapsed=$((elapsed + 1)); '
-            'done; '
-            'touch "$ROOT/stop"; '
             'wait "$SUP_PID"; SUP_RC=$?; '
-            'sleep 2; '
             'echo "__ALVIDAA_RC__=$SUP_RC"; '
             'echo "__ALVIDAA_STATUS__"; '
             '"$ROOT/bin/alvidaa-supervisor" --status --profile "$ROOT/model-profile.json" '
-            '--boot-state "$ROOT/boot-state" --pid-file "$ROOT/runtime/supervisor.pid"; '
+            '--ui "$ROOT/bin/alvidaa-ui" --boot-state "$ROOT/boot-state" --pid-file "$ROOT/runtime/supervisor.pid" || exit 1; '
             'echo "__ALVIDAA_LOG__"; '
             'cat "$ROOT/run.log"'
         )
         r = self._run(script, check=False, timeout=max(90, int(duration_s) + 60))
         raw = r.stdout.decode('utf-8', errors='replace')
-        sup_rc = r.returncode
+        r.check_returncode()  # SSH loss is not a supervisor exit receipt.
+        sup_rc = None
         status_json = None
         events = []
         raw_log_lines = []
         section = 'pre'
         for line in raw.splitlines():
             if line.startswith('__ALVIDAA_RC__='):
-                try:
+                with contextlib.suppress(ValueError):
                     sup_rc = int(line.split('=', 1)[1].strip())
-                except ValueError:
-                    pass
                 continue
             if line == '__ALVIDAA_STATUS__':
                 section = 'status'
@@ -585,16 +691,12 @@ class SshBackend:
                 section = 'log'
                 continue
             if section == 'status' and line.strip():
-                try:
+                with contextlib.suppress(json.JSONDecodeError):
                     status_json = json.loads(line.strip())
-                except json.JSONDecodeError:
-                    pass
             elif section == 'log' and line.strip():
                 raw_log_lines.append(line.strip())
-                try:
+                with contextlib.suppress(json.JSONDecodeError):
                     events.append(json.loads(line.strip()))
-                except json.JSONDecodeError:
-                    pass
         first_frame = any(ev.get('stage') == 'first-frame' for ev in events if isinstance(ev, dict))
         return {
             'supervisorRc': sup_rc,
@@ -700,8 +802,40 @@ def build_install_plan(install_dir: str, ui_dir: Path, supervisor_dir: Path, ass
     }
 
 
+def protected_anchor(install_dir: str, backend) -> str | None:
+    """The entry another user could rename: the one directly inside a tolerated writable mount root."""
+    for root in sorted(getattr(backend, 'path_warnings', ())):
+        if install_dir.startswith(root + '/'):
+            anchor = root + '/' + install_dir[len(root) + 1:].split('/')[0]
+            # Immutable on the install dir itself would block our own enable/disable/manifest writes.
+            return anchor if anchor != install_dir else None
+    return None
+
+
 def do_install(plan: dict, backend, enable: bool) -> dict:
     install_dir = plan['installDir']
+    if plan['hookTarget']:
+        backend.check_rollback_paths([plan['hookTarget']], vendor_file=plan['hookTarget'])
+    backend.check_rollback_paths([posixpath.dirname(install_dir)])
+    anchor = protected_anchor(install_dir, backend)
+    was_immutable = backend.dir_immutable(anchor) if anchor else None
+    if was_immutable and not backend.set_dir_immutable(anchor, False):
+        raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; nothing installed')
+    try:
+        res = _install_files(plan, backend, enable, anchor, bool(was_immutable))
+    except BaseException:
+        if was_immutable:
+            backend.set_dir_immutable(anchor, True)
+        raise
+    if anchor:
+        # The immutable flag stops any user renaming or replacing the folder; cleared again by uninstall.
+        res['folderProtection'] = {'path': anchor, 'immutable': backend.set_dir_immutable(anchor, True)}
+    return res
+
+
+def _install_files(plan: dict, backend, enable: bool, anchor: str | None, was_immutable: bool) -> dict:
+    install_dir = plan['installDir']
+    backend.create_stage(install_dir)  # Never reuse or chmod an existing tree.
     for d in plan['dirs']:
         backend.mkdir(d['tvPath'], d['mode'], d['owner'])
     for f in plan['files']:
@@ -714,31 +848,33 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
         backend.write_bytes(f['tvPath'], data, f['mode'])
 
     hook_record = None
-    if plan['hookType'] != 'none' and plan['hookTarget']:
-        target = plan['hookTarget']
+    patched = None
+    target = plan['hookTarget']
+    if plan['hookType'] != 'none' and target:
         if not backend.exists(target):
             raise RuntimeError(f'Boot hook target does not exist: {target}')
         orig_bytes = backend.read_bytes(target)
         backup_path = f'{install_dir}/backup/hook.orig'
         if not backend.exists(backup_path):
             backend.write_bytes(backup_path, orig_bytes, 0o600)
-            orig_sha = sha256_bytes(orig_bytes)
-        else:
-            orig_sha = sha256_bytes(backend.read_bytes(backup_path))
+        if backend.read_bytes(backup_path) != orig_bytes:
+            raise RuntimeError('Hook backup verification failed; hook unchanged')
         fragment = render_hook_fragment(install_dir)
         if plan['hookType'] == 'shell':
             patched = patch_shell_hook(orig_bytes, fragment, remove=False)
-            backend.write_bytes(target, patched, 0o755)
         else:
             patched = patch_ipk_postinst(orig_bytes, fragment, remove=False)
-            backend.write_bytes(target, patched, 0o644)
-        backend.write_bytes(f'{install_dir}/backup/hook-target.json',
-                            json.dumps([plan['hookType'], target]).encode(), 0o600)
+        hook_identity = json.dumps([plan['hookType'], target]).encode()
+        hook_path = f'{install_dir}/backup/hook-target.json'
+        backend.write_bytes(hook_path, hook_identity, 0o600)
+        if backend.read_bytes(hook_path) != hook_identity:
+            raise RuntimeError('Hook identity verification failed; hook unchanged')
         hook_record = {
             'type': plan['hookType'],
             'target': target,
+            'owner': backend.stat_owner(target),
             'backupPath': backup_path,
-            'originalSha256': orig_sha,
+            'originalSha256': sha256_bytes(orig_bytes),
             'patchedSha256': sha256_bytes(patched),
         }
 
@@ -749,8 +885,21 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
         'modelProfile': plan.get('modelProfile'),
         'files': [{'tvPath': f['tvPath'], 'bytes': f['bytes'], 'sha256': f['sha256']} for f in plan['files']],
         'hook': hook_record,
+        'protectedDir': {'path': anchor, 'wasImmutable': was_immutable} if anchor else None,
     }
-    backend.write_bytes(f'{install_dir}/manifest.json', (json.dumps(manifest, indent=2) + '\n').encode('utf-8'), 0o644)
+    manifest_path = f'{install_dir}/manifest.json'
+    manifest_bytes = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+    backend.write_bytes(manifest_path, manifest_bytes, 0o644)
+    if hook_record and patched is not None:
+        if (backend.read_bytes(manifest_path) != manifest_bytes
+                or sha256_bytes(backend.read_bytes(target)) != hook_record['originalSha256']):
+            raise RuntimeError('Rollback manifest or hook changed; hook not replaced')
+        backend.sync()
+        backend.write_bytes(target, patched, 0o755 if plan['hookType'] == 'shell' else 0o644, owner=hook_record['owner'])
+        # This file is what brings root access back at boot: flush it and read it back.
+        backend.sync()
+        if sha256_bytes(backend.read_bytes(target)) != hook_record['patchedSha256']:
+            raise RuntimeError('Patched hook target failed verification; run uninstall before any reboot')
     if enable:
         backend.remove_file(f'{install_dir}/disabled')
         backend.write_bytes(f'{install_dir}/enabled', b'enabled\n', 0o644)
@@ -799,6 +948,8 @@ def _run_restore(install_dir: str, backend, *, defer_reboot: bool = False) -> di
 
 
 def do_enable(install_dir: str, backend, clear_fallback: bool) -> dict:
+    backend.check_rollback_paths([f'{install_dir}/{name}' for name in (
+        'enabled', 'disabled', 'manifest.json', 'runtime/uninstalling', 'runtime/fallback.json', 'runtime/reboot-restore.json')])
     if not backend.exists(f'{install_dir}/manifest.json'):
         raise RuntimeError(f'Not installed at {install_dir}')
     if backend.exists(f'{install_dir}/runtime/uninstalling'):
@@ -822,9 +973,6 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
         'manifest.json', 'model-profile.json', 'bin/alvidaa-supervisor', 'bin/alvidaa-ui', 'runtime/uninstalling',
         'runtime/supervisor.pid', 'enabled', 'disabled')] + [backup_path, hook_target_path])
     require_reboot_consent(install_dir, backend, profile or {}, allow_reboot, 'uninstall')
-    backend.write_bytes(f'{install_dir}/runtime/uninstalling', b'uninstalling\n', 0o600)
-    backend.remove_file(f'{install_dir}/enabled')
-    backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
     # Restore and verify the hook while all backups are still present.
     manifest_path = f'{install_dir}/manifest.json'
     hook_restored = False
@@ -843,28 +991,42 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
                 expected = json.loads(backend.read_bytes(hook_target_path))
             if [hook['type'], hook['target']] != expected or hook['backupPath'] != backup_path:
                 raise RuntimeError('Unverified hook target/backup; confirm original --hook-script or --ipk-path for manual recovery')
-            target = hook['target']
-            backend.check_rollback_paths([target])
-            orig_bytes = backend.read_bytes(backup_path)
-            if sha256_bytes(orig_bytes) != hook['originalSha256']:
-                raise RuntimeError('Hook backup SHA-256 mismatch; refusing unsafe uninstall')
-            if sha256_bytes(backend.read_bytes(target)) not in (hook['originalSha256'], hook['patchedSha256']):
-                raise RuntimeError('Hook target changed; disabled files retained for manual recovery')
-            mode = 0o755 if hook['type'] == 'shell' else 0o644
-            backend.write_bytes(target, orig_bytes, mode)
-            verify_sha = sha256_bytes(backend.read_bytes(target))
-            if verify_sha != hook['originalSha256']:
-                raise RuntimeError('Restored hook target SHA-256 verification failed')
-            hook_restored = True
-
+            backend.check_rollback_paths([hook['target']], vendor_file=hook['target'])
     else:
-        raise RuntimeError('Cannot verify hook without manifest; disabled files retained for manual recovery')
+        raise RuntimeError('Cannot verify hook without manifest; files retained for manual recovery')
+    prefs_destination = posixpath.normpath(f'{install_dir}/../directfb-prefs.backup.json')
+    if keep_prefs:
+        backend.check_rollback_paths([prefs_destination])
+    orig_bytes = b''
+    if hook:
+        # Check before changing anything, so a mismatch leaves the install exactly as it was.
+        orig_bytes = backend.read_bytes(backup_path)
+        if sha256_bytes(orig_bytes) != hook['originalSha256']:
+            raise RuntimeError('Hook backup SHA-256 mismatch; refusing unsafe uninstall')
+        if sha256_bytes(backend.read_bytes(hook['target'])) not in (hook['originalSha256'], hook['patchedSha256']):
+            raise RuntimeError('Hook target changed by something else; nothing was modified. '
+                               'Restore that change first, then retry uninstall')
+    backend.write_bytes(f'{install_dir}/runtime/uninstalling', b'uninstalling\n', 0o600)
+    backend.remove_file(f'{install_dir}/enabled')
+    backend.write_bytes(f'{install_dir}/disabled', b'disabled\n', 0o644)
+    if hook:
+        target = hook['target']
+        mode = 0o755 if hook['type'] == 'shell' else 0o644
+        backend.write_bytes(target, orig_bytes, mode, owner=hook.get('owner'))
+        backend.sync()
+        verify_sha = sha256_bytes(backend.read_bytes(target))
+        if verify_sha != hook['originalSha256']:
+            raise RuntimeError('Restored hook target SHA-256 verification failed')
+        hook_restored = True
 
     restore = _run_restore(install_dir, backend, defer_reboot=True)
     result = (restore.get('json') or {}).get('result', {})
     offline = isinstance(backend, LocalRootBackend) and restore.get('skipped') is True
     if not offline and (restore.get('rc') != 0 or result.get('ok') is not True or result.get('overrideRemoved') is not True):
         raise RuntimeError('Rollback not verified; disabled files retained. Power-cycle manually and retry uninstall.')
+    anchor = protected_anchor(install_dir, backend)
+    if anchor and backend.dir_immutable(anchor) and not backend.set_dir_immutable(anchor, False):
+        raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; disabled files retained')
     prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
     if keep_prefs:
         # The state directory itself cannot be replaced by the UI (root owns its parent).
@@ -873,11 +1035,13 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
             raise RuntimeError('Untrusted state directory; files retained for manual recovery')
         prefs = backend.read_prefs(prefs_path)
         if prefs is not None:
-            prefs_backup = posixpath.normpath(f'{install_dir}/../directfb-prefs.backup.json')
-            backend.check_rollback_paths([prefs_backup])
+            prefs_backup = prefs_destination
             backend.write_bytes(prefs_backup, prefs, 0o600)
 
     backend.remove_tree(install_dir)
+    protected = manifest.get('protectedDir') or {}
+    if anchor and protected.get('path') == anchor and protected.get('wasImmutable'):
+        backend.set_dir_immutable(anchor, True)  # It was immutable before we installed: put that back.
     return {
         'action': 'uninstall',
         'ok': True,
@@ -890,6 +1054,7 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
 
 def do_status(install_dir: str, backend) -> dict:
     manifest_path = f'{install_dir}/manifest.json'
+    backend.check_rollback_paths([manifest_path, f'{install_dir}/bin/alvidaa-supervisor', f'{install_dir}/model-profile.json'])
     installed = backend.exists(manifest_path)
     out = {
         'action': 'status',
@@ -902,6 +1067,9 @@ def do_status(install_dir: str, backend) -> dict:
         'filesIntact': False,
         'hookIntact': None,
     }
+    anchor = protected_anchor(install_dir, backend)
+    if anchor:
+        out['folderProtection'] = {'path': anchor, 'immutable': backend.dir_immutable(anchor)}
     if installed:
         manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
         if manifest.get('modelProfile'):
@@ -933,9 +1101,9 @@ def restore_strategy(profile: dict) -> str:
 
 def default_trial_dir(profile: dict) -> str:
     rt = profile.get('runtimeDir')
-    if isinstance(rt, str) and rt.startswith('/') and rt != '/dev/shm':
+    if isinstance(rt, str) and rt.startswith('/') and rt != '/dev/shm':  # noqa: S108
         return posixpath.normpath(f'{rt}/alvidaa-trial')
-    return '/dev/shm/alvidaa-trial'
+    return '/dev/shm/alvidaa-trial'  # noqa: S108
 
 
 def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
@@ -965,7 +1133,7 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
         'ipcQueue': profile.get('ipcQueue'),
         'modelRpc': profile.get('modelRpc'),
         'installDir': install_dir,
-        'runtimeDir': profile.get('runtimeDir', '/dev/shm'),
+        'runtimeDir': profile.get('runtimeDir', '/dev/shm'),  # noqa: S108
         'hotkeyConfigPath': profile.get('hotkeyConfigPath'),
         'restoreStrategy': restore_strategy(profile),
         'sideLoadedTiles': profile.get('sideLoadedTiles', 'off'),
@@ -1062,7 +1230,7 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     ui_uid = int(profile.get('uiUid', 311))
     staged_profile = dict(profile)
     staged_profile['installDir'] = trial_dir
-    if staged_profile.get('runtimeDir') and staged_profile['runtimeDir'] != '/dev/shm':
+    if staged_profile.get('runtimeDir') and staged_profile['runtimeDir'] != '/dev/shm':  # noqa: S108
         staged_profile['runtimeDir'] = guard.assert_allowed(f'{trial_dir}/runtime')
     profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
 
@@ -1080,6 +1248,9 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     for rel in ('bin/alvidaa-ui', 'bin/alvidaa-supervisor', 'model-profile.json', 'stop', 'run.log'):
         guard.assert_allowed(f'{trial_dir}/{rel}')
 
+    identity = backend.create_stage(trial_dir, trial=True)
+    if not isinstance(identity, str) or not re.fullmatch(r'[0-9]+:[0-9]+', identity):
+        raise RuntimeError('No trial directory identity; files retained')
     for p, mode, owner in dirs:
         backend.mkdir(p, mode, owner)
     backend.write_bytes(f'{trial_dir}/bin/alvidaa-supervisor', Path(sup['binary']).read_bytes(), 0o755)
@@ -1087,34 +1258,38 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     backend.write_bytes(f'{trial_dir}/model-profile.json', profile_bytes, 0o644)
     backend.write_assets_tree(f'{trial_dir}/assets', assets)
 
-    try:
-        run_res = backend.run_ephemeral_trial(trial_dir, duration_s, first_frame_timeout_ms)
-    finally:
-        if not keep_trial_dir:
-            backend.remove_tree(trial_dir)
-
-    ok = True
-    if reboot and not run_res.get('skipped'):
-        # Inconclusive by design: the verdict is in the kept stage after the TV is back.
-        ok = None
-    elif not run_res.get('skipped'):
-        post = run_res.get('postRestoreStatus') or {}
-        ok = (
-            run_res.get('supervisorRc') == 0
-            and bool(run_res.get('firstFrame'))
-            and bool(post.get('stockRunning'))
-            and not bool(post.get('overrideMounted'))
-        )
+    run_res = backend.run_ephemeral_trial(trial_dir, duration_s, first_frame_timeout_ms, allow_reboot=reboot)
+    post = run_res.get('postRestoreStatus') or {}
+    events = run_res.get('events') or []
+    last = events[-1] if isinstance(events, list) and events and isinstance(events[-1], dict) else {}
+    recovery = last.get('recovery') or {}
+    ok = (not run_res.get('skipped') and type(run_res.get('supervisorRc')) is int and run_res['supervisorRc'] == 0
+          and run_res.get('firstFrame') is True and isinstance(post, dict) and isinstance(recovery, dict)
+          and last.get('stage') == 'supervisor-exit' and last.get('failure') is False
+          and recovery.get('ok') is True and recovery.get('overrideRemoved') is True
+          and recovery.get('sameBoot') is True and recovery.get('lowerUnchanged') is True
+          and post.get('stage') == 'status' and post.get('stockRunning') is True
+          and type(post.get('stockCount')) is int and post['stockCount'] == 1
+          and type(post.get('stockPid')) is int and post['stockPid'] > 0
+          and type(recovery.get('stockPid')) is int and post['stockPid'] == recovery['stockPid']
+          and post.get('bootStateIdle') is True and isinstance(last.get('bootId'), str) and bool(last['bootId'])
+          and last['bootId'] == post.get('bootId')
+          and post.get('overrideMounted') is False and post.get('supervisorRunning') is False
+          and post.get('replacementRunning') is False)
+    cleaned_up = ok and not keep_trial_dir
+    if cleaned_up:
+        backend.check_rollback_paths([trial_dir], sticky_leaf=posixpath.dirname(trial_dir))
+        backend.remove_tree(trial_dir, expected_identity=identity)
     return {
         'action': 'trial',
-        'ok': ok,
+        'ok': True if run_res.get('skipped') else (None if reboot else ok),
         'trialDir': trial_dir,
-        'cleanedUp': not keep_trial_dir,
+        'cleanedUp': cleaned_up,
         'rebootExpected': reboot,
         'modelProfile': {
             'id': staged_profile.get('id'),
             'soc': staged_profile.get('soc'),
-            'runtimeDir': staged_profile.get('runtimeDir', '/dev/shm'),
+            'runtimeDir': staged_profile.get('runtimeDir', '/dev/shm'),  # noqa: S108
         },
         'uiSha256': ui['sha256'],
         'supervisorSha256': sup['sha256'],
@@ -1135,6 +1310,17 @@ def make_backend(args, guard: NeverTouchGuard):
     raise SystemExit('Specify either --local-root <dir> (offline) or --host <ip> --key <k> --known-hosts <kh> --execute')
 
 
+def note_path_warnings(res: dict, backend) -> None:
+    paths = sorted(getattr(backend, 'path_warnings', ()))
+    if paths:
+        res['pathWarnings'] = [f'{p} is a vendor data mount root writable by other users; '
+                               'only the root-owned entries below it are protected' for p in paths]
+    hooks = sorted(getattr(backend, 'hook_warnings', ()))
+    if hooks:
+        res.setdefault('pathWarnings', []).extend(
+            f'{p} (the boot hook) is not root-owned: whoever owns it can already run code as root at boot' for p in hooks)
+
+
 def main(argv: list[str] | None = None) -> int:
     guard = NeverTouchGuard()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1148,7 +1334,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--trial-dir', default=None,
                         help='Ephemeral staging directory for `trial` (defaults to /dev/shm/alvidaa-trial or <runtimeDir>/alvidaa-trial)')
     parser.add_argument('--trial-seconds', type=int, default=15,
-                        help='Bounded duration in seconds before `trial` triggers clean stop-file restore (default: 15)')
+                        help='Bounded duration in seconds before the supervisor starts restoring stock (default: 15)')
     parser.add_argument('--first-frame-timeout-ms', type=int, default=20000,
                         help='Startup first-frame deadline in ms for `trial` (default: 20000)')
     parser.add_argument('--keep-trial-dir', action='store_true',
@@ -1207,6 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
             keep_trial_dir=args.keep_trial_dir,
             allow_reboot=args.allow_reboot,
         )
+        note_path_warnings(res, backend)
         print(json.dumps(res, indent=2))
         if res['ok'] is None:
             return 3
@@ -1227,6 +1414,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         raise AssertionError('unreachable')
 
+    note_path_warnings(res, backend)
     print(json.dumps(res, indent=2))
     return 0
 

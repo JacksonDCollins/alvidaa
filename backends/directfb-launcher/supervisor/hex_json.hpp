@@ -234,9 +234,10 @@ inline bool same_stat_identity(const struct stat& a, const struct stat& b) {
 inline bool read_file_checked(const std::string& path,
                               const FileReadPolicy& policy,
                               std::string& out_bytes,
-                              int* out_errno = nullptr) {
+                              int* out_errno = nullptr,
+                              int dir_fd = AT_FDCWD) {
     if (out_errno) *out_errno = 0;
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = openat(dir_fd, path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (out_errno) *out_errno = errno;
         return false;
@@ -298,7 +299,7 @@ inline bool read_file_checked(const std::string& path,
 
     if (policy.verify_lstat_path) {
         struct stat lst = {};
-        if (lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        if (fstatat(dir_fd, path.c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(lst.st_mode) ||
             lst.st_dev != before.st_dev || lst.st_ino != before.st_ino) {
             return false;
         }

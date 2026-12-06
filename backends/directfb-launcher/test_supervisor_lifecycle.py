@@ -8,6 +8,7 @@ import signal
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -377,6 +378,50 @@ class SupervisorLifecycleTests(unittest.TestCase):
             stock.wait(timeout=3)
             self._kill_all_stock()
 
+    def test_read_prefs_pins_regular_file_and_enforces_profile_uid_and_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            prefs = state / 'alvidaa-prefs.json'
+            profile = json.loads((HERE / 'models.json').read_text())['profiles'][0]
+            profile['uiUid'] = os.getuid()
+            config = state / 'model-profile.json'
+            config.write_text(json.dumps(profile))
+            def snapshot():
+                return subprocess.run([self.supervisor, '--read-prefs', '--state', state, '--profile', config],
+                                      capture_output=True, timeout=3)
+            self.assertEqual(snapshot().returncode, 3)
+            target = state / 'other'
+            target.write_bytes(b'private')
+            for create in (lambda: prefs.symlink_to(target), lambda: prefs.hardlink_to(target),
+                           lambda: os.mkfifo(prefs), lambda: prefs.write_bytes(b'x' * 1048577)):
+                create()
+                result = snapshot()
+                self.assertEqual((result.returncode, result.stdout), (1, b''))
+                prefs.unlink()
+            prefs.write_bytes(b'{"x":1}')
+            result = snapshot()
+            self.assertEqual((result.returncode, result.stdout), (0, prefs.read_bytes()))
+            stop = threading.Event()
+            def swap_name():
+                next_name = state / 'next'
+                while not stop.is_set():
+                    next_name.symlink_to(target)
+                    next_name.replace(prefs)
+                    next_name.write_bytes(b'{"x":1}')
+                    next_name.replace(prefs)
+            swapper = threading.Thread(target=swap_name)
+            swapper.start()
+            try:
+                for _ in range(20):
+                    r = snapshot()
+                    self.assertIn((r.returncode, r.stdout), [(1, b''), (0, b'{"x":1}')])
+            finally:
+                stop.set()
+                swapper.join()
+            profile['uiUid'] += 1
+            config.write_text(json.dumps(profile))
+            self.assertEqual(snapshot().returncode, 1)
+
     def test_02_happy_path_and_clean_stop(self) -> None:
         env = self._make_env('t02')
         (env['state'] / 'mock_mode').write_text('happy\n', encoding='utf-8')
@@ -413,6 +458,85 @@ class SupervisorLifecycleTests(unittest.TestCase):
         finally:
             stock.poll()
             self._kill_all_stock()
+
+    def test_trial_deadline_survives_wrapper_loss_before_and_after_frame(self):
+        for mode, started in [('hang', 'ownership-granted'), ('happy', 'first-frame')]:
+            env = self._make_env('trial-' + mode)
+            (env['state'] / 'mock_mode').write_text(mode)
+            stock = self._spawn_stock()
+            log = env['dir'] / 'run.log'
+            args = self._base_args(env) + ['--run', '--first-frame-timeout-ms', '20000', '--trial-seconds', '2']
+            with log.open('w') as output:
+                wrapper = subprocess.Popen(['sh', '-c', '"$@" --trial-wrapper-pid "$$" & wait', 'wrapper'] + args,
+                                           stdout=output, stderr=output)
+            try:
+                for _ in range(60):
+                    if started in log.read_text():
+                        break
+                    time.sleep(0.025)
+                self.assertIn(started, log.read_text())
+                wrapper.kill()
+                wrapper.wait(timeout=2)
+                for _ in range(100):
+                    if 'supervisor-exit' in log.read_text():
+                        break
+                    time.sleep(0.05)
+                self.assertIn('trial-expired', log.read_text())
+                self.assertIn('supervisor-exit', log.read_text())
+                self.assertFalse(env['sim_mount'].exists())
+                self.assertFalse(env['stop_file'].exists())
+                self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
+                self.assertFalse(find_pids_for_exe(self.mock_ui))
+            finally:
+                wrapper.kill()
+                wrapper.wait(timeout=2)
+                stock.poll()
+                self._kill_all_stock()
+
+    def test_stalled_trial_before_first_frame_uses_watchdog(self):
+        env = self._make_env('trial-stalled')
+        (env['state'] / 'mock_mode').write_text('hang')
+        stock = self._spawn_stock()
+        log = env['dir'] / 'run.log'
+        with log.open('w') as output:
+            sup = subprocess.Popen(self._base_args(env) + ['--run', '--trial-seconds', '2', '--trial-wrapper-pid',
+                                   str(os.getpid())], stdout=output, stderr=output)
+        try:
+            for _ in range(60):
+                if 'ownership-granted' in log.read_text():
+                    break
+                time.sleep(0.025)
+            self.assertIn('ownership-granted', log.read_text())
+            sup.send_signal(signal.SIGSTOP)
+            self.assertEqual(sup.wait(timeout=6), -signal.SIGKILL)
+            marker = env['boot_state'] / 'fallback.json'
+            for _ in range(100):
+                if marker.exists():
+                    break
+                time.sleep(0.05)
+            self.assertTrue(json.loads(marker.read_text())['recovered'])
+            self.assertFalse(env['sim_mount'].exists())
+            self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
+        finally:
+            if sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=2)
+            stock.poll()
+            self._kill_all_stock()
+
+    def test_trial_missing_wrapper_never_stops_stock(self):
+        env = self._make_env('trial-setup')
+        stock = self._spawn_stock()
+        try:
+            result = subprocess.run(self._base_args(env) + ['--run', '--trial-seconds', '2', '--trial-wrapper-pid',
+                                    str(stock.pid)], capture_output=True, text=True, timeout=6)
+            self.assertIn('trial-wrapper-lost', result.stdout)
+            self.assertNotIn('stock-owner-stopped', result.stdout)
+            self.assertIsNone(stock.poll())
+            self.assertFalse(env['sim_mount'].exists())
+        finally:
+            stock.terminate()
+            stock.wait(timeout=3)
 
     def test_03_first_frame_timeout_fallback_and_boot_loop_guard(self) -> None:
         env = self._make_env('t03')
@@ -910,6 +1034,18 @@ class SupervisorLifecycleTests(unittest.TestCase):
             return sup
 
         try:
+            # Reboot-strategy trials require their own explicit consent. Expiry is deliberate;
+            # an ambiguous signal or a lost wrapper is not a reboot request.
+            trial = ['--run', '--trial-seconds', '1', '--trial-wrapper-pid', str(os.getpid())]
+            self._spawn_stock()
+            denied = subprocess.run(args(trial), capture_output=True, timeout=5)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(sim_reboot.exists())
+            allowed = subprocess.run(args(trial + ['--allow-reboot']), capture_output=True, text=True, timeout=10)
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            self.assertEqual(sim_reboot.read_text(), 'trial-expired\n')
+            sim_reboot.unlink()
+            marker.unlink()
             # Boot 1: clean stop-file stop -> deliberate reboot, no cooldown, stock not restarted in place.
             self._spawn_stock()
             sup = run_until_verified('happy')

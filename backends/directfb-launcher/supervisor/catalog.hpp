@@ -6,6 +6,7 @@
 
 #include "app_profile.hpp"
 #include "hex_json.hpp"
+#include "process_guard.hpp"
 
 #include <cerrno>
 #include <cstdio>
@@ -273,12 +274,21 @@ public:
           dir_dev_(0),
           dir_ino_(0),
           valid_(false),
-          seq_(0),
           skipped_rows_(0),
           side_loaded_tiles_(0),
           side_loaded_tiles_refused_(0) {
         struct stat st = {};
-        if (lstat(state_dir_.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && (st.st_mode & 0077) == 0) {
+        const size_t slash = state_dir_.rfind('/');
+        std::string err, parent;
+        struct stat parent_st = {};
+        if (slash != std::string::npos && slash > 0 && state_dir_.substr(slash + 1) != ".." &&
+            state_dir_.substr(slash + 1) != "." && slash + 1 < state_dir_.size() &&
+            resolve_trusted_path(state_dir_.substr(0, slash), geteuid(), parent, err) &&
+            stat(parent.c_str(), &parent_st) == 0 && S_ISDIR(parent_st.st_mode) &&
+            parent_st.st_uid == geteuid() && !(parent_st.st_mode & 0022) &&
+            lstat(state_dir_.c_str(), &st) == 0 && S_ISDIR(st.st_mode) &&
+            parent_st.st_dev == st.st_dev && (st.st_mode & 0077) == 0) {
+            staging_base_ = parent + "/.alvidaa-catalog";
             dir_dev_ = st.st_dev;
             dir_ino_ = st.st_ino;
             valid_ = true;
@@ -300,25 +310,8 @@ public:
         return true;
     }
 
-    bool write_initial_seed(const std::string& raw_seed) {
-        if (!valid_) return false;
-        std::string target = state_dir_ + "/catalog.json";
-        int fd = open(target.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0444);
-        if (fd < 0) return false;
-        size_t written = 0;
-        bool ok = true;
-        while (written < raw_seed.size()) {
-            ssize_t n = write(fd, raw_seed.data() + written, raw_seed.size() - written);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                ok = false;
-                break;
-            }
-            written += static_cast<size_t>(n);
-        }
-        if (ok && (fchmod(fd, 0444) != 0 || fsync(fd) != 0)) ok = false;
-        close(fd);
-        return ok;
+    bool publish(const std::string& raw_seed) {
+        return valid_ && write_atomic_file(state_dir_ + "/catalog.json", raw_seed, 0444, staging_base_);
     }
 
     bool refresh() {
@@ -361,49 +354,9 @@ public:
         side_loaded_tiles_refused_ = tiles_refused;
         if (json == previous_) return true;
 
-        char suffix[64];
-        std::snprintf(suffix, sizeof(suffix), "/.catalog-%ld-%lu",
-                      static_cast<long>(getpid()), static_cast<unsigned long>(++seq_));
-        std::string tmp_path = state_dir_ + suffix;
-
-        int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0444);
-        if (fd < 0) return false;
-        struct stat created = {};
-        if (fstat(fd, &created) != 0) {
-            close(fd);
-            return false;
-        }
-        bool ok = true;
-        size_t written = 0;
-        while (written < json.size()) {
-            ssize_t n = write(fd, json.data() + written, json.size() - written);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                ok = false;
-                break;
-            }
-            written += static_cast<size_t>(n);
-        }
-        if (ok && (fchmod(fd, 0444) != 0 || fsync(fd) != 0)) ok = false;
-        struct stat after_fd = {}, named = {};
-        if (ok && (fstat(fd, &after_fd) != 0 || lstat(tmp_path.c_str(), &named) != 0 ||
-                   after_fd.st_dev != named.st_dev || after_fd.st_ino != named.st_ino)) {
-            ok = false;
-        }
-        close(fd);
-        if (ok) {
-            std::string target = state_dir_ + "/catalog.json";
-            if (rename(tmp_path.c_str(), target.c_str()) == 0) {
-                previous_ = json;
-                return true;
-            }
-        }
-        struct stat cleanup = {};
-        if (lstat(tmp_path.c_str(), &cleanup) == 0 &&
-            cleanup.st_dev == created.st_dev && cleanup.st_ino == created.st_ino) {
-            unlink(tmp_path.c_str());
-        }
-        return false;
+        if (!publish(json)) return false;
+        previous_ = json;
+        return true;
     }
 
 private:
@@ -439,7 +392,7 @@ private:
     dev_t dir_dev_;
     ino_t dir_ino_;
     bool valid_;
-    uint64_t seq_;
+    std::string staging_base_;
     size_t skipped_rows_;
     size_t side_loaded_tiles_;
     size_t side_loaded_tiles_refused_;

@@ -26,6 +26,9 @@ PID_FILE="$RUNTIME_DIR/supervisor.pid"
 # Instant opt-in / kill-switch check before waiting or touching anything.
 [ -f "$ENABLED_FLAG" ] || exit 0
 [ ! -e "$DISABLED_FLAG" ] || exit 0
+# One recorded failure, from any boot, means stock until `enable --clear-fallback`:
+# without this a launcher that always fails would stop and restore stock at every boot.
+[ ! -e "$RUNTIME_DIR/fallback.json" ] || exit 0
 
 # Verify staged binaries and directories exist.
 [ -x "$SUPERVISOR" ] || exit 0
