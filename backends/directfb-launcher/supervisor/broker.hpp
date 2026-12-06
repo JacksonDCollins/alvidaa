@@ -351,36 +351,15 @@ private:
                (catalog_app_.valid && catalog_app_.is_native && app_status == "paused");
     }
 
-    bool is_our_app_status_id(const std::string& status_app_id) const {
-        return status_app_id == app_id_ ||
-               (catalog_app_.valid && catalog_app_.is_native &&
-                native_status_ids_.count(status_app_id) != 0);
+    // Native status is shared telemetry. Identity comes from the requested source and
+    // session; browser routes additionally carry the app ID we submitted.
+    bool status_compatible(const std::string& id) const {
+        return (catalog_app_.valid && catalog_app_.is_native) || id == app_id_;
     }
 
-    // A native app can report under more than one status id: Prime Video is "AMAZON" and then
-    // "amazon_ignition" (finding 151). Every id seen started while the current source and
-    // session are our own launch is ours; once running, only ids named after our source.
-    void learn_native_status_id(const std::string& st_app_id, const std::string& st_status,
-                                const std::string& cur_source, const std::string& cur_session) {
-        if (!catalog_app_.valid || !catalog_app_.is_native || st_status != "started" ||
-            st_app_id == "launcher" || st_app_id == app_id_ || st_app_id.size() > 64 ||
-            native_status_ids_.size() >= 4 || !own_source(cur_source, cur_session)) {
-            return;
-        }
-        if (native_) {
-            std::string lower = st_app_id;
-            for (size_t i = 0; i < lower.size(); ++i) {
-                if (lower[i] >= 'A' && lower[i] <= 'Z') lower[i] = static_cast<char>(lower[i] - 'A' + 'a');
-            }
-            if (source_name_.empty() || lower.compare(0, source_name_.size(), source_name_) != 0) return;
-        }
-        native_status_ids_.insert(st_app_id);
-    }
-
-    bool model_left(const std::string& cur_source,
-                    const std::string& st_app_id,
-                    const std::string& st_status) const {
-        return cur_source != source_name_ && is_our_app_status_id(st_app_id) && is_left_status(st_status);
+    bool model_left(const std::string& cur_source, const std::string& cur_session,
+                    const std::string& st_app_id, const std::string& st_status) const {
+        return resting_source(cur_source, cur_session) && status_compatible(st_app_id) && is_left_status(st_status);
     }
 
     bool own_source(const std::string& cur_source, const std::string& cur_session) const {
@@ -398,7 +377,7 @@ private:
     bool state_left(const std::string& cur_source, const std::string& cur_session,
                     const std::string& st_app_id, const std::string& st_status) const {
         if (!state_rule() || !current_.valid || !status_.valid || status_.revision <= active_revision_ ||
-            !is_our_app_status_id(st_app_id) || !is_left_status(st_status)) {
+            !status_compatible(st_app_id) || !is_left_status(st_status)) {
             return false;
         }
         if (current_.revision > active_revision_ && resting_source(cur_source, cur_session)) return true;
@@ -416,8 +395,8 @@ private:
     // moves the current source, and then the record is not foreign any more.
     bool foreign_status(const std::string& st_app_id, const std::string& st_status,
                         const std::string& cur_source, const std::string& cur_session) const {
-        return native_ && status_.valid && status_.has_value && is_our_app_status_id(status_.app_id) &&
-               !is_our_app_status_id(st_app_id) &&
+        return native_ && !(catalog_app_.valid && catalog_app_.is_native) && status_.valid && status_.has_value &&
+               status_.app_id == app_id_ && st_app_id != app_id_ &&
                (st_status == "stopped" || own_source(cur_source, cur_session));
     }
 
@@ -448,7 +427,7 @@ private:
                status_.revision > exit_snapshot_revision_ &&
                current_.session_id == std::to_string(exit_timestamp_) &&
                current_.source_name == "None" &&
-               is_our_app_status_id(status_.app_id) && is_left_status(status_.app_status);
+               status_compatible(status_.app_id) && is_left_status(status_.app_status);
     }
 
     void cancel_settle() {
@@ -508,7 +487,7 @@ private:
         if (settle_armed_ && key == settle_key_) return;
         cancel_settle();
         bool holding = own_source(current_.source_name, current_.session_id);
-        if (left_at_ == 0 && !(holding && is_our_app_status_id(status_.app_id) && status_.app_status == "started")) {
+        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && status_.app_status == "started")) {
             left_at_ = now_ms();
         }
         if (state_left_current()) {
@@ -639,7 +618,6 @@ private:
         active_revision_ = 0;
         self_returning_ = false;
         self_return_retries_ = 0;
-        native_status_ids_.clear();
         left_at_ = 0;
         wait_logged_.clear();
         has_return_receipt_ = false;
@@ -799,9 +777,6 @@ private:
             std::map<std::string, std::string> decoded;
             bool decoded_ok = decode_model_object(value_hex, keys, decoded);
             const bool cur_known = current_.valid && current_.has_value;
-            if (decoded_ok && cur_known) {
-                learn_native_status_id(decoded["appId"], decoded["appStatus"], current_.source_name, current_.session_id);
-            }
             if (decoded_ok && foreign_status(decoded["appId"], decoded["appStatus"],
                                              cur_known ? current_.source_name : std::string(),
                                              cur_known ? current_.session_id : std::string())) {
@@ -962,7 +937,7 @@ private:
         if (pending == "return") {
             if (!native_ || !exit_observed() || !profile_provided || !qualified() ||
                 cur_session != std::to_string(exit_timestamp_) || cur_source != "None" ||
-                !is_our_app_status_id(st_app_id) || !is_left_status(st_status)) {
+                !status_compatible(st_app_id) || !is_left_status(st_status)) {
                 return fail();
             }
             return_current_session_ = cur_session;
@@ -986,7 +961,7 @@ private:
             if (home) {
                 if (!idle_apps_stopped || !current_.valid || !status_.valid ||
                     current_.revision <= active_revision_ || status_.revision <= active_revision_ ||
-                    !model_left(cur_source, st_app_id, st_status)) {
+                    !model_left(cur_source, cur_session, st_app_id, st_status)) {
                     return fail();
                 }
             } else {
@@ -1008,19 +983,18 @@ private:
         }
 
         // activation / exit / app-message
-        learn_native_status_id(st_app_id, st_status, cur_source, cur_session);
         bool active = current_.valid && current_.has_value && status_.valid && status_.has_value &&
                       current_.revision > baseline_ && status_.revision > baseline_ &&
                       cur_session == std::to_string(timestamp_) && cur_source == source_name_ &&
-                      is_our_app_status_id(st_app_id) && st_status == "started" &&
+                      status_compatible(st_app_id) && st_status == "started" &&
                       current_.session_id == cur_session && current_.source_name == cur_source &&
-                      status_.app_id == st_app_id && status_.app_status == st_status;
+                      status_compatible(status_.app_id) && status_.app_status == st_status;
 
         if (pending == "exit") {
             if (!active && allow_exit_ && native_ && profile_provided && idle_apps_stopped &&
                 qualified() && current_.valid && status_.valid &&
                 current_.revision > active_revision_ && status_.revision > active_revision_ &&
-                model_left(cur_source, st_app_id, st_status)) {
+                model_left(cur_source, cur_session, st_app_id, st_status)) {
                 self_returning_ = true;
                 pending_ = "self-return";
                 send_model("self-return-snapshot");
@@ -1059,7 +1033,7 @@ private:
                                current_.revision > baseline_ && status_.revision > baseline_;
             log_waiting(std::string("activation") + (session_ok ? "" : " session") + (fresh ? "" : " stale") +
                             (cur_source == source_name_ ? "" : " source") +
-                            (is_our_app_status_id(st_app_id) ? "" : " app"),
+                            (status_compatible(st_app_id) ? "" : " app"),
                         cur_source, st_app_id, st_status);
         }
         activated_ = active;
@@ -1128,7 +1102,6 @@ private:
     uint32_t active_revision_;
     bool self_returning_;
     int self_return_retries_;
-    std::set<std::string> native_status_ids_;
     bool settle_armed_;
     uint64_t settle_deadline_ms_;
     uint32_t settle_generation_;

@@ -580,8 +580,7 @@ static void test_broker_lifecycles(const std::string& tmp) {
     assert(broker.failed());
     assert(sent.back() == "cancel\n");
 
-    // 5) Prime Video reports "AMAZON" and then "amazon_ignition" (finding 151): the launch confirms
-    //    under the second id and its exit is seen under it too.
+    // 5) Only the requested source/session identifies a native route, not the status reporter.
     {
         NativeBroker p(cb, &ba, true);
         auto ev = [&](int rev, int kind, const std::string& hex) {
@@ -604,18 +603,34 @@ static void test_broker_lifecycles(const std::string& tmp) {
         assert(p.handle_line("{\"stage\":\"session\",\"action\":\"launch\",\"generation\":1,\"detail\":\"2\"}"));
         assert(p.handle_line("{\"stage\":\"native-model-submitted\",\"generation\":1,\"request\":7}"));
         const std::string cur = hex_encode("{\"sessionId\":\"" + std::to_string(fake_now) + "\",\"sourceName\":\"amazon\"}");
-        assert(p.handle_line(ev(31, 0, cur)));
+        const std::string hdmi = hex_encode("{\"sessionId\":\"" + std::to_string(fake_now) + "\",\"sourceName\":\"HDMI1\"}");
+        assert(p.handle_line(ev(31, 0, hdmi)));
         assert(p.handle_line(ev(32, 1, st("AMAZON", "started"))));
-        assert(p.handle_line(ev(33, 1, st("amazon_ignition", "started"))));
         assert(p.handle_line(state_row));
-        assert(p.handle_line(snap(33, false, cur, st("amazon_ignition", "started"))));
-        assert(sent.back() == "state 1 2 33 1\n");
+        assert(p.handle_line(snap(32, false, hdmi, st("AMAZON", "started"))));
+        assert(sent.back() == "state 1 none 32 1\n");
+        const std::string old = hex_encode("{\"sessionId\":\"previous\",\"sourceName\":\"amazon\"}");
+        assert(p.handle_line(ev(33, 0, old)));
+        assert(p.handle_line(state_row));
+        assert(p.handle_line(snap(33, false, old, st("AMAZON", "started"))));
+        assert(sent.back() == "state 1 none 33 1\n");
+        assert(p.handle_line(ev(34, 0, cur)));
+        assert(p.handle_line(state_row));
+        assert(p.handle_line(snap(34, false, cur, st("opaque-reporter", "started"))));
+        assert(sent.back() == "state 1 2 34 1\n");
         assert(p.handle_line("{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":1,\"detail\":\"2\"}"));
         assert(p.is_native());
-        // Another app starting while Prime runs is still foreign.
-        const size_t before = logs.size();
-        assert(p.handle_line(ev(34, 1, st("DMP", "started"))));
-        assert(logs.size() == before + 1 && logs.back().find("native-status-ignored") != std::string::npos);
+        assert(p.handle_line(ev(35, 1, st("another-reporter", "paused"))));
+        assert(!p.settle_armed());
+        assert(p.handle_line(ev(36, 0, hdmi)));
+        assert(!p.settle_armed());
+        const std::string home = hex_encode("{\"sessionId\":\"local_app_7\",\"sourceName\":\"dmp\"}");
+        assert(p.handle_line(ev(37, 0, home)));
+        assert(p.settle_armed());
+        p.tick(fake_now + 5000);
+        assert(sent.back() == "model-self-return-snapshot 1\n");
+        assert(p.handle_line(snap(37, true, home, st("another-reporter", "paused"))));
+        assert(sent.back() == "model-self-return 1 37\n");
     }
 }
 
