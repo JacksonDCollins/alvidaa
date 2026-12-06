@@ -43,6 +43,16 @@ Two honest limits:
 
 ---
 
+## Is my TV supported?
+
+alvidaa is for Hisense TVs running **VIDAA** — not the Android / Google TV models Hisense also sells. Two things decide everything: your **model** and your **firmware version**.
+
+1. **Read them off the TV.** Model is under *Settings → Support → System info*; firmware version is under *Settings → About* (menu names vary a little by VIDAA version). For an exact, copy-pasteable readout, serve the `launcher/` folder and open `fingerprint-full.html` in the TV browser — it is **100% read-only** (no writes, no pairing) and prints your model, firmware, and chip.
+2. **Look them up** in [Tested models](#tested-models). The **Launcher** column says whether the no-root home screen is known to work on that build; the **Root** column says whether the rooted lanes have been done on it.
+3. **Not listed yet?** That means "not reported," not "won't work." The launcher (Lane 1) depends on the VIDAA *generation*, not the exact model, so it often works on unlisted sets from the same era — run the read-only fingerprint and try it. Root is the opposite: it needs an **exact** model + firmware match. Either way, [reporting what you find](docs/research/TESTED-MODELS.md) helps the next owner.
+
+---
+
 ## Requirements
 
 ### Lane 1 — the launcher (no root)
@@ -71,7 +81,7 @@ An exact **model + firmware** match in [docs/models/](docs/models/) — root is 
 
 ## Four ways to run the launcher
 
-All four deliver the same launcher UX. Lanes 1–2 share the canvas page, protocol, and `config.json`; Lane 3 swaps the vendor `/Launcher` route directly; Lane 4 (experimental) replaces `hisenseUI` outright with a standalone C++/GLES3 UI on DirectFB.
+All four put the **same home screen** on your TV and differ only in how it is hosted: Lanes 1–2 serve it as a web page (from your server box, or from the TV itself once rooted); Lane 3 builds it into the TV's own home app, so there's no browser step and no one-second stock-home flash; Lane 4 is an experimental full replacement of the vendor interface. The table and diagram below lay them out — most people only ever need Lane 1.
 
 | Lane | Where it runs | Root | Notes |
 | --- | --- | --- | --- |
@@ -131,7 +141,7 @@ TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
 
 ## Root
 
-Root is **model- and firmware-specific**: the chain that works on a `50A51HUV` (`MTK9602`) does nothing on a `100U7Q` (`MT9655`) or a `50A6Q` (`Novatek`). Start at [docs/models/](docs/models/), match your model *and* firmware string character by character, and read [SECURITY.md](SECURITY.md) before touching anything.
+Root is specific to your **exact model and firmware**. The chip inside the TV (its SoC) decides which method works, so a chain proven on one set does nothing on another — even one that looks similar (a `50A51HUV` and a `100U7Q` use entirely different chips). [Find your model and firmware](#is-my-tv-supported), open the matching guide under [docs/models/](docs/models/), and check the firmware string **character for character** — following a guide written for a near-miss build can leave the TV needing recovery. Read [SECURITY.md](SECURITY.md) before you start.
 
 ```text
 Reference MTK9602 chain (50A51HUV / 09.01O.P0813):
