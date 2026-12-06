@@ -20,10 +20,12 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <linux/input.h>
 #include <poll.h>
 #include <sstream>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -125,6 +127,8 @@ struct CliOptions {
     std::string ld_library_path;
     std::string hotkey_config_path;
     std::string apm_dir;
+    std::string immutable_path;
+    std::string immutable_set;
     std::vector<std::string> extra_env;
     uint64_t trial_deadline_ms = 0;
     uint64_t trial_wrapper_pid = 0;
@@ -356,6 +360,13 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--restore") opt.mode = "restore";
         else if (a == "--defer-reboot") opt.defer_reboot = true;
         else if (a == "--read-prefs") opt.mode = "read-prefs";
+        else if (a == "--dir-immutable") {
+            opt.mode = "dir-immutable";
+            if (!need_val(opt.immutable_path)) return false;
+        } else if (a == "--set") {
+            if (!need_val(opt.immutable_set)) return false;
+            if (opt.immutable_set != "on" && opt.immutable_set != "off") return false;
+        }
         else if (a == "--status") opt.mode = "status";
         else if (a == "--self-check") opt.mode = "self-check";
         else if (a == "--profile") { std::string unused; if (!need_val(unused)) return false; }
@@ -470,6 +481,78 @@ int run_self_check() {
     o["sha256"] = picojson::value(h);
     emit_json(o);
     return ok ? 0 : 1;
+}
+
+int run_dir_immutable(const CliOptions& opt) {
+    picojson::object o;
+    o["stage"] = picojson::value(std::string("dir-immutable"));
+    o["path"] = picojson::value(opt.immutable_path);
+    if (!is_safe_abs_path(opt.immutable_path)) {
+        o["error"] = picojson::value(std::string("invalid path"));
+        emit_json(o);
+        return 2;
+    }
+    int fd = open(opt.immutable_path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        int e = errno;
+        o["error"] = picojson::value(std::string(std::strerror(e)));
+        emit_json(o);
+        return (e == ENOTDIR || e == ELOOP) ? 2 : 1;
+    }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(fd);
+        o["error"] = picojson::value(std::string("not a directory"));
+        emit_json(o);
+        return 2;
+    }
+    int flags = 0;
+    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+        int e = errno;
+        close(fd);
+        if (e == ENOTTY || e == EOPNOTSUPP || e == EINVAL) {
+            o["supported"] = picojson::value(false);
+            emit_json(o);
+            return 3;
+        }
+        o["error"] = picojson::value(std::string(std::strerror(e)));
+        emit_json(o);
+        return 1;
+    }
+    if (!opt.immutable_set.empty()) {
+        int next = (opt.immutable_set == "on") ? (flags | FS_IMMUTABLE_FL) : (flags & ~FS_IMMUTABLE_FL);
+        if (next != flags && ioctl(fd, FS_IOC_SETFLAGS, &next) != 0) {
+            int e = errno;
+            close(fd);
+            if (e == ENOTTY || e == EOPNOTSUPP || e == EINVAL) {
+                o["supported"] = picojson::value(false);
+                emit_json(o);
+                return 3;
+            }
+            o["supported"] = picojson::value(true);
+            o["error"] = picojson::value(std::string(std::strerror(e)));
+            emit_json(o);
+            return 1;
+        }
+        if (ioctl(fd, FS_IOC_GETFLAGS, &flags) != 0) {
+            int e = errno;
+            close(fd);
+            o["supported"] = picojson::value(true);
+            o["error"] = picojson::value(std::string(std::strerror(e)));
+            emit_json(o);
+            return 1;
+        }
+    }
+    close(fd);
+    bool is_imm = (flags & FS_IMMUTABLE_FL) != 0;
+    o["supported"] = picojson::value(true);
+    o["immutable"] = picojson::value(is_imm);
+    emit_json(o);
+    if (!opt.immutable_set.empty()) {
+        bool want = (opt.immutable_set == "on");
+        if (is_imm != want) return 1;
+    }
+    return 0;
 }
 
 // The same open-file-description lock stays with the forked watchdog until rollback
@@ -1779,6 +1862,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (opt.mode == "self-check") return run_self_check();
+    if (opt.mode == "dir-immutable") return run_dir_immutable(opt);
     if (opt.mode == "read-prefs") {
         // The installer proves the state directory's parent before invoking us.
         int dir = open(opt.state_dir.c_str(), O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);

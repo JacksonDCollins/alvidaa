@@ -66,7 +66,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Remote hot keys, direct in-app hotkey switching & CEC volume toast | Verified on 55A7KAU (Source cycling, Settings toggle, YouTube launch/return, direct `YouTube → Prime Video` in-app hotkey switch via `app-switch`, uninstalled app toast, TV-speaker Volume/Mute, wake from unplugged HDMI; see [finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md) and [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
 | Standalone C++ supervisor & reversible boot-time install | Verified on 55A7KAU (RAM trial, watchdog recovery, cold boot, app launch/return, short & deep STR standby, uninstall — see [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
 | Native TV settings parity, pro sub-menus, channel list, tuning profiles & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, flicker-free scalar edits, Bluetooth discovery/confirm, Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`, `Australian DVB-T` `ManualTune`, 7-band EQ, 20pt WB + Color Tuner, `InputRename` round-trip, live channel-table iterator read, and stock Settings handoff + Home return; non-AU tuning profiles and non-empty channel attribute edits host-tested; Ethernet switch / BT unpair skipped on this unit; Parental PIN stays strictly gated/refused) |
-| Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
+| Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, favorites reorder, Apps ambient brand tinting, smooth scroll & focus animations, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
 | Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
 Related research included in this PR:
@@ -83,7 +83,36 @@ back to an ARMv7 VIDAA ABI version-ceiling check (`GLIBCXX <= 3.4.21`,
 `CXXABI <= 1.3.9`) whenever a local TV `libstdc++.so.6` dump is not present,
 and `install-standalone.py` auto-probes the TV over SSH (stock `hisenseUI` vs
 `SystemUI`, SELinux enforcing state, UIDs/GIDs, regional `/usr/local/etc/apm/application-config*.ini`,
-and `startgui.sh` library/env paths).
+`startgui.sh` library/env paths, and native `FS_IOC_GETFLAGS`/`FS_IOC_SETFLAGS`
+folder protection fallback when `lsattr`/`chattr` are absent).
+
+### Fast path: deploy or upgrade from a prebuilt ARMv7 bundle
+
+If you downloaded `alvidaa-directfb-armv7.tar.gz` from the `directfb-bundle`
+GitHub Actions workflow (or built one locally via `install-standalone.py package`),
+no toolchain or build step is needed:
+
+```sh
+# Optional: run a bounded RAM trial first (auto-probes TV over SSH)
+python3 backends/directfb-launcher/tv-runner/install-standalone.py trial \
+  --bundle alvidaa-directfb-armv7.tar.gz --trial-seconds 60 --execute \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts
+
+# 1-command persistent install (auto-probes TV + auto-detects /APPS/installer.ipk boot hook)
+python3 backends/directfb-launcher/tv-runner/install-standalone.py install \
+  --bundle alvidaa-directfb-armv7.tar.gz --auto-hook --execute \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts
+
+# In-place upgrade later (preserves alvidaa-prefs.json, boot hook, backups, and enabled state)
+python3 backends/directfb-launcher/tv-runner/install-standalone.py upgrade \
+  --bundle alvidaa-directfb-armv7.tar.gz --execute \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts
+```
+
+### Building from source
 
 ```sh
 # One-time: install host tools (Debian/Ubuntu/WSL: build-essential librsvg2-bin
@@ -106,6 +135,10 @@ python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
 # Prepare standalone assets (Node-free Python script; works on Linux and WSL1):
 python3 backends/directfb-launcher/tv-runner/prepare-assets.py \
   --output firmware/directfb-launcher/assets
+
+# Optional: package a portable SHA-256-verified ARMv7 release bundle:
+python3 backends/directfb-launcher/tv-runner/install-standalone.py package \
+  --output firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz
 
 # Check readiness, then run a bounded physical-remote session (auto-probes TV over SSH;
 # add --allow-reboot on SystemUI / SELinux-enforcing TVs whose stock UI cannot restart in place):

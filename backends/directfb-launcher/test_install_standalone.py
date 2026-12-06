@@ -761,6 +761,131 @@ class InstallStandaloneTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, pattern):
                     self.mod.verify_build_candidate(self.sup_dir, 'alvidaa-supervisor', 'alvidaa-supervisor')
 
+    def test_bundle_package_extract_doctor_and_tamper_rejection(self) -> None:
+        # Ensure doctor-required assets are present.
+        (self.assets_dir / 'fonts.list').write_text('Inter.ttf\n', encoding='utf-8')
+        (self.assets_dir / 'Inter.ttf').write_bytes(b'mock-inter')
+        (self.assets_dir / 'wallpaper.rgba').write_bytes(b'FRA2mock')
+        bundle = self.root / 'alvidaa-directfb-armv7.tar.gz'
+
+        res = self.mod.package_bundle(self.ui_dir, self.sup_dir, self.assets_dir, bundle)
+        self.assertTrue(res['ok'])
+        self.assertTrue(bundle.is_file())
+        self.assertEqual(res['bundleSha256'], self.mod.sha256_file(bundle))
+
+        # CLI doctor --bundle verifies the packaged bundle end-to-end.
+        buf = io.StringIO()
+        with patch('sys.stdout', buf):
+            rc = self.mod.main(['doctor', '--bundle', str(bundle)])
+        self.assertEqual(rc, 0, buf.getvalue())
+        doc = json.loads(buf.getvalue())
+        self.assertTrue(doc['ok'])
+        self.assertTrue(all(c['ok'] for c in doc['checks']))
+
+        # Tampering with a file inside the bundle is rejected by SHA-256 verification.
+        tampered = self.root / 'tampered.tar.gz'
+        raw = io.BytesIO()
+        with tarfile.open(bundle, 'r:gz') as src, tarfile.open(fileobj=raw, mode='w') as dst:
+            for info in src.getmembers():
+                data = src.extractfile(info).read()
+                if info.name == 'ui/native-replacement-fmtv':
+                    data = data + b'X'
+                    info.size = len(data)
+                dst.addfile(info, io.BytesIO(data))
+        tampered.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+        with self.assertRaisesRegex(SystemExit, 'SHA-256 mismatch'):
+            self.mod.extract_bundle(tampered, self.root / 'out1')
+
+        # Path traversal entries are rejected before writing.
+        evil = self.root / 'evil.tar.gz'
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w') as dst:
+            ti = tarfile.TarInfo('../escape')
+            ti.size = 3
+            dst.addfile(ti, io.BytesIO(b'bad'))
+        evil.write_bytes(gzip.compress(raw.getvalue(), mtime=0))
+        with self.assertRaisesRegex(SystemExit, 'unsafe path'):
+            self.mod.extract_bundle(evil, self.root / 'out2')
+
+    def test_install_bundle_auto_hook_and_upgrade_in_place(self) -> None:
+        (self.assets_dir / 'fonts.list').write_text('Inter.ttf\n', encoding='utf-8')
+        (self.assets_dir / 'Inter.ttf').write_bytes(b'mock-inter-v1')
+        (self.assets_dir / 'wallpaper.rgba').write_bytes(b'FRA2v1')
+        (self.assets_dir / 'stale-old.rgba').write_bytes(b'FRA2stale')
+        bundle_v1 = self.root / 'bundle-v1.tar.gz'
+        self.mod.package_bundle(self.ui_dir, self.sup_dir, self.assets_dir, bundle_v1)
+
+        # Stage a synthetic /APPS/installer.ipk with IPK_ANCHOR so --auto-hook finds it automatically.
+        ipk_postinst = (
+            b'#!/bin/sh\nif [ "$1" = "configure" ]; then\n'
+            b'  ' + self.mod.IPK_ANCHOR + b'dropbear -p 8008 &\nfi\n'
+        )
+        ipk_host = self.local_tv / 'APPS/installer.ipk'
+        ipk_host.parent.mkdir(parents=True, exist_ok=True)
+        ipk_host.write_bytes(make_synthetic_ipk(ipk_postinst))
+
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            rc = self.mod.main([
+                'install', '--bundle', str(bundle_v1), '--auto-hook',
+                '--local-root', str(self.local_tv),
+            ])
+        self.assertEqual(rc, 0, out.getvalue())
+        inst = json.loads(out.getvalue())
+        self.assertTrue(inst['ok'])
+        self.assertEqual(inst['manifest']['hook']['type'], 'ipk')
+        self.assertEqual(inst['manifest']['hook']['target'], '/APPS/installer.ipk')
+        orig_hook_record = inst['manifest']['hook']
+        orig_installed_at = inst['manifest']['installedAtUtc']
+
+        # Persist user prefs inside state/ to verify upgrade preserves them untouched.
+        prefs_file = self.local_tv / 'var/local/alvidaa/directfb/state/alvidaa-prefs.json'
+        prefs_file.write_text('{"alvidaa_clock_12h":true}\n', encoding='utf-8')
+
+        # Build v2 bundle with updated binaries and without stale-old.rgba.
+        ui_v2 = self.root / 'ui_v2'
+        sup_v2 = self.root / 'sup_v2'
+        assets_v2 = self.root / 'assets_v2'
+        make_candidate_dir(ui_v2, 'native-replacement-fmtv', b'\x7fELF-mock-ui-v2')
+        make_candidate_dir(sup_v2, 'alvidaa-supervisor', b'\x7fELF-mock-sup-v2', role='alvidaa-supervisor')
+        assets_v2.mkdir()
+        (assets_v2 / 'fonts.list').write_text('Inter.ttf\n', encoding='utf-8')
+        (assets_v2 / 'Inter.ttf').write_bytes(b'mock-inter-v2')
+        (assets_v2 / 'wallpaper.rgba').write_bytes(b'FRA2v2')
+        bundle_v2 = self.root / 'bundle-v2.tar.gz'
+        self.mod.package_bundle(ui_v2, sup_v2, assets_v2, bundle_v2)
+
+        out2 = io.StringIO()
+        with patch('sys.stdout', out2):
+            rc2 = self.mod.main([
+                'upgrade', '--bundle', str(bundle_v2), '--keep-profile',
+                '--local-root', str(self.local_tv),
+            ])
+        self.assertEqual(rc2, 0, out2.getvalue())
+        upg = json.loads(out2.getvalue())
+        self.assertTrue(upg['ok'])
+        self.assertTrue(upg['enabled'])
+        self.assertTrue(upg['keptProfile'])
+        self.assertIn('/var/local/alvidaa/directfb/assets/stale-old.rgba', upg['prunedAssets'])
+        self.assertEqual(upg['manifest']['hook'], orig_hook_record)
+        self.assertEqual(upg['manifest']['installedAtUtc'], orig_installed_at)
+        self.assertIn('upgradedAtUtc', upg['manifest'])
+
+        # Verify updated binaries, pruned stale asset, intact prefs, and status check.
+        self.assertEqual((self.local_tv / 'var/local/alvidaa/directfb/bin/alvidaa-ui').read_bytes(), b'\x7fELF-mock-ui-v2')
+        self.assertEqual((self.local_tv / 'var/local/alvidaa/directfb/bin/alvidaa-supervisor').read_bytes(), b'\x7fELF-mock-sup-v2')
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/assets/stale-old.rgba').exists())
+        self.assertEqual(prefs_file.read_text(encoding='utf-8'), '{"alvidaa_clock_12h":true}\n')
+
+        out3 = io.StringIO()
+        with patch('sys.stdout', out3):
+            rc3 = self.mod.main(['status', '--local-root', str(self.local_tv)])
+        self.assertEqual(rc3, 0, out3.getvalue())
+        st = json.loads(out3.getvalue())
+        self.assertTrue(st['filesIntact'])
+        self.assertTrue(st['hookIntact'])
+        self.assertTrue(st['enabled'])
+
 
 class SshStagingTests(unittest.TestCase):
     """Run the emitted shell locally with only the named TV commands available."""
@@ -1031,6 +1156,34 @@ case "$tool" in stat|rmdir) exec /usr/bin/"$tool" "$@";; *) exit 127;; esac''')
         (self.tools / 'stat').unlink()
         with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
             self.backend.check_rollback_paths(['/usr'])
+
+    def test_folder_protection_supervisor_ioctl_fallback(self):
+        # Neither lsattr nor chattr exists in self.tools; SshBackend falls back to alvidaa-supervisor --dir-immutable.
+        target = self.root / 'alvidaa'
+        target.mkdir()
+        sup = self.root / 'alvidaa-supervisor'
+        sup.write_text('''#!/bin/sh
+[ "$1" = --dir-immutable ] || exit 2
+if [ "$3" = --set ]; then
+    case "$4" in
+        on) : > "$TV_ROOT/ioctl.flag";;
+        off) rm -f "$TV_ROOT/ioctl.flag";;
+        *) exit 2;;
+    esac
+fi
+if [ -e "$TV_ROOT/ioctl.flag" ]; then
+    echo '{"stage":"dir-immutable","supported":true,"immutable":true}'
+else
+    echo '{"stage":"dir-immutable","supported":true,"immutable":false}'
+fi
+''', encoding='utf-8')
+        sup.chmod(0o755)
+        self.assertIs(self.backend.dir_immutable(str(target), supervisor_path=str(sup)), False)
+        self.assertTrue(self.backend.set_dir_immutable(str(target), True, supervisor_path=str(sup)))
+        self.assertTrue((self.root / 'ioctl.flag').exists())
+        self.assertIs(self.backend.dir_immutable(str(target), supervisor_path=str(sup)), True)
+        self.assertTrue(self.backend.set_dir_immutable(str(target), False, supervisor_path=str(sup)))
+        self.assertFalse((self.root / 'ioctl.flag').exists())
 
 
 if __name__ == '__main__':

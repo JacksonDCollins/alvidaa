@@ -1318,6 +1318,39 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 sup.wait(timeout=5)
             self._kill_all_stock()
 
+    def test_11_dir_immutable_ioctl_helper(self) -> None:
+        env = self._make_env('t11')
+        target = env['dir'] / 'protected'
+        target.mkdir()
+
+        # Querying a valid directory succeeds (rc=0 with supported:true on ext4/etc.,
+        # or rc=3 with supported:false on tmpfs/unsupported FS).
+        r = subprocess.run(
+            [str(self.supervisor), '--dir-immutable', str(target)],
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertIn(r.returncode, (0, 3), f'rc={r.returncode} out={r.stdout} err={r.stderr}')
+        payload = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(payload.get('stage'), 'dir-immutable')
+        self.assertEqual(payload.get('path'), str(target))
+        if r.returncode == 0:
+            self.assertIs(payload.get('supported'), True)
+            self.assertIs(payload.get('immutable'), False)
+        else:
+            self.assertIs(payload.get('supported'), False)
+
+        # Refuses relative path, symlink, and regular file.
+        link = env['dir'] / 'link'
+        link.symlink_to(target)
+        reg = env['dir'] / 'file'
+        reg.write_text('x', encoding='utf-8')
+        for bad in ('relative/path', str(link), str(reg)):
+            rb = subprocess.run(
+                [str(self.supervisor), '--dir-immutable', bad],
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(rb.returncode, 2, f'expected rc=2 for {bad}, got {rb.returncode}: {rb.stdout}')
+
 
 if __name__ == '__main__':
     unittest.main()

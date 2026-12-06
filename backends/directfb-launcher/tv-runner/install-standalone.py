@@ -461,6 +461,162 @@ def collect_assets(assets_dir: Path) -> list[dict]:
     return entries
 
 
+BUNDLE_MAX_FILES = 512
+BUNDLE_MAX_BYTES = 128 * 1024 * 1024
+DEFAULT_BUNDLE_PATH = ROOT / 'firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz'
+
+
+def package_bundle(ui_dir: Path, supervisor_dir: Path, assets_dir: Path, output_path: Path) -> dict:
+    """Package verified ARMv7 UI, supervisor, and compressed assets into a portable .tar.gz bundle."""
+    ui = verify_build_candidate(ui_dir, 'native-replacement-fmtv')
+    sup = verify_build_candidate(supervisor_dir, 'alvidaa-supervisor', expected_role='alvidaa-supervisor')
+    assets = collect_assets(assets_dir)
+
+    members: list[tuple[str, bytes, int]] = [
+        ('ui/native-replacement-fmtv', ui['binary'].read_bytes(), 0o755),
+        ('ui/build.json', (ui_dir / 'build.json').read_bytes(), 0o644),
+        ('supervisor/alvidaa-supervisor', sup['binary'].read_bytes(), 0o755),
+        ('supervisor/build.json', (supervisor_dir / 'build.json').read_bytes(), 0o644),
+    ]
+    for a in assets:
+        data = Path(a['src']).read_bytes()
+        if sha256_bytes(data) != a['sha256']:
+            raise RuntimeError(f'Asset changed during packaging: {a["src"]}')
+        members.append((f'assets/{a["rel"]}', data, 0o644))
+
+    bundle_manifest = {
+        'schema': 1,
+        'createdAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+        'uiSha256': ui['sha256'],
+        'supervisorSha256': sup['sha256'],
+        'assetCount': len(assets),
+        'files': [
+            {'path': rel, 'bytes': len(data), 'sha256': sha256_bytes(data)}
+            for rel, data, _ in members
+        ],
+    }
+    manifest_bytes = (json.dumps(bundle_manifest, indent=2) + '\n').encode('utf-8')
+    all_members = [('bundle.json', manifest_bytes, 0o644)] + members
+
+    raw_tar = io.BytesIO()
+    with tarfile.open(fileobj=raw_tar, mode='w') as tf:
+        for rel, data, mode in all_members:
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(data)
+            ti.mode = mode
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = 'root'
+            ti.gname = 'root'
+            ti.mtime = 0
+            tf.addfile(ti, io.BytesIO(data))
+
+    gz_bytes = gzip.compress(raw_tar.getvalue(), mtime=0)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=output_path.parent, delete=False) as f:
+        try:
+            f.write(gz_bytes)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            os.replace(f.name, output_path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+    return {
+        'action': 'package',
+        'ok': True,
+        'bundle': str(output_path),
+        'bundleBytes': len(gz_bytes),
+        'bundleSha256': sha256_bytes(gz_bytes),
+        'uiSha256': ui['sha256'],
+        'supervisorSha256': sup['sha256'],
+        'assetCount': len(assets),
+        'fileCount': len(members),
+    }
+
+
+def extract_bundle(bundle_path: Path, dest_dir: Path) -> tuple[Path, Path, Path]:
+    """Safely extract and SHA-256-verify a portable Lane 4 .tar.gz bundle."""
+    if not bundle_path.is_file():
+        raise SystemExit(f'Bundle not found: {bundle_path}')
+    dest_resolved = dest_dir.resolve()
+    extracted: dict[str, bytes] = {}
+    total_bytes = 0
+    with tarfile.open(bundle_path, mode='r:gz') as tf:
+        members = tf.getmembers()
+        if len(members) > BUNDLE_MAX_FILES:
+            raise SystemExit(f'Bundle has too many entries ({len(members)} > {BUNDLE_MAX_FILES})')
+        for info in members:
+            if not info.isfile():
+                raise SystemExit(f'Refusing non-regular entry in bundle: {info.name!r}')
+            rel = info.name.lstrip('./') if info.name.startswith('./') else info.name
+            if not rel or rel.startswith('/') or '..' in Path(rel).parts or '\x00' in rel:
+                raise SystemExit(f'Refusing unsafe path in bundle: {info.name!r}')
+            top = Path(rel).parts[0]
+            if rel != 'bundle.json' and top not in ('ui', 'supervisor', 'assets'):
+                raise SystemExit(f'Refusing unexpected entry in bundle: {rel!r}')
+            total_bytes += info.size
+            if total_bytes > BUNDLE_MAX_BYTES:
+                raise SystemExit('Bundle exceeds maximum allowed extracted size')
+            handle = tf.extractfile(info)
+            if handle is None:
+                raise SystemExit(f'Cannot read bundle entry: {rel!r}')
+            data = handle.read(info.size + 1)
+            if len(data) != info.size:
+                raise SystemExit(f'Truncated bundle entry: {rel!r}')
+            out = (dest_resolved / rel).resolve()
+            if dest_resolved not in out.parents:
+                raise SystemExit(f'Bundle entry escaped extraction directory: {rel!r}')
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            if rel in ('ui/native-replacement-fmtv', 'supervisor/alvidaa-supervisor'):
+                out.chmod(0o755)
+            extracted[rel] = data
+
+    if 'bundle.json' not in extracted:
+        raise SystemExit(f'Bundle missing bundle.json manifest: {bundle_path}')
+    manifest = json.loads(extracted['bundle.json'].decode('utf-8'))
+    if manifest.get('schema') != 1 or not isinstance(manifest.get('files'), list):
+        raise SystemExit(f'Unsupported bundle manifest schema in {bundle_path}')
+    expected_paths = set()
+    for entry in manifest['files']:
+        rel = entry.get('path')
+        if not isinstance(rel, str) or rel not in extracted:
+            raise SystemExit(f'Bundle missing listed file: {rel!r}')
+        if sha256_bytes(extracted[rel]) != entry.get('sha256'):
+            raise SystemExit(f'Bundle SHA-256 mismatch for {rel!r}')
+        expected_paths.add(rel)
+    unexpected = set(extracted.keys()) - expected_paths - {'bundle.json'}
+    if unexpected:
+        raise SystemExit(f'Bundle contains unlisted files: {sorted(unexpected)}')
+
+    return dest_resolved / 'ui', dest_resolved / 'supervisor', dest_resolved / 'assets'
+
+
+def detect_boot_hook(backend) -> tuple[str | None, str | None]:
+    """Auto-detect an unhooked persistent boot entry on the TV (IPK first, then known shell hook)."""
+    ipk_candidate = '/APPS/installer.ipk'
+    if backend.exists(ipk_candidate):
+        with contextlib.suppress(Exception):
+            raw = backend.read_bytes(ipk_candidate)
+            for name, _, body in _ar_members(raw):
+                if name == 'control.tar.gz':
+                    with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as tf:
+                        for info in tf.getmembers():
+                            if info.isfile() and info.name.lstrip('./') == 'postinst':
+                                h = tf.extractfile(info)
+                                content = h.read() if h is not None else b''
+                                if content.count(IPK_ANCHOR) == 1 and HOOK_BEGIN.encode('utf-8') not in content:
+                                    return None, ipk_candidate
+    for shell_candidate in ('/var/local/alvidaa/boot-hook.sh', '/var/local/boot-hook.sh'):
+        if backend.exists(shell_candidate):
+            with contextlib.suppress(Exception):
+                raw = backend.read_bytes(shell_candidate)
+                if HOOK_BEGIN.encode('utf-8') not in raw:
+                    return shell_candidate, None
+    return None, None
+
+
 # --- Reversible shell hook & IPK postinst patching ---
 
 def patch_shell_hook(original: bytes, fragment: bytes, remove: bool = False) -> bytes:
@@ -588,10 +744,12 @@ class LocalRootBackend:
                         path == sticky_leaf and stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX))):
                 raise RuntimeError(f'Untrusted rollback path {path}; manual recovery required')
 
-    def dir_immutable(self, path: str) -> bool | None:
+    def dir_immutable(self, path: str, *, supervisor_path: str | None = None) -> bool | None:
+        _ = (path, supervisor_path)
         return None  # Offline staging has no vendor mount root to protect against.
 
-    def set_dir_immutable(self, path: str, on: bool) -> bool:
+    def set_dir_immutable(self, path: str, on: bool, *, supervisor_path: str | None = None) -> bool:
+        _ = (path, on, supervisor_path)
         return False
 
     def create_stage(self, path: str, *, trial: bool = False) -> str:
@@ -779,18 +937,34 @@ class SshBackend:
         vars(self).setdefault('path_warnings', set()).update(line[5:] for line in lines if line.startswith('WARN '))
         vars(self).setdefault('hook_warnings', set()).update(line[5:] for line in lines if line.startswith('HOOK '))
 
-    # shortcut: needs lsattr/chattr on PATH or in the TV's busybox; move to an ioctl in the
-    # supervisor when a TV has neither (protection is then reported as unavailable, not fatal).
-    def dir_immutable(self, path: str) -> bool | None:
-        p = shlex.quote(self.guard.normalize_tv_path(path))
+    def dir_immutable(self, path: str, *, supervisor_path: str | None = None) -> bool | None:
+        norm = self.guard.normalize_tv_path(path)
+        p = shlex.quote(norm)
         r = self._run(remote_applet('lsattr') + f'[ -d {p} ] && [ ! -L {p} ] || exit 3; flags=$(tv_lsattr -d {p}) || exit 3; '
                       'set -- $flags; case "$1" in *i*) echo yes;; *) echo no;; esac', check=False)
-        return {'yes': True, 'no': False}.get(r.stdout.decode('ascii', 'replace').strip()) if r.returncode == 0 else None
+        if r.returncode == 0:
+            parsed = {'yes': True, 'no': False}.get(r.stdout.decode('ascii', 'replace').strip())
+            if parsed is not None:
+                return parsed
+        if supervisor_path and self.exists(supervisor_path):
+            res = self.run_supervisor_cmd(supervisor_path, ['--dir-immutable', norm])
+            data = res.get('json')
+            if res.get('rc') == 0 and isinstance(data, dict) and data.get('supported') is True and isinstance(data.get('immutable'), bool):
+                return data['immutable']
+        return None
 
-    def set_dir_immutable(self, path: str, on: bool) -> bool:
-        p = shlex.quote(self.guard.assert_allowed(path))
+    def set_dir_immutable(self, path: str, on: bool, *, supervisor_path: str | None = None) -> bool:
+        norm = self.guard.assert_allowed(path)
+        p = shlex.quote(norm)
         r = self._run(remote_applet('chattr') + f'[ -d {p} ] && [ ! -L {p} ] && tv_chattr {"+i" if on else "-i"} {p}', check=False)
-        return r.returncode == 0 and self.dir_immutable(path) is on
+        if r.returncode == 0 and self.dir_immutable(norm, supervisor_path=supervisor_path) is on:
+            return True
+        if supervisor_path and self.exists(supervisor_path):
+            res = self.run_supervisor_cmd(supervisor_path, ['--dir-immutable', norm, '--set', 'on' if on else 'off'])
+            data = res.get('json')
+            if res.get('rc') == 0 and isinstance(data, dict) and data.get('supported') is True:
+                return data.get('immutable') is on
+        return False
 
     def create_stage(self, path: str, *, trial: bool = False) -> str:
         p = self.guard.assert_allowed(path)
@@ -1088,22 +1262,26 @@ def protected_anchor(install_dir: str, backend) -> str | None:
 
 def do_install(plan: dict, backend, enable: bool) -> dict:
     install_dir = plan['installDir']
+    sup_path = f'{install_dir}/bin/alvidaa-supervisor'
     if plan['hookTarget']:
         backend.check_rollback_paths([plan['hookTarget']], vendor_file=plan['hookTarget'])
     backend.check_rollback_paths([posixpath.dirname(install_dir)])
     anchor = protected_anchor(install_dir, backend)
-    was_immutable = backend.dir_immutable(anchor) if anchor else None
-    if was_immutable and not backend.set_dir_immutable(anchor, False):
+    was_immutable = backend.dir_immutable(anchor, supervisor_path=sup_path) if anchor else None
+    if was_immutable and not backend.set_dir_immutable(anchor, False, supervisor_path=sup_path):
         raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; nothing installed')
     try:
         res = _install_files(plan, backend, enable, anchor, bool(was_immutable))
     except BaseException:
         if was_immutable:
-            backend.set_dir_immutable(anchor, True)
+            backend.set_dir_immutable(anchor, True, supervisor_path=sup_path)
         raise
     if anchor:
         # The immutable flag stops any user renaming or replacing the folder; cleared again by uninstall.
-        res['folderProtection'] = {'path': anchor, 'immutable': backend.set_dir_immutable(anchor, True)}
+        res['folderProtection'] = {
+            'path': anchor,
+            'immutable': backend.set_dir_immutable(anchor, True, supervisor_path=sup_path),
+        }
     return res
 
 
@@ -1180,6 +1358,110 @@ def _install_files(plan: dict, backend, enable: bool, anchor: str | None, was_im
     else:
         backend.remove_file(f'{install_dir}/enabled')
     return {'action': 'install', 'ok': True, 'enabled': enable, 'manifest': manifest}
+
+
+def do_upgrade(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
+               profile: dict, backend, guard: NeverTouchGuard, keep_profile: bool = False) -> dict:
+    """Atomically upgrade binaries, boot.sh, assets, and profile while preserving prefs, hook, and flags."""
+    install_dir = guard.assert_allowed(install_dir)
+    manifest_path = f'{install_dir}/manifest.json'
+    sup_path = f'{install_dir}/bin/alvidaa-supervisor'
+    backend.check_rollback_paths([f'{install_dir}/{name}' for name in (
+        'manifest.json', 'model-profile.json', 'bin/alvidaa-supervisor', 'bin/alvidaa-ui',
+        'boot.sh', 'runtime/uninstalling', 'enabled', 'disabled')])
+    if not backend.exists(manifest_path):
+        raise RuntimeError(f'Not installed at {install_dir}; run install first')
+    if backend.exists(f'{install_dir}/runtime/uninstalling'):
+        raise RuntimeError('Uninstall incomplete; finish uninstall before upgrading')
+
+    old_manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
+    if old_manifest.get('installDir') != install_dir:
+        raise RuntimeError('Install directory identity mismatch; refusing upgrade')
+
+    effective_profile = profile
+    profile_tv_path = f'{install_dir}/model-profile.json'
+    if keep_profile and backend.exists(profile_tv_path):
+        effective_profile = json.loads(backend.read_bytes(profile_tv_path).decode('utf-8'))
+
+    plan = build_install_plan(
+        install_dir, ui_dir, supervisor_dir, assets_dir,
+        None, None, guard, model_profile=effective_profile,
+    )
+    assets = collect_assets(assets_dir)
+
+    anchor = protected_anchor(install_dir, backend)
+    was_immutable = backend.dir_immutable(anchor, supervisor_path=sup_path) if anchor else None
+    if was_immutable and not backend.set_dir_immutable(anchor, False, supervisor_path=sup_path):
+        raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; nothing upgraded')
+
+    assets_prefix = f'{install_dir}/assets/'
+    pruned_assets: list[str] = []
+    try:
+        backend.mkdir(f'{install_dir}/bin', 0o755, '0:0')
+        core_files = [f for f in plan['files'] if not f['tvPath'].startswith(assets_prefix)]
+        for f in core_files:
+            data = f['data'] if 'data' in f else Path(f['src']).read_bytes()
+            if sha256_bytes(data) != f['sha256']:
+                raise RuntimeError(f'Source file changed during upgrade: {f.get("src", f["tvPath"])}')
+            backend.write_bytes(f['tvPath'], data, f['mode'])
+
+        backend.write_assets_tree(f'{install_dir}/assets', assets)
+
+        old_assets = {
+            e['tvPath'] for e in old_manifest.get('files', [])
+            if isinstance(e, dict) and isinstance(e.get('tvPath'), str) and e['tvPath'].startswith(assets_prefix)
+        }
+        new_assets = {f['tvPath'] for f in plan['files'] if f['tvPath'].startswith(assets_prefix)}
+        for stale in sorted(old_assets - new_assets):
+            backend.remove_file(stale)
+            pruned_assets.append(stale)
+
+        for f in core_files:
+            if sha256_bytes(backend.read_bytes(f['tvPath'])) != f['sha256']:
+                raise RuntimeError(f'Upgraded file failed SHA-256 verification: {f["tvPath"]}')
+
+        manifest = {
+            'schema': 1,
+            'installedAtUtc': old_manifest.get('installedAtUtc') or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'upgradedAtUtc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'installDir': install_dir,
+            'modelProfile': plan.get('modelProfile'),
+            'files': [{'tvPath': f['tvPath'], 'bytes': f['bytes'], 'sha256': f['sha256']} for f in plan['files']],
+            'hook': old_manifest.get('hook'),
+            'protectedDir': old_manifest.get('protectedDir') or (
+                {'path': anchor, 'wasImmutable': bool(was_immutable)} if anchor else None
+            ),
+        }
+        manifest_bytes = (json.dumps(manifest, indent=2) + '\n').encode('utf-8')
+        backend.write_bytes(manifest_path, manifest_bytes, 0o644)
+        backend.sync()
+    except BaseException:
+        if was_immutable:
+            backend.set_dir_immutable(anchor, True, supervisor_path=sup_path)
+        raise
+
+    sup_status = backend.run_supervisor_cmd(
+        sup_path,
+        ['--status', '--boot-state', f'{install_dir}/runtime', '--stop-file', f'{install_dir}/disabled',
+         '--pid-file', f'{install_dir}/runtime/supervisor.pid'] + _profile_args(install_dir, backend),
+    )
+    sup_running = (sup_status.get('json') or {}).get('supervisorRunning') is True
+    res = {
+        'action': 'upgrade',
+        'ok': True,
+        'enabled': backend.exists(f'{install_dir}/enabled'),
+        'keptProfile': keep_profile,
+        'prunedAssets': pruned_assets,
+        'supervisorRunning': sup_running,
+        'restartRequired': sup_running,
+        'manifest': manifest,
+    }
+    if anchor:
+        res['folderProtection'] = {
+            'path': anchor,
+            'immutable': backend.set_dir_immutable(anchor, True, supervisor_path=sup_path),
+        }
+    return res
 
 
 def _profile_args(install_dir: str, backend) -> list[str]:
@@ -1312,7 +1594,9 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
     if not offline and (restore.get('rc') != 0 or result.get('ok') is not True or result.get('overrideRemoved') is not True):
         raise RuntimeError('Rollback not verified; disabled files retained. Power-cycle manually and retry uninstall.')
     anchor = protected_anchor(install_dir, backend)
-    if anchor and backend.dir_immutable(anchor) and not backend.set_dir_immutable(anchor, False):
+    sup_path = f'{install_dir}/bin/alvidaa-supervisor'
+    if (anchor and backend.dir_immutable(anchor, supervisor_path=sup_path)
+            and not backend.set_dir_immutable(anchor, False, supervisor_path=sup_path)):
         raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; disabled files retained')
     prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
     if keep_prefs:
@@ -1341,7 +1625,8 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
 
 def do_status(install_dir: str, backend) -> dict:
     manifest_path = f'{install_dir}/manifest.json'
-    backend.check_rollback_paths([manifest_path, f'{install_dir}/bin/alvidaa-supervisor', f'{install_dir}/model-profile.json'])
+    sup_path = f'{install_dir}/bin/alvidaa-supervisor'
+    backend.check_rollback_paths([manifest_path, sup_path, f'{install_dir}/model-profile.json'])
     installed = backend.exists(manifest_path)
     out = {
         'action': 'status',
@@ -1356,7 +1641,7 @@ def do_status(install_dir: str, backend) -> dict:
     }
     anchor = protected_anchor(install_dir, backend)
     if anchor:
-        out['folderProtection'] = {'path': anchor, 'immutable': backend.dir_immutable(anchor)}
+        out['folderProtection'] = {'path': anchor, 'immutable': backend.dir_immutable(anchor, supervisor_path=sup_path)}
     if installed:
         manifest = json.loads(backend.read_bytes(manifest_path).decode('utf-8'))
         if manifest.get('modelProfile'):
@@ -1611,7 +1896,10 @@ def note_path_warnings(res: dict, backend) -> None:
 def main(argv: list[str] | None = None) -> int:
     guard = NeverTouchGuard()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['plan', 'doctor', 'trial', 'install', 'disable', 'enable', 'uninstall', 'status'])
+    parser.add_argument(
+        'action',
+        choices=['package', 'plan', 'doctor', 'trial', 'install', 'upgrade', 'disable', 'enable', 'uninstall', 'status'],
+    )
     parser.add_argument('--model-profile', default='auto',
                         help='Optional model profile ID from models.json. Default "auto": auto-probes the TV '
                              'directly on live --host --execute runs (no models.json entry required), otherwise '
@@ -1632,6 +1920,11 @@ def main(argv: list[str] | None = None) -> int:
                         help='Allow `trial`, `disable` and `uninstall` on a restoreStrategy "reboot" profile: '
                              'uninstall defers to a manual power cycle; trial/disable may reboot (trial exit code 3: inconclusive until the kept '
                              'stage is read after the reboot)')
+    parser.add_argument('--bundle', type=Path, default=None,
+                        help='Portable ARMv7 release bundle (.tar.gz) created by `package` '
+                             '(replaces --ui-dir, --supervisor-dir, and --assets-dir)')
+    parser.add_argument('--output', type=Path, default=DEFAULT_BUNDLE_PATH,
+                        help='Output .tar.gz path for `package` (default: firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz)')
     parser.add_argument('--ui-dir', type=Path, default=None,
                         help='Build directory containing native-replacement-fmtv + build.json '
                              '(defaults to firmware/directfb-launcher/alvidaa-candidate or alvidaa-gpu-armv7)')
@@ -1641,7 +1934,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--assets-dir', type=Path, default=ROOT / 'firmware/directfb-launcher/assets',
                         help='Static assets directory (generate via tv-runner/prepare-assets.py)')
     parser.add_argument('--hook-script', default=None, help='Optional shell boot script on TV to hook reversibly')
-    parser.add_argument('--ipk-path', default=None, help='Optional boot IPK archive on TV (e.g. /APPS/installer.ipk) to hook reversibly')
+    parser.add_argument('--ipk-path', default=None,
+                        help='Optional boot IPK archive on TV (e.g. /APPS/installer.ipk, or "auto" to auto-detect) to hook reversibly')
+    parser.add_argument('--auto-hook', action='store_true',
+                        help='On install, auto-detect an unhooked persistent boot entry (/APPS/installer.ipk or known shell hook)')
+    parser.add_argument('--keep-profile', action='store_true',
+                        help='On upgrade, preserve the existing on-TV model-profile.json instead of overwriting it')
     parser.add_argument('--no-enable', action='store_true', help='Stage install without creating enabled flag')
     parser.add_argument('--clear-fallback', action='store_true',
                         help='Clear the per-boot fallback marker and the reboot-restore cooldown marker on enable')
@@ -1654,79 +1952,107 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--execute', action='store_true', help='Required to execute live SSH changes on a TV')
     args = parser.parse_args(argv)
 
-    if args.ui_dir is None:
-        args.ui_dir = default_candidate_dir(DEFAULT_UI_DIR, LEGACY_UI_DIR)
-    if args.supervisor_dir is None:
-        args.supervisor_dir = default_candidate_dir(DEFAULT_SUPERVISOR_DIR, LEGACY_SUPERVISOR_DIR)
-
-    live = bool(args.host and args.execute and args.local_root is None)
-    backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
-    if args.model_profile == 'auto':
-        if backend is not None:
-            profile = probe_tv_profile(backend)
-            print(
-                f'Auto-probed TV config: {profile["id"]} '
-                f'(proc={profile["procName"]}, installDir={profile["installDir"]}, '
-                f'restore={profile["restoreStrategy"]}, hotkeys={profile["hotkeyConfigPath"]})',
-                file=sys.stderr,
-            )
+    with contextlib.ExitStack() as stack:
+        if args.bundle is not None:
+            if args.action == 'package':
+                raise SystemExit('Do not pass --bundle to `package`')
+            bundle_tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='alvidaa-bundle-')))
+            args.ui_dir, args.supervisor_dir, args.assets_dir = extract_bundle(args.bundle, bundle_tmp)
         else:
-            profile = load_model_profile(args.models_json, None)
-    else:
-        profile = load_model_profile(args.models_json, args.model_profile)
-    install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
+            if args.ui_dir is None:
+                args.ui_dir = default_candidate_dir(DEFAULT_UI_DIR, LEGACY_UI_DIR)
+            if args.supervisor_dir is None:
+                args.supervisor_dir = default_candidate_dir(DEFAULT_SUPERVISOR_DIR, LEGACY_SUPERVISOR_DIR)
 
-    if args.action == 'doctor':
-        res = do_doctor(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir, profile, guard)
-        print(json.dumps(res, indent=2))
-        return 0 if res['ok'] else 1
+        if args.action == 'package':
+            res = package_bundle(args.ui_dir, args.supervisor_dir, args.assets_dir, args.output)
+            print(json.dumps(res, indent=2))
+            return 0
 
-    if args.action == 'plan':
-        plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-                                  args.hook_script, args.ipk_path, guard, model_profile=profile)
-        printable = {k: v for k, v in plan.items() if k != 'files'}
-        printable['files'] = [
-            {k: str(v) if isinstance(v, Path) else v for k, v in f.items() if k != 'data'}
-            for f in plan['files']
-        ]
-        print(json.dumps(printable, indent=2))
-        return 0
+        live = bool(args.host and args.execute and args.local_root is None)
+        backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
+        if args.model_profile == 'auto':
+            if backend is not None:
+                profile = probe_tv_profile(backend)
+                print(
+                    f'Auto-probed TV config: {profile["id"]} '
+                    f'(proc={profile["procName"]}, installDir={profile["installDir"]}, '
+                    f'restore={profile["restoreStrategy"]}, hotkeys={profile["hotkeyConfigPath"]})',
+                    file=sys.stderr,
+                )
+            else:
+                profile = load_model_profile(args.models_json, None)
+        else:
+            profile = load_model_profile(args.models_json, args.model_profile)
+        install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
 
-    backend = backend or make_backend(args, guard)
-    if args.action == 'trial':
-        trial_dir = args.trial_dir or default_trial_dir(profile)
-        res = do_trial(
-            trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-            profile, backend, guard,
-            duration_s=max(3, args.trial_seconds),
-            first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
-            keep_trial_dir=args.keep_trial_dir,
-            allow_reboot=args.allow_reboot,
-        )
+        if args.action == 'doctor':
+            res = do_doctor(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir, profile, guard)
+            print(json.dumps(res, indent=2))
+            return 0 if res['ok'] else 1
+
+        if args.action == 'plan':
+            plan_ipk = None if args.ipk_path == 'auto' else args.ipk_path
+            plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                                      args.hook_script, plan_ipk, guard, model_profile=profile)
+            printable = {k: v for k, v in plan.items() if k != 'files'}
+            printable['files'] = [
+                {k: str(v) if isinstance(v, Path) else v for k, v in f.items() if k != 'data'}
+                for f in plan['files']
+            ]
+            print(json.dumps(printable, indent=2))
+            return 0
+
+        backend = backend or make_backend(args, guard)
+        if args.action == 'trial':
+            trial_dir = args.trial_dir or default_trial_dir(profile)
+            res = do_trial(
+                trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                profile, backend, guard,
+                duration_s=max(3, args.trial_seconds),
+                first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
+                keep_trial_dir=args.keep_trial_dir,
+                allow_reboot=args.allow_reboot,
+            )
+            note_path_warnings(res, backend)
+            print(json.dumps(res, indent=2))
+            if res['ok'] is None:
+                return 3
+            return 0 if res['ok'] else 1
+        if args.action == 'install':
+            if args.auto_hook or args.ipk_path == 'auto':
+                if args.hook_script or (args.ipk_path and args.ipk_path != 'auto'):
+                    raise SystemExit('Do not combine --auto-hook with an explicit --hook-script or --ipk-path')
+                detected_shell, detected_ipk = detect_boot_hook(backend)
+                args.hook_script = detected_shell
+                args.ipk_path = detected_ipk
+                if detected_ipk or detected_shell:
+                    print(f'Auto-detected boot hook: {detected_ipk or detected_shell}', file=sys.stderr)
+                else:
+                    print('Auto-hook: no unhooked boot entry found on TV; staging without boot hook', file=sys.stderr)
+            plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                                      args.hook_script, args.ipk_path, guard, model_profile=profile)
+            res = do_install(plan, backend, enable=not args.no_enable)
+        elif args.action == 'upgrade':
+            res = do_upgrade(
+                install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                profile, backend, guard, keep_profile=args.keep_profile,
+            )
+        elif args.action == 'disable':
+            res = do_disable(install_dir, backend, profile, allow_reboot=args.allow_reboot)
+        elif args.action == 'enable':
+            res = do_enable(install_dir, backend, clear_fallback=args.clear_fallback)
+        elif args.action == 'uninstall':
+            res = do_uninstall(install_dir, backend, keep_prefs=args.keep_prefs, profile=profile,
+                               allow_reboot=args.allow_reboot, hook_script=args.hook_script, ipk_path=args.ipk_path)
+        elif args.action == 'status':
+            res = do_status(install_dir, backend)
+        else:
+            raise AssertionError('unreachable')
+
         note_path_warnings(res, backend)
         print(json.dumps(res, indent=2))
-        if res['ok'] is None:
-            return 3
-        return 0 if res['ok'] else 1
-    if args.action == 'install':
-        plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-                                  args.hook_script, args.ipk_path, guard, model_profile=profile)
-        res = do_install(plan, backend, enable=not args.no_enable)
-    elif args.action == 'disable':
-        res = do_disable(install_dir, backend, profile, allow_reboot=args.allow_reboot)
-    elif args.action == 'enable':
-        res = do_enable(install_dir, backend, clear_fallback=args.clear_fallback)
-    elif args.action == 'uninstall':
-        res = do_uninstall(install_dir, backend, keep_prefs=args.keep_prefs, profile=profile,
-                           allow_reboot=args.allow_reboot, hook_script=args.hook_script, ipk_path=args.ipk_path)
-    elif args.action == 'status':
-        res = do_status(install_dir, backend)
-    else:
-        raise AssertionError('unreachable')
-
-    note_path_warnings(res, backend)
-    print(json.dumps(res, indent=2))
-    return 0
+        return 0
 
 
 if __name__ == '__main__':

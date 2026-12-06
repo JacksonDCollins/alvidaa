@@ -38,8 +38,20 @@ struct ImageOp {
     std::string key;
 };
 
+struct RectOp {
+    int x, y, w, h;
+    uint32_t color;
+};
+
+struct GradOp {
+    int x, y, w, h;
+    uint32_t top, bottom;
+};
+
 static std::vector<TextOp> g_texts;
 static std::vector<ImageOp> g_images;
+static std::vector<RectOp> g_rects;
+static std::vector<GradOp> g_grads;
 
 static uint32_t u32(const unsigned char* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
@@ -58,6 +70,8 @@ const uint32_t* fmtv_raster_host_pixels(const fmtv_raster*) { return nullptr; }
 int fmtv_raster_draw(fmtv_raster*, const unsigned char* bytes, size_t size) {
     g_texts.clear();
     g_images.clear();
+    g_rects.clear();
+    g_grads.clear();
     assert(size >= 16 && std::memcmp(bytes, "FMTV2", 5) == 0);
     const unsigned count = u32(bytes + 8);
     size_t off = 16;
@@ -73,7 +87,11 @@ int fmtv_raster_draw(fmtv_raster*, const unsigned char* bytes, size_t size) {
         unsigned payload = u32(bytes + off + 28);
         off += 32;
         assert(off + payload <= size);
-        if (op == 2 || op == 6 || op == 7) {
+        if (op == 1) {
+            g_rects.push_back(RectOp{x, y, w, h, color});
+        } else if (op == 8 && payload == 4) {
+            g_grads.push_back(GradOp{x, y, w, h, color, u32(bytes + off)});
+        } else if (op == 2 || op == 6 || op == 7) {
             TextOp t;
             t.x = x; t.y = y; t.w = w; t.h = h; t.size = sz & 0xffffu;
             t.text.assign(reinterpret_cast<const char*>(bytes + off), payload);
@@ -595,6 +613,147 @@ int main(int argc, char** argv) {
             assert(!navUi.key(Down, true, now));
             assert(ctx.calls == 2);
         }
+
+        close(afd); close(sfd);
+    }
+
+    // 8. UX polish: Apps ambient brand tinting, smooth scroll & focus easing, and SettingsFavoriteOrder.
+    {
+        const std::string sdir = state_root + "/ux-polish";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+
+        struct Ctx { std::string spoken; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& text) { static_cast<Ctx*>(p)->spoken = text; };
+
+        // Build a 35-app catalog (5 rows of 7) including expanded global/AU brand names.
+        std::string apps_json = "[";
+        const char* names[] = {"Netflix", "Twitch", "Stan", "Jellyfin", "Kayo", "7plus", "SBS On Demand"};
+        for (int i = 0; i < 35; ++i) {
+            if (i) apps_json += ",";
+            std::string nm = i < 7 ? std::string(names[i]) : ("App " + std::to_string(i + 1));
+            apps_json += "{\"id\":\"app" + std::to_string(i) + "\",\"name\":\"" + nm + "\",\"launchable\":true}";
+        }
+        apps_json += "]";
+        const std::string catalog = "{\"apps\":" + apps_json +
+            ",\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true},{\"id\":\"HDMI2\",\"name\":\"HDMI 2\",\"connected\":false}]}";
+
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        Shell ui(afd, sfd, hooks);
+        ui.resume(now, wall);
+        assert(ui.catalog(catalog));
+
+        // Open Apps (Dock -> Shortcuts -> Apps).
+        tap(ui, Down, now);
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":2") != std::string::npos);
+
+        // Focused app 0 = Netflix (0xb20710): verify Apps ambient gradient tint matches Netflix RGB.
+        assert(ui.render());
+        auto find_ambient_rgb = [&]() -> uint32_t {
+            for (const auto& g : g_grads) {
+                if (g.x == 64 && g.y == 64 && g.w == 1792 && g.h == 420 && g.bottom == 0x00000000) {
+                    return g.top & 0xffffffu;
+                }
+            }
+            return 0u;
+        };
+        auto find_focus_bar_x = [&]() -> int {
+            for (const auto& r : g_rects) {
+                if (r.h == 3 && r.w == 152 && r.color == 0xfff8fafc) return r.x;
+            }
+            return -1;
+        };
+        assert(find_ambient_rgb() == 0xb20710u);
+        const int bar0 = find_focus_bar_x();
+        assert(bar0 == 140);
+
+        // Move Right to Twitch (0x9146ff): verify brand tint updates and focus bar eases smoothly over 130ms.
+        tap(ui, Right, now);
+        assert(ui.render());
+        assert(find_ambient_rgb() == 0x9146ffu);
+        // Right after moving, focus bar begins gliding from bar0 toward 140 + 248 = 388.
+        assert(find_focus_bar_x() == bar0);
+        assert(ui.tick(now + 65, wall + 65));
+        assert(ui.render());
+        const int bar_mid = find_focus_bar_x();
+        assert(bar_mid > bar0 && bar_mid < bar0 + 248);
+        assert(ui.tick(now + 135, wall + 135));
+        assert(ui.render());
+        assert(find_focus_bar_x() == bar0 + 248);
+
+        // Move Right to Stan (0x0072ff) and verify expanded AU brand tint.
+        now += 200;
+        tap(ui, Right, now);
+        assert(ui.render());
+        assert(find_ambient_rgb() == 0x0072ffu);
+
+        // Smooth vertical scroll easing: jump down 4 rows so target scroll > 0.
+        now += 200;
+        tap(ui, Down, now);
+        tap(ui, Down, now);
+        tap(ui, Down, now);
+        tap(ui, Down, now);
+        assert(ui.render());
+        auto find_focused_app_y = [&]() -> int {
+            for (const auto& t : g_texts) {
+                if (t.text == "App 31") return t.y;
+            }
+            return -1;
+        };
+        // Mid-scroll (90ms of 180ms): tick marks dirty and scrolls smoothly; settled at 185ms.
+        assert(ui.tick(now + 90, wall + 90));
+        assert(ui.render());
+        const int y_mid = find_focused_app_y();
+        assert(ui.tick(now + 185, wall + 185));
+        assert(ui.render());
+        const int y_end = find_focused_app_y();
+        assert(y_end >= 208 && y_end < 952);
+        // Before settling, row 4 was either still scrolled off-screen (-1) or lower down (y_mid > y_end).
+        assert(y_mid == -1 || y_mid > y_end);
+
+        // Favorites reordering (SettingsApps -> Reorder favorites -> SettingsFavoriteOrder).
+        now += 300;
+        tap(ui, Back, now); // Shortcuts
+        tap(ui, Right, now); tap(ui, Right, now); // Home settings
+        tap(ui, Select, now); // SettingsRoot
+        tap(ui, Down, now); tap(ui, Select, now); // SettingsApps
+        assert(ui.status().find("\"page\":4") != std::string::npos);
+
+        // Pin Netflix (app0), Twitch (app1), Stan (app2).
+        tap(ui, Right, now);
+        tap(ui, Down, now); tap(ui, Right, now);
+        tap(ui, Down, now); tap(ui, Right, now);
+        auto favs_before = read_prefs(sdir).get("alvidaa_favorites").get<picojson::array>();
+        assert(favs_before.size() == 3);
+        assert(favs_before[0].get<std::string>() == "app0");
+        assert(favs_before[1].get<std::string>() == "app1");
+        assert(favs_before[2].get<std::string>() == "app2");
+
+        // Navigate to the bottom of SettingsApps -> "Reorder favorites".
+        for (int i = 0; i < 40; ++i) tap(ui, Down, now);
+        assert(ctx.spoken == "Reorder favorites 3 pinned");
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":13") != std::string::npos);
+
+        // Move app0 right twice -> order becomes app1, app2, app0.
+        tap(ui, Right, now);
+        tap(ui, Right, now);
+        auto favs_after = read_prefs(sdir).get("alvidaa_favorites").get<picojson::array>();
+        assert(favs_after.size() == 3);
+        assert(favs_after[0].get<std::string>() == "app1");
+        assert(favs_after[1].get<std::string>() == "app2");
+        assert(favs_after[2].get<std::string>() == "app0");
+
+        // saveView / restoreView collapses SettingsFavoriteOrder cleanly to SettingsApps (page 4).
+        assert(ui.saveView(sfd));
+        tap(ui, Home, now);
+        assert(ui.restoreView(sfd));
+        assert(ui.status().find("\"page\":4") != std::string::npos);
 
         close(afd); close(sfd);
     }
