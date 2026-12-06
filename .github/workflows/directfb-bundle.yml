@@ -1,0 +1,104 @@
+name: directfb-bundle
+
+# Cross-builds a portable ARMv7 DirectFB native launcher release bundle
+# (alvidaa-ui + alvidaa-supervisor + assets) using the clean-room Bootlin
+# ARMv7 runtime — no vendor TV firmware dump or model profile required.
+# Anyone can download the artifact and deploy with:
+#   python3 backends/directfb-launcher/tv-runner/install-standalone.py install \
+#     --bundle alvidaa-directfb-armv7.tar.gz --auto-hook \
+#     --host <tv-ip> --port 8008 --key <key> --known-hosts <kh> --execute
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: directfb-bundle-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-armv7-bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install host cross-build and asset dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            librsvg2-bin \
+            python3-pil \
+            cmake \
+            meson \
+            ninja-build \
+            autoconf \
+            automake \
+            libtool \
+            bison \
+            flex \
+            texinfo \
+            gawk \
+            curl \
+            xz-utils
+
+      - name: Cache Bootlin ARMv7 cross-build runtime
+        uses: actions/cache@v4
+        with:
+          path: firmware/arm-runtime
+          key: arm-runtime-${{ runner.os }}-${{ hashFiles('backends/directfb-launcher/tv-runner/setup-arm-runtime.py') }}
+
+      - name: Setup Bootlin ARMv7 runtime (if not cached)
+        run: |
+          python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
+            --output firmware/arm-runtime
+
+      - name: Cross-build ARMv7 native UI
+        run: |
+          python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
+            --native-ui \
+            --arm-runtime firmware/arm-runtime
+
+      - name: Cross-build ARMv7 supervisor
+        run: |
+          python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
+            --supervisor \
+            --arm-runtime firmware/arm-runtime
+
+      - name: Prepare DirectFB static assets
+        run: |
+          python3 backends/directfb-launcher/tv-runner/prepare-assets.py \
+            --output firmware/directfb-launcher/assets \
+            --no-cjk
+
+      - name: Package portable ARMv7 release bundle
+        run: |
+          python3 backends/directfb-launcher/tv-runner/install-standalone.py package \
+            --output firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz
+          sha256sum firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz \
+            > firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz.sha256
+          cat firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz.sha256
+
+      - name: Verify bundle with install-standalone doctor
+        run: |
+          python3 backends/directfb-launcher/tv-runner/install-standalone.py doctor \
+            --bundle firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz
+
+      - name: Upload ARMv7 bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alvidaa-directfb-armv7
+          path: |
+            firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz
+            firmware/directfb-launcher/alvidaa-directfb-armv7.tar.gz.sha256
+          if-no-files-found: error

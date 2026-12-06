@@ -64,10 +64,10 @@ The guard reads each external input once into a private temporary directory
 (mode 0700), with read-only snapshot files (0400). All metadata inspection and
 receipt hashes use those same snapshots, so replacement of original paths
 cannot mix inspected metadata with uninspected bytes. The library pin is
-checked before using its dynamic symbol table. The trial runner also invokes
-the guard before packaging/target interaction and explicitly matches the
-returned digest to its in-memory payload. Regression tests cover candidate
-and runtime replacement during inspection and the runner's A/B/A race.
+checked before using its dynamic symbol table. `install-standalone.py` verifies
+the `build.json` `cxxAbi` receipt, `GLIBC <= 2.30`, and binary SHA-256 before
+staging. Regression tests cover candidate and runtime replacement during
+inspection and snapshot A/B/A races.
 
 The guard
 checks exact symbol **and** version pairs against externally visible exports,

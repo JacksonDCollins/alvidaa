@@ -34,6 +34,69 @@ int main(){
   device.st_mode=S_IFREG|0660;assert(!graphics_device_matches(i,device));
   device.st_mode=S_IFCHR|0600;assert(!graphics_device_matches(i,device));
  }
+ {
+  // Multi-model graphics node group resolution, probing graphics_nodes in order:
+  // fusion0 (required), fb0 (must be valid if present), mali0, and with extraGraphicsNodes
+  // (MTK9655 only) iommu_mtkd and the fusion shm file.
+  assert(graphics_node_count==5);
+  struct stat fusion={},fb={},mali={},iommu={},shm={},shm_dir={};
+  shm_dir.st_mode=S_IFDIR|0755;shm_dir.st_uid=0;
+  fusion.st_mode=S_IFCHR|0660;fusion.st_uid=0;fusion.st_gid=3010;
+  fb.st_mode=S_IFCHR|0660;fb.st_uid=0;fb.st_gid=3013;
+  mali.st_mode=S_IFCHR|0660;mali.st_uid=0;mali.st_gid=3016;
+  gid_t g[graphics_node_count]={};size_t n=0;
+  // MTK9602 (3010/3013/3016)
+  {const struct stat* nodes[graphics_node_count]={&fusion,&fb,&mali,nullptr,nullptr};
+   assert(resolve_graphics_groups(nodes,false,nullptr,g,n)&&n==3&&g[0]==3010&&g[1]==3013&&g[2]==3016);}
+  iommu.st_mode=S_IFCHR|0660;iommu.st_uid=0;iommu.st_gid=3037;
+  shm.st_mode=S_IFREG|0660;shm.st_uid=0;shm.st_gid=3010;shm.st_nlink=1;
+  // MTK9602 profile (no extraGraphicsNodes): iommu_mtkd and fusion.0 are never granted even
+  // when present and valid, so the groups stay exactly fusion0/fb0/mali0.
+  {const struct stat* nodes[graphics_node_count]={&fusion,&fb,&mali,&iommu,&shm};
+   assert(resolve_graphics_groups(nodes,false,&shm_dir,g,n)&&n==3&&g[0]==3010&&g[1]==3013&&g[2]==3016);}
+  // The base nodes keep their checks as before (a world-writable fb0 is still accepted).
+  fb.st_mode=S_IFCHR|0666;
+  {const struct stat* nodes[graphics_node_count]={&fusion,&fb,&mali,nullptr,nullptr};
+   assert(resolve_graphics_groups(nodes,false,nullptr,g,n)&&n==3);}
+  fb.st_mode=S_IFCHR|0660;
+  // MTK9655 (dfb 3038, no fb0, mali 3040)
+  fusion.st_gid=3038;mali.st_gid=3040;
+  {const struct stat* nodes[graphics_node_count]={&fusion,nullptr,&mali,nullptr,nullptr};
+   assert(resolve_graphics_groups(nodes,true,nullptr,g,n)&&n==2&&g[0]==3038&&g[1]==3040);}
+  // MTK9655 (rtype-cpu): also iommu_mtkd root:iommu 3037 and the fusion shm file root:mi 3010 0660.
+  {const struct stat* nodes[graphics_node_count]={&fusion,nullptr,&mali,&iommu,&shm};
+   assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==4&&g[0]==3038&&g[1]==3040&&g[2]==3037&&g[3]==3010);
+   // A root-owned sticky world-writable directory (like /tmp) is still a trusted parent.
+   shm_dir.st_mode=S_IFDIR|01777;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==4);
+   // Optional nodes that fail validation are skipped, never granted.
+   shm_dir.st_mode=S_IFDIR|0777;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);
+   shm_dir.st_mode=S_IFDIR|0775;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);
+   shm_dir.st_mode=S_IFDIR|0755;shm_dir.st_uid=311;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);
+   shm_dir.st_uid=0;shm_dir.st_mode=S_IFLNK|0777;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);
+   shm_dir.st_mode=S_IFDIR|0755;assert(resolve_graphics_groups(nodes,true,nullptr,g,n)&&n==3);
+   shm.st_nlink=2;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);shm.st_nlink=1;
+   shm.st_uid=311;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);shm.st_uid=0;
+   shm.st_mode=S_IFREG|0666;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);shm.st_mode=S_IFREG|0660;
+   shm.st_mode=S_IFCHR|0660;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);shm.st_mode=S_IFREG|0660;
+   iommu.st_mode=S_IFREG|0660;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);iommu.st_mode=S_IFCHR|0660;
+   iommu.st_mode=S_IFCHR|0666;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);iommu.st_mode=S_IFCHR|0660;
+   shm.st_gid=3120;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);shm.st_gid=3010;
+   iommu.st_gid=3120;assert(resolve_graphics_groups(nodes,true,&shm_dir,g,n)&&n==3);iommu.st_gid=3037;}
+  // Deduplicates shared dfb group between fusion0 and fb0
+  fb.st_gid=3038;
+  {const struct stat* nodes[graphics_node_count]={&fusion,&fb,&mali,nullptr,nullptr};
+   assert(resolve_graphics_groups(nodes,false,nullptr,g,n)&&n==2&&g[0]==3038&&g[1]==3040);}
+  // Rejects low GID, wrong UID, missing fusion0, or invalid fb0
+  fusion.st_gid=5;
+  {const struct stat* nodes[graphics_node_count]={&fusion,nullptr,nullptr,nullptr,nullptr};assert(!resolve_graphics_groups(nodes,false,nullptr,g,n));}
+  fusion.st_gid=3038;fb.st_uid=311;
+  {const struct stat* nodes[graphics_node_count]={&fusion,&fb,nullptr,nullptr,nullptr};assert(!resolve_graphics_groups(nodes,false,nullptr,g,n));}
+  {const struct stat* nodes[graphics_node_count]={nullptr,nullptr,&mali,&iommu,&shm};assert(!resolve_graphics_groups(nodes,true,&shm_dir,g,n));}
+  // Allowlisted process name
+  assert(!strcmp(resolve_process_name(nullptr),"hisenseUI"));
+  assert(!strcmp(resolve_process_name("SystemUI"),"SystemUI"));
+  assert(!strcmp(resolve_process_name("evil"),"hisenseUI"));
+ }
  int output=open("/dev/null",O_WRONLY);assert(output>=0);assert(dup2(output,3)==3);if(output!=3)close(output);
  {
   TrialApplication app;
@@ -115,6 +178,69 @@ int main(){
    e.type=DIET_KEYRELEASE;assert(app.input(&e)==0);assert(app.onKeyEvent(&e)==-1);
   }
   enum launcher_key key;int down;assert(!app.next(&key,&down));app.released();navigation_only=false;
+ }
+ {
+  // APM arrows (profile apmArrowKeys, MTK9655): refused by default, admitted when enabled.
+  TrialApplication app;assert(app.accept_launcher_focus(0));assert(app.begin());
+  DFBInputEvent e={DIET_KEYPRESS,DIKS_CURSOR_DOWN};assert(!apm_arrow_keys);assert(app.onKeyEvent(&e)==-1);
+  apm_arrow_keys=true;assert(app.onKeyEvent(&e)==0);
+  enum launcher_key key;int down;assert(app.next(&key,&down)==1&&key==LAUNCH_DOWN&&down==1);
+  e.type=DIET_KEYRELEASE;assert(app.onKeyEvent(&e)==0);assert(app.next(&key,&down)==1&&key==LAUNCH_DOWN&&down==0);
+  apm_arrow_keys=false;app.released();
+ }
+ {
+  // Idle app statuses: stopped/failed always; resident states only when the profile lists them.
+  assert(idle_app_status("browser","stopped")&&idle_app_status("AirPlayBridge","failed"));
+  assert(!idle_app_status("browser","background")&&!idle_app_status("AirPlayBridge","paused"));
+  resident_idle_status="browser:background,AirPlayBridge:paused";
+  assert(idle_app_status("browser","background")&&idle_app_status("AirPlayBridge","paused"));
+  assert(!idle_app_status("browser","paused")&&!idle_app_status("AirPlayBridge","background"));
+  assert(!idle_app_status("browser","started")&&!idle_app_status("browser","back"));
+  resident_idle_status.clear();
+ }
+ {
+  // STR standby/resume (matching stock hisenseUI): keep DirectFB open across STR,
+  // send APP_STATUS_FINISH_SUSPEND (8) on reason 2, reacquire focus + redraw on wake,
+  // while keeping non-STR focus loss and onReleaseResource tearing down graphics.
+  struct StatusCapture { std::string app; int status=0; int calls=0; } cap;
+  auto capture_status=[](void* ctx,const std::string& a,int st)->int{
+   auto* c=static_cast<StatusCapture*>(ctx);c->app=a;c->status=st;++c->calls;return 0;
+  };
+  TrialApplication app;app.set_apm_status_client(&cap,capture_status);
+  assert(app.accept_launcher_focus(0));assert(app.begin());
+  // Non-STR reason (1) does not send FINISH_SUSPEND or cancel graphics.
+  assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(1))==0);
+  assert(cap.calls==0&&!app.cancelled()&&app.focused());
+  // Deep STR (reason 2): suspending -> lost focus -> suspend -> resume -> resuming.
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(!app.cancelled()&&app.focused());
+  assert(app.onLostFocus()==0&&!app.cancelled()&&app.focused());
+  assert(app.onSuspend("","")==0&&!app.cancelled()&&app.focused());
+  assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(cap.calls==1&&cap.app=="launcher"&&cap.status==8&&!app.cancelled()&&app.focused());
+  assert(app.onSTRResume("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
+  assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(!app.take_str_reacquire_focus()&&app.take_str_redraw()&&!app.take_str_redraw());
+  assert(!app.cancelled()&&app.focused());
+  // Short standby (IdleState -> WorkingState): onSTRSuspending -> onSTRResuming without onSTRResume.
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  assert(app.onLostFocus()==0&&!app.cancelled()&&app.focused());
+  assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
+  assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
+  assert(app.take_str_redraw()&&!app.take_str_redraw());
+  // Immediately after short standby wake, ordinary onLostFocus must tear down graphics again.
+  auto lost_worker=[](void* p)->void*{auto* r=static_cast<Release*>(p);r->result=r->app->onLostFocus();r->done=true;return nullptr;};
+  Release lost;lost.app=&app;pthread_t thread;assert(!pthread_create(&thread,nullptr,lost_worker,&lost));
+  while(!app.cancelled())usleep(1000);
+  app.released();assert(!pthread_join(thread,nullptr));assert(lost.result==0);
+  // Even during STR, explicit onReleaseResource still forces graphics teardown.
+  assert(app.resume_owned()&&app.accept_launcher_focus(0)&&app.begin());
+  assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
+  Release release;release.app=&app;assert(!pthread_create(&thread,nullptr,release_worker,&release));
+  while(!app.cancelled())usleep(1000);
+  app.released();assert(!pthread_join(thread,nullptr));assert(release.result==0);
  }
  stopping=0;{TrialApplication app;stop_signal(SIGTERM);assert(app.cancelled());assert(!app.begin());}stopping=0;
 }

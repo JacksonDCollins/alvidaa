@@ -3,13 +3,42 @@
 #include <string>
 #include <vector>
 namespace native_settings {
-struct InputSource {std::string id,label;};
-struct BluetoothDevice {std::string address,label;int profile=0,state=0;};
+struct InputSource {std::string id,label;bool operator==(const InputSource& b)const{return id==b.id&&label==b.label;}};
+struct BluetoothDevice {std::string address,label;int profile=0,state=0;bool operator==(const BluetoothDevice& b)const{return address==b.address&&label==b.label&&profile==b.profile&&state==b.state;}};
 enum class BroadcastStandard { Unknown, DVB, ATSC, ISDB };
 enum class ChannelAttribute { Lock, Skip, Favourite };
-struct BroadcastChannel {std::string uid,label;BroadcastStandard standard=BroadcastStandard::Unknown;bool locked=false,skipped=false,favourite=false;};
-struct TuningChannel {std::string id,label;};
-enum class TunerProfile { Unqualified, AustralianDvbt };
+struct BroadcastChannel {
+ std::string uid,label;BroadcastStandard standard=BroadcastStandard::Unknown;bool locked=false,skipped=false,favourite=false;
+ bool operator==(const BroadcastChannel& b)const{return uid==b.uid&&label==b.label&&standard==b.standard&&locked==b.locked&&skipped==b.skipped&&favourite==b.favourite;}
+};
+struct TuningChannel {std::string id,label;bool operator==(const TuningChannel& b)const{return id==b.id&&label==b.label;}};
+enum class TunerProfile { Unqualified, AustralianDvbt, DvbTerrestrial, DvbCable, DvbSatellite, AtscAntenna, AtscCable, IsdbTerrestrial };
+inline const char* tunerProfileName(TunerProfile p){
+ switch(p){
+ case TunerProfile::AustralianDvbt:return "Australian DVB-T";
+ case TunerProfile::DvbTerrestrial:return "DVB-T (Terrestrial)";
+ case TunerProfile::DvbCable:return "DVB-C (Cable)";
+ case TunerProfile::DvbSatellite:return "DVB-S (Satellite)";
+ case TunerProfile::AtscAntenna:return "ATSC (Antenna)";
+ case TunerProfile::AtscCable:return "ATSC (Cable)";
+ case TunerProfile::IsdbTerrestrial:return "ISDB-T (Terrestrial)";
+ default:return "Not qualified";
+ }
+}
+inline int tunerProfileSource(TunerProfile p){
+ switch(p){
+ case TunerProfile::AustralianDvbt:case TunerProfile::DvbTerrestrial:return 11;
+ case TunerProfile::DvbCable:return 12;
+ case TunerProfile::DvbSatellite:return 13;
+ case TunerProfile::AtscAntenna:return 15;
+ case TunerProfile::AtscCable:return 16;
+ case TunerProfile::IsdbTerrestrial:return 19;
+ default:return 0;
+ }
+}
+inline bool tunerProfileIsDvb(TunerProfile p){
+ return p==TunerProfile::AustralianDvbt||p==TunerProfile::DvbTerrestrial||p==TunerProfile::DvbCable||p==TunerProfile::DvbSatellite;
+}
 inline const char* wirelessSecurityName(int type){
  switch(type){case 0:return "Open";case 1:case 4:return "WEP (legacy)";case 2:case 5:return "WPA personal";case 3:case 6:return "WPA2 personal";case 8:return "WPA/WPA2 personal";case 9:return "WPA3 personal";case 10:return "WPA-SHA256";case 13:return "WPA3/H2E";default:return "Unsupported";}
 }

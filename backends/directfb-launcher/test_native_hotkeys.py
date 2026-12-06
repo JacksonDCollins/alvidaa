@@ -195,6 +195,70 @@ int main() {
         app.released();
         navigation_only = false;
     }
+
+    // 4. Direct in-app hotkey switching (app_overlay_key).
+    {
+        TrialApplication app;
+        int fds[2];
+        assert(pipe(fds) == 0);
+        assert(dup2(fds[1], 8) == 8);
+        close(fds[1]);
+        capture_routes = true;
+        {
+            std::lock_guard<std::mutex> l(app_hotkey_mutex);
+            app_hotkey_selection = "3";  // YouTube currently running
+        }
+        app_hotkey_generation = 7;
+        app_wake_symbol = 0;
+        app_pending_hotkey = 0;
+        app_hotkey_armed = true;
+
+        // Same-app hotkey (YouTube 0xF082) is ignored, not intercepted.
+        DFBInputEvent yt_down(DIET_KEYPRESS, 0xF082, 761);
+        DFBInputEvent yt_up(DIET_KEYRELEASE, 0xF082, 761);
+        assert(app.onKeyEvent(&yt_down) == -1);
+        assert(app.onKeyEvent(&yt_up) == -1);
+        assert(app_pending_hotkey.load() == 0);
+
+        // Volume keys are not in-app switches.
+        DFBInputEvent vol_down(DIET_KEYPRESS, 0xF04C, 761);
+        assert(app.onKeyEvent(&vol_down) == -1);
+
+        // MTK9602 press + repeat + release for Netflix (0xF081, id "1") triggers switch.
+        DFBInputEvent nf_down(DIET_KEYPRESS, 0xF081, 761);
+        DFBInputEvent nf_rep(DIET_KEYPRESS, 0xF081, 761 | native_hotkeys::kRepeatFlag);
+        DFBInputEvent nf_up(DIET_KEYRELEASE, 0xF081, 761);
+        assert(app.onKeyEvent(&nf_down) == 0);
+        assert(app.onKeyEvent(&nf_rep) == 0);
+        assert(app_pending_hotkey.load() == 0);
+        assert(app.onKeyEvent(&nf_up) == 0);
+        assert(app_pending_hotkey.load() == 0xF081);
+
+        // MTK9655 double-press without release for Settings (0xF012) also triggers switch.
+        app_pending_hotkey = 0;
+        DFBInputEvent set_down(DIET_KEYPRESS, 0xF012, 249);
+        assert(app.onKeyEvent(&set_down) == 0);
+        assert(app_pending_hotkey.load() == 0);
+        assert(app.onKeyEvent(&set_down) == 0);
+        assert(app_pending_hotkey.load() == 0xF012);
+
+        // Home clears pending hotkey and returns -1 so broker still sees the Home key.
+        DFBInputEvent home_down(DIET_KEYPRESS, DIKS_HOME, 761);
+        assert(app.onKeyEvent(&home_down) == -1);
+        assert(app_pending_hotkey.load() == 0 && app_wake_symbol.load() == 0);
+
+        app_hotkey_armed = false;
+        capture_routes = false;
+        close(8);
+        char buf[4096] = {};
+        ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+        close(fds[0]);
+        assert(n > 0);
+        // Generation "7" is hex "37", Netflix app_id "1" is hex "31".
+        assert(strstr(buf, "\"callback\":\"app-switch\"") != nullptr);
+        assert(strstr(buf, "\"a\":\"37\"") != nullptr);
+        assert(strstr(buf, "\"b\":\"31\"") != nullptr);
+    }
     return 0;
 }
 '''
@@ -363,9 +427,12 @@ int main(int argc, char** argv) {
     assert(shell.status().find("\"page\":0") != std::string::npos);
 
     assert(shell.hotkey(int(native_hotkeys::Kind::Mute), nullptr, "Mute", 320));
-    assert(shell.tick(330, 1700000000000LL));
+    // Consecutive VolumeUp settles the already-completed Mute step before stepping Volume.
+    assert(shell.hotkey(int(native_hotkeys::Kind::VolumeUp), nullptr, "Volume +", 325));
     assert(adapter.mute == 1);
-    assert(shell.status().find("\"toast\":\"Mute On\"") != std::string::npos);
+    assert(shell.tick(330, 1700000000000LL));
+    assert(adapter.volume == 17);
+    assert(shell.status().find("\"toast\":\"Volume 17\"") != std::string::npos);
 
     // Volume at 0 with VolumeDown reports boundary without submitting.
     adapter.volume = 0;
