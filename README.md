@@ -67,6 +67,22 @@ is a cleaner, calmer screen for the family.
 the TV into a standalone appliance but requires the model-specific root chain —
 most people never need it. Details: [the two lanes](docs/launcher/LANES.md).
 
+```
+LANE 1 — external server (no root)          the box stays up for you
+
+┌─────────────┐   WebSocket    ┌──────────────────┐  MQTT/TLS 36669  ┌─────────┐
+│ TV browser  │ ◄────────────► │ server (Pi / PC) │ ◄──────────────► │ VIDAA   │
+│ canvas page │   JSON pushes  │ config + watcher │  RemoteNow ctrl  │ TV      │
+└─────────────┘                └──────────────────┘                  └─────────┘
+
+LANE 2 — native on-TV (rooted)              no external box; the TV serves itself
+
+┌─────────────┐   WebSocket    ┌──────────────────┐   loopback MQTT  ┌─────────┐
+│ TV browser  │ ◄────────────► │ on-TV bridge     │ ◄──────────────► │ same    │
+│ canvas page │   JSON pushes  │ 127.0.0.1:8770   │  127.0.0.1:36669 │ TV      │
+└─────────────┘                └──────────────────┘                  └─────────┘
+```
+
 ## Quickstart — Lane 1
 
 You need the VIDAA client certificate (extracted from the official app), then
@@ -211,7 +227,14 @@ Device keys and tokens live in `server/keys/` (gitignored) — never commit them
 Both JSON files in `docs/research/` are the source of truth; the tables are
 generated. Edit the JSON, never the tables.
 
-## Credits
+## Credits & safety
+
+**Safety.** Everything here runs on a TV **you own**, on your LAN, with no DRM
+circumvention. No system partitions are written and verified boot stays green.
+Changes are designed to be reversible — but a *complete* teardown of the rooted
+Lane 2 has not been verified end to end: it also means restoring any edited UI
+files and removing the boot hook and its tooling. Device certificates and tokens
+live in `server/keys/` (gitignored) — never commit them.
 
 Built on the shoulders of
 [Bananamafia's hisensehax](https://bananamafia.dev/post/hisensehax/),
