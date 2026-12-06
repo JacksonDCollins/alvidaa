@@ -1316,6 +1316,7 @@ int run_supervisor(const CliOptions& opt) {
             ui_trail.push_back(entry);
         };
 
+        uint64_t next_competing_check_ms = 0;
         while (!child_exited) {
             if (g_stop_signal != 0) {
                 emit_stage("stop-signal", std::to_string(static_cast<int>(g_stop_signal)));
@@ -1386,10 +1387,13 @@ int run_supervisor(const CliOptions& opt) {
                 failure_reason = "broker-failed";
                 break;
             }
-            if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
-                is_failure = true;
-                failure_reason = "competing-stock-gui";
-                break;
+            if (now >= next_competing_check_ms) {
+                next_competing_check_ms = now + 1000;
+                if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
+                    is_failure = true;
+                    failure_reason = "competing-stock-gui";
+                    break;
+                }
             }
 
             if (ready && now >= next_heartbeat_ms) {

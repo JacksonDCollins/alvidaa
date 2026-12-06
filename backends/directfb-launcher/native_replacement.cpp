@@ -1275,6 +1275,12 @@ static void native_dispatch_one_hotkey(int symbol) {
         alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
         native_gesture=0;
     }else if(hk.kind==native_hotkeys::Kind::VolumeUp||hk.kind==native_hotkeys::Kind::VolumeDown||hk.kind==native_hotkeys::Kind::Mute){
+        if(native_settings_adapter){
+            native_settings_ownership();
+            const auto contract=hk.kind==native_hotkeys::Kind::Mute?native_settings::Contract::Mute:native_settings::Contract::Volume;
+            native_settings_adapter->waitFresh(contract,300);
+            native_settings_ownership();
+        }
         native_hotkey_volume=true;
         alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
         native_hotkey_volume=false;

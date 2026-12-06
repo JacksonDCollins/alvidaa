@@ -654,6 +654,25 @@ class InstallStandaloneTests(unittest.TestCase):
         in_place = mod.load_model_profile(HERE / 'models.json', 'mtk9602-hisenseui')
         mod.require_reboot_consent('/var/local/alvidaa/directfb', backend, in_place, False, 'disable')
 
+    def test_verify_build_candidate_rejects_bad_manifest(self) -> None:
+        self.assertEqual(
+            self.mod.verify_build_candidate(self.sup_dir, 'alvidaa-supervisor', 'alvidaa-supervisor')['binary'],
+            self.sup_dir / 'alvidaa-supervisor',
+        )
+        manifest_path = self.sup_dir / 'build.json'
+        good = json.loads(manifest_path.read_text(encoding='utf-8'))
+        cases = [
+            ('cxxAbi', {**good, 'cxxAbi': {'status': 'incompatible'}}, 'compatible cxxAbi'),
+            ('role', {**good, 'role': 'wrong-role'}, 'expected'),
+            ('sha256', {**good, 'sha256': '0' * 64}, 'SHA-256 mismatch'),
+            ('glibc', {**good, 'glibcVersions': ['GLIBC_2.31']}, 'GLIBC_2.30'),
+        ]
+        for label, bad_manifest, pattern in cases:
+            with self.subTest(case=label):
+                manifest_path.write_text(json.dumps(bad_manifest), encoding='utf-8')
+                with self.assertRaisesRegex(SystemExit, pattern):
+                    self.mod.verify_build_candidate(self.sup_dir, 'alvidaa-supervisor', 'alvidaa-supervisor')
+
 
 class SshStagingTests(unittest.TestCase):
     """Run the emitted shell locally with only the named TV commands available."""

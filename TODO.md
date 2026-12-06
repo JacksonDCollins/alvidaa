@@ -97,33 +97,27 @@ without a device observation stays labelled as a claim.
       server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
       aggregates MQTT/pairing/hook state so the app still renders when the
       bridge is down. No key material, and remember the Pi port is LAN-reachable.
-- [ ] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
-      Remote hotkeys (`native_hotkeys.hpp`, `Shell::hotkey`, `source_overlay_key`,
-      `CECVolKey` toast) are implemented, host-tested (`test_native_hotkeys.py`),
-      and cross-compiled based on the live 55A7KAU capture
-      (`fmtv-20261202T100325Z`; see
-      [finding 148](docs/models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)).
-      Still needs one short interactive TV run to confirm end-to-end: Source
-      cycling, Settings toggle, installed app button launch/return, uninstalled
-      app toast, `CECVolKey` toast with soundbar (and TV-speaker Volume/Mute),
-      and hotkey wake from an unplugged HDMI input.
-- [ ] **DirectFB launcher: live 55A7KAU verification of Group 3 C++ supervisor and boot-time install.**
-      The standalone C++11 root supervisor (`backends/directfb-launcher/supervisor/`,
-      245,708 B ARMv7 binary, ABI-verified against pinned TV `libstdc++.so.6`)
-      and reversible installer (`tv-runner/install-standalone.py`,
-      `alvidaa-directfb-boot.sh`, `alvidaa-directfb-hook.sh`) are implemented
-      and offline-tested (`test_supervisor_broker.py`,
-      `test_supervisor_lifecycle.py`, `test_install_standalone.py`; see
-      [finding 149](docs/models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)).
-      When ready to test on 55A7KAU (in order):
-      1. Run `alvidaa-supervisor --self-check` and `--status` read-only on TV.
-      2. Run one ephemeral `/dev/shm` session with `alvidaa-supervisor --run`
-         (zero persistent changes) and verify UI startup, catalog, app
-         launch/return, clean stop-file restore, and a forced fallback drill
-         back to stock `hisenseUI`.
-      3. Check `/var/local` free space (`totalBytes + 32 MiB` reserve), test
-         `install-standalone.py install --no-enable` -> `status` -> `uninstall`
-         rollback before enabling boot-time startup or cold-boot testing.
+- [x] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
+      Verified end-to-end on 55A7KAU (`V0000.09.09O.P1015`): Source cycling,
+      Settings toggle, installed app launch/return (`YouTube`), uninstalled app
+      toast (`Kidoodle`), TV-speaker Volume/Mute (with bounded `waitFresh`
+      cache warming), and hotkey wake from an unplugged HDMI input. See
+      [finding 148](docs/models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)
+      and [finding 151](docs/models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md).
+- [x] **DirectFB launcher: live 55A7KAU verification of Group 3 C++ supervisor and boot-time install.**
+      Verified RAM trial rollback and watchdog recovery, enabled/disabled cold
+      boots, app launch/return from automatic startup, and preference-preserving
+      uninstall. Short standby preserved the Apps grid and UI process; YouTube
+      launched and returned on physical Home after wake. See
+      [finding 151](docs/models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md).
+- [x] **DirectFB launcher: verify deep standby on 55A7KAU.**
+      Verified end-to-end on 55A7KAU (`V0000.09.09O.P1015`): 300 s fake-standby
+      timer → `onSTRSuspend` (`APP_STATUS_FINISH_SUSPEND` ack in 4.7 ms) →
+      `PM: suspend entry (deep)` → WoWLAN wake (`PM: suspend exit` →
+      `onSTRResume` → `onSTRResuming`). `alvidaa-ui` survived in-process on the
+      same PID with byte-identical pre/post-wake UI state, followed by live
+      post-wake navigation and a YouTube launch/return round trip. See
+      [finding 151](docs/models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md).
 - [ ] **DirectFB launcher (Lane 4) graduation & Lane 3 parity items.**
       Tracked in [DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md)
       and [FUTURE-WANTS.md](backends/directfb-launcher/FUTURE-WANTS.md) before
@@ -142,10 +136,9 @@ without a device observation stays labelled as a claim.
         AudioOutput hardware gates, InputLocks, Wi-Fi/Ethernet, Bluetooth,
         ResetPicture/ResetSound, and Australian DVB-T tuning (verified via unit
         tests, ARMv7 build, and read-only live 55A7KAU RPC probe).
-      - [ ] Live 55A7KAU in-person verification of mutating native settings writes
-        (Wi-Fi connect, Ethernet switch, Bluetooth pairing, picture/sound resets,
-        DVB-T tuning) and physical-remote Home-key return from the stock Settings
-        escape hatch.
+      - [ ] Live 55A7KAU in-person verification of destructive mutating native
+        settings writes (Wi-Fi connect, Ethernet switch, Bluetooth pairing,
+        picture/sound resets, DVB-T tuning).
       - [ ] Remaining non-everyday native TV settings (covered by the stock Settings
         escape hatch in the meantime):
         - Channel list / favourites editing (`ChannelEdit` / `ChannelAttributeSet`):
@@ -169,8 +162,8 @@ without a device observation stays labelled as a claim.
         settings capability probing on hardware.
       - [x] Backport Lane 4's in-UI App Groups editor (`alvidaa_groups` CRUD) into
         Lane 3 (`tools/launcher-host/native-alvidaa.js` + `native-alvidaa.test.cjs`).
-      - [ ] Retire legacy on-TV Node (`phoenix`) supervisor scripts once Group 3
-        (`alvidaa-supervisor`) is live-verified on 55A7KAU.
+      - [x] Retire the legacy on-TV Node (`phoenix`) supervisor and scripted
+        TV trial runners; use `install-standalone.py trial` instead.
 
 ## Next — from the Android TV launchers
 

@@ -160,9 +160,9 @@ public:
   }
   if(!scalarDomain(d->id,s,value)){notice_=std::string(d->label)+" cannot be changed now";return false;}
   if(value==s.value)return false;
-  clearSecrets();changePinFlow_=false;selected_=d->id;snapshot_=s;candidate_=value;direct_=true;directKeepScreen_=false;stepDone_=false;
-  submit();if(pending_)return true;
-  direct_=false;notice_=std::string(d->label)+" change was not accepted; value unchanged";screen_=Screen::Items;return false;
+  clearSecrets();changePinFlow_=false;selected_=d->id;snapshot_=s;candidate_=value;direct_=true;directKeepScreen_=true;directReturn_=Screen::Items;stepDone_=false;
+  submit();if(pending_){screen_=Screen::Items;return true;}
+  direct_=false;directKeepScreen_=false;notice_=std::string(d->label)+" change was not accepted; value unchanged";screen_=Screen::Items;return false;
  }
  // Direct remote Volume/Mute hotkey step without navigating into TV settings.
  bool stepContract(Contract id,int direction){
@@ -243,7 +243,8 @@ public:
   now_=now;
   if(!pending_){
    if(screen_==Screen::Items&&syncItems())return true;
-   if(screen_==Screen::Scalar||screen_==Screen::Confirm){Snapshot probe;read(selected_,probe);}
+   if(screen_==Screen::Scalar||screen_==Screen::Confirm||screen_==Screen::NetworkForm||screen_==Screen::TuneForm){Snapshot probe;read(selected_,probe);}
+   else if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions){Snapshot probe;read(management_,probe);}
    return false;
   }
   const std::string previous=message_;Completion result;

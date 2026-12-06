@@ -3,13 +3,11 @@
 import hashlib
 import os
 import resource
-import runpy
 import signal
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest.mock import patch
 
 import check_cxx_abi as abi
@@ -45,39 +43,6 @@ class CxxAbiGuardTests(unittest.TestCase):
             '-L' + str(self.directory), '-l:libstdc++.so.6', '-o', candidate)
         return candidate
 
-    def trial_gate(self, candidate):
-        # Execute the actual runner's byte-loading/ABI gate, ending before its
-        # first packaging block. Never execute the trial or any vendor binary.
-        root = HERE.parents[2]
-        runner = root / 'backends/directfb-launcher/tv-runner/run-fmtv.py'
-        source = runner.read_text()
-        start = source.index("binary = (candidate / 'native-replacement-fmtv').read_bytes()")
-        end = source.index('with tempfile.TemporaryDirectory(', start)
-        payload = candidate.read_bytes()
-        (self.directory / 'native-replacement-fmtv').write_bytes(payload)
-        namespace: dict[str, Any] = {
-            'candidate': self.directory, 'ROOT': root, 'hashlib': hashlib,
-            'runpy': runpy, 'receipt': {'sha256': hashlib.sha256(payload).hexdigest()},
-        }
-        exec(compile(source[start:end], str(runner), 'exec'), namespace)
-        return namespace
-
-    def test_trial_rejects_incompatible_artifact_before_packaging(self):
-        with self.assertRaisesRegex(ValueError, '__cxa_call_terminate@CXXABI_1.3.15'):
-            self.trial_gate(self.candidate('__cxa_call_terminate', 'CXXABI_1.3.15'))
-
-    def test_trial_accepts_compatible_artifact(self):
-        namespace = self.trial_gate(self.candidate('__cxa_begin_catch', 'CXXABI_1.3'))
-        self.assertEqual(namespace['abi_receipt']['status'], 'compatible')
-
-    def test_trial_binds_abi_check_to_packaged_bytes(self):
-        candidate = self.candidate('__cxa_begin_catch', 'CXXABI_1.3')
-        with (
-            patch.object(runpy, 'run_path', return_value={'check_abi': lambda _: {'candidateSha256': '0' * 64}}),
-            self.assertRaisesRegex(ValueError, 'differs from trial payload'),
-        ):
-            self.trial_gate(candidate)
-
     def test_candidate_replacement_during_inspection(self):
         candidate = self.candidate('__cxa_begin_catch', 'CXXABI_1.3')
         digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -102,24 +67,20 @@ class CxxAbiGuardTests(unittest.TestCase):
             result = check_abi(candidate, library=library)
         self.assertEqual(result['librarySha256'], TV_SHA256)
 
-    def test_trial_rejects_unparsed_payload_race(self):
+    def test_checker_rejects_unparsed_payload_race(self):
         candidate = self.candidate('__cxa_begin_catch', 'CXXABI_1.3')
-        read_bytes, write_bytes = Path.read_bytes, Path.write_bytes
-        compatible = candidate.read_bytes()
-        def write_fixture(path, data):
-            return write_bytes(path, compatible if path.name == 'native-replacement-fmtv' else data)
-        # Model A/B/A: source byte reads return A, pathname readelf sees B.
-        # The fixed checker must instead parse a private snapshot of A.
+        read_bytes = Path.read_bytes
+        # Model A/B/A: read_bytes returns A, pathname readelf would see B.
+        # The checker must instead parse a private snapshot of A.
         def changing(path):
-            if path == candidate or path.name == 'native-replacement-fmtv':
+            if path == candidate:
                 return b'not ELF: unparsed payload'
             return read_bytes(path)
         with (
             patch.object(Path, 'read_bytes', changing),
-            patch.object(Path, 'write_bytes', write_fixture),
             self.assertRaises(subprocess.CalledProcessError),
         ):
-            self.trial_gate(candidate)
+            check_abi(candidate)
 
     def test_pinned_library_identity(self):
         self.assertEqual(hashlib.sha256(TV_LIBRARY.read_bytes()).hexdigest(), TV_SHA256)

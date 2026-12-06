@@ -280,24 +280,6 @@ inline ProcIdentity read_proc_identity(const std::string& proc_root, pid_t pid) 
     return id;
 }
 
-inline std::vector<ProcIdentity> scan_processes_by_exe(const std::string& proc_root,
-                                                       const std::string& target_exe) {
-    std::vector<ProcIdentity> out;
-    DIR* dir = opendir(proc_root.c_str());
-    if (!dir) return out;
-    struct dirent* ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
-        std::string name(ent->d_name);
-        if (!is_decimal_digits(name, 1, 10, false)) continue;
-        uint64_t p = 0;
-        if (!parse_u64_strict(name, p) || p == 0) continue;
-        ProcIdentity id = read_proc_identity(proc_root, static_cast<pid_t>(p));
-        if (id.valid && id.exe == target_exe) out.push_back(id);
-    }
-    closedir(dir);
-    return out;
-}
-
 inline std::vector<ProcIdentity> scan_processes_by_exes(const std::string& proc_root,
                                                         const std::vector<std::string>& target_exes) {
     std::vector<ProcIdentity> out;
@@ -310,6 +292,17 @@ inline std::vector<ProcIdentity> scan_processes_by_exes(const std::string& proc_
         if (!is_decimal_digits(name, 1, 10, false)) continue;
         uint64_t p = 0;
         if (!parse_u64_strict(name, p) || p == 0) continue;
+        // Pre-filter on /exe symlink before opening /stat and /status for every PID.
+        std::string exe;
+        if (!read_symlink_path(proc_root + "/" + name + "/exe", exe)) continue;
+        bool matched = false;
+        for (size_t i = 0; i < target_exes.size(); ++i) {
+            if (exe == target_exes[i]) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
         ProcIdentity id = read_proc_identity(proc_root, static_cast<pid_t>(p));
         if (!id.valid) continue;
         for (size_t i = 0; i < target_exes.size(); ++i) {
@@ -321,6 +314,11 @@ inline std::vector<ProcIdentity> scan_processes_by_exes(const std::string& proc_
     }
     closedir(dir);
     return out;
+}
+
+inline std::vector<ProcIdentity> scan_processes_by_exe(const std::string& proc_root,
+                                                       const std::string& target_exe) {
+    return scan_processes_by_exes(proc_root, std::vector<std::string>(1, target_exe));
 }
 
 inline bool owned_kill(const std::string& proc_root, const ProcIdentity& expected, int sig) {

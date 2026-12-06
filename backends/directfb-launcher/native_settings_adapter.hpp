@@ -33,9 +33,9 @@ inline uint64_t settingsMonotonicMs(){return uint64_t(std::chrono::duration_cast
 // PIN/prohibited contracts remain strictly refused; admitted workflows
 // require explicit parent qualification flags.
 template<class Transport> class NativeSettingsAdapter {
-    struct Cache {Snapshot snapshot;uint64_t epoch=0;unsigned source=0;bool policy=false,wanted=false;};
+    struct Cache {Snapshot snapshot;uint64_t epoch=0,refreshSeq=0;unsigned source=0;bool policy=false,wanted=false;};
     Transport& rpc_;const RpcQualification qualification_;
-    std::mutex mutex_;std::condition_variable wake_;std::thread worker_;
+    std::mutex mutex_;std::condition_variable wake_,readDone_;std::thread worker_;
     std::array<Cache,unsigned(Contract::Count)> cache_;
     bool stop_=false,ready_=false,owned_=false,pending_=false,cancel_=false,mutated_=false,inFlight_=false,rollbackSent_=false,terminal_=false;
     uint64_t epoch_=0,lease_=0,revision_=0,lastGeneration_=0,lastSequence_=0,operationEpoch_=0,capabilityExpires_=0,readbackDeadline_=0,sweepEpoch_=0;
@@ -86,7 +86,8 @@ template<class Transport> class NativeSettingsAdapter {
         const bool available=rpc_.read(id,value),allowed=available&&rpc_.policy(),sourceOk=rpc_.ownership(source);
         const bool sup=available?true:(sourceOk?rpc_.supported(id):true);
         std::lock_guard<std::mutex> l(mutex_);Cache& c=cache_[unsigned(id)];
-        if(!sourceOk||!owned_||epoch!=epoch_||lease_<=settingsMonotonicMs()){c.snapshot=Snapshot();return;}
+        auto done=[&]{++c.refreshSeq;readDone_.notify_all();};
+        if(!sourceOk||!owned_||epoch!=epoch_||lease_<=settingsMonotonicMs()){c.snapshot=Snapshot();done();return;}
         if(!available){
             c.snapshot=Snapshot();
             if(!sup){
@@ -94,25 +95,34 @@ template<class Transport> class NativeSettingsAdapter {
                 c.snapshot.expires=settingsMonotonicMs()+10000;
                 c.epoch=epoch;c.source=source;c.policy=allowed;
             }
-            return;
+            done();return;
         }
-        if(id==Contract::BluetoothSelect&&pending_&&!terminal_&&request_.id==Contract::BluetoothSelect&&pairChallenge_&&!pairCode_.empty()){
-            value.challenge=pairChallenge_;value.challengeGeneration=request_.generation;value.challengeSequence=request_.sequence;value.pairingCode=pairCode_;
+        auto store=[&](Contract slot,Snapshot snap){
+            Cache& dst=cache_[unsigned(slot)];
+            if(slot==Contract::BluetoothSelect&&pending_&&!terminal_&&request_.id==Contract::BluetoothSelect&&pairChallenge_&&!pairCode_.empty()){
+                snap.challenge=pairChallenge_;snap.challengeGeneration=request_.generation;snap.challengeSequence=request_.sequence;snap.pairingCode=pairCode_;
+            }
+            const bool same=dst.snapshot.available&&dst.epoch==epoch&&dst.source==source&&dst.policy==allowed&&
+                dst.snapshot.value==snap.value&&dst.snapshot.minimum==snap.minimum&&dst.snapshot.maximum==snap.maximum&&
+                dst.snapshot.choices==snap.choices&&dst.snapshot.display==snap.display&&
+                dst.snapshot.inputSources==snap.inputSources&&dst.snapshot.lockedSources==snap.lockedSources&&
+                dst.snapshot.bluetoothDevices==snap.bluetoothDevices&&dst.snapshot.securityModes==snap.securityModes&&
+                dst.snapshot.tunerProfile==snap.tunerProfile&&dst.snapshot.country==snap.country&&
+                dst.snapshot.tunerSource==snap.tunerSource&&dst.snapshot.tuningChannels==snap.tuningChannels&&
+                dst.snapshot.challenge==snap.challenge&&dst.snapshot.pairingCode==snap.pairingCode;
+            if(!same&&revision_==UINT64_MAX){dst.snapshot=Snapshot();return;}
+            snap.revision=same?dst.snapshot.revision:++revision_;
+            snap.expires=settingsMonotonicMs()+5000;
+            const auto* d=descriptor(slot);
+            snap.qualified=writableContract(slot)&&allowed&&(d&&d->kind==Kind::Scalar?scalarDomain(slot,snap,snap.value):true);
+            dst.snapshot=snap;dst.epoch=epoch;dst.source=source;dst.policy=allowed;
+        };
+        store(id,value);
+        if(id==Contract::Bluetooth){
+            for(Contract sub:{Contract::BluetoothEnable,Contract::BluetoothDisable,Contract::BluetoothSelect,Contract::BluetoothDelete})
+                store(sub,value);
         }
-        const bool same=c.snapshot.available&&c.epoch==epoch&&c.source==source&&c.policy==allowed&&
-            c.snapshot.value==value.value&&c.snapshot.minimum==value.minimum&&c.snapshot.maximum==value.maximum&&
-            c.snapshot.choices==value.choices&&c.snapshot.display==value.display&&
-            c.snapshot.inputSources==value.inputSources&&c.snapshot.lockedSources==value.lockedSources&&
-            c.snapshot.bluetoothDevices==value.bluetoothDevices&&c.snapshot.securityModes==value.securityModes&&
-            c.snapshot.tunerProfile==value.tunerProfile&&c.snapshot.country==value.country&&
-            c.snapshot.tunerSource==value.tunerSource&&c.snapshot.tuningChannels==value.tuningChannels&&
-            c.snapshot.challenge==value.challenge&&c.snapshot.pairingCode==value.pairingCode;
-        if(!same&&revision_==UINT64_MAX){c.snapshot=Snapshot();return;}
-        value.revision=same?c.snapshot.revision:++revision_;
-        value.expires=settingsMonotonicMs()+1000;
-        const auto* d=descriptor(id);
-        value.qualified=writableContract(id)&&allowed&&(d&&d->kind==Kind::Scalar?scalarDomain(id,value,value.value):true);
-        c.snapshot=value;c.epoch=epoch;c.source=source;c.policy=allowed;
+        done();
     }
     void workflowOperation(Request r,Snapshot prior,bool cancel,bool mutated,bool rollbackSent,uint64_t epoch,uint64_t expires,unsigned source){
         if(cancel&&!mutated){finish(Result::Cancelled);return;}
@@ -670,7 +680,7 @@ template<class Transport> class NativeSettingsAdapter {
         } catch(...) {
             // No exception content, request data, PIN or password is logged.
             // Uncertain accepted work stays pending and close continues refusing.
-            std::lock_guard<std::mutex> l(mutex_);pendingSecret_.clear();ready_=false;
+            std::lock_guard<std::mutex> l(mutex_);pendingSecret_.clear();ready_=false;readDone_.notify_all();
         }
     }
 public:
@@ -678,7 +688,7 @@ public:
     ~NativeSettingsAdapter(){
         // Owner must obtain successful UI close before destruction. This join is
         // not cancellation/recovery and is never used from render polling.
-        {std::lock_guard<std::mutex> l(mutex_);stop_=true;pendingSecret_.clear();}wake_.notify_one();if(worker_.joinable())worker_.join();
+        {std::lock_guard<std::mutex> l(mutex_);stop_=true;pendingSecret_.clear();}wake_.notify_one();readDone_.notify_all();if(worker_.joinable())worker_.join();
     }
     NativeSettingsAdapter(const NativeSettingsAdapter&)=delete;NativeSettingsAdapter& operator=(const NativeSettingsAdapter&)=delete;
     bool enabled()const{return qualification_.serializedWorkerReads;}
@@ -698,14 +708,35 @@ public:
             sweepEpoch_=epoch_;
             for(const auto& d:descriptors())if(!internalContract(d.id))cache_[unsigned(d.id)].wanted=true;
         }
-        wake_.notify_one();return !inFlight_&&!mutated_;
+        wake_.notify_one();if(!owned_)readDone_.notify_all();return !inFlight_&&!mutated_;
     }
     bool read(Contract id,Snapshot& out){
         out=Snapshot();unsigned i=unsigned(id);if(i>=cache_.size())return false;
         std::lock_guard<std::mutex> l(mutex_);if(!ready_||!owned_||lease_<=settingsMonotonicMs())return false;
-        Cache& c=cache_[i];if(c.snapshot.expires<=settingsMonotonicMs()+500){c.wanted=true;wake_.notify_one();}
+        Cache& c=cache_[i];if(c.snapshot.expires<=settingsMonotonicMs()+4500){c.wanted=true;wake_.notify_one();}
         if(c.snapshot.expires<=settingsMonotonicMs())return false;
         out=c.snapshot;return out.available;
+    }
+    // Bounded wait for a fresh snapshot on direct Volume/Mute hotkeys when away
+    // from TV settings (cache expired). Worker still owns all RPC calls.
+    bool waitFresh(Contract id,uint64_t timeoutMs){
+        unsigned i=unsigned(id);if(i>=cache_.size())return false;
+        std::unique_lock<std::mutex> l(mutex_);
+        const uint64_t now=settingsMonotonicMs();
+        if(!ready_||!owned_||lease_<=now)return false;
+        Cache& c=cache_[i];
+        if(c.snapshot.expires>now+4250){
+            if(c.snapshot.expires<=now+4500){c.wanted=true;wake_.notify_one();}
+            return c.snapshot.available;
+        }
+        if(c.snapshot.unsupported&&c.snapshot.expires>now)return false;
+        const uint64_t seq=c.refreshSeq;
+        c.wanted=true;
+        wake_.notify_one();
+        const uint64_t bounded=std::min<uint64_t>(timeoutMs,lease_>now?lease_-now:0);
+        if(bounded)readDone_.wait_for(l,std::chrono::milliseconds(bounded),[&]{return stop_||!ready_||!owned_||c.refreshSeq!=seq;});
+        const uint64_t after=settingsMonotonicMs();
+        return ready_&&owned_&&lease_>after&&c.snapshot.expires>after&&c.snapshot.available;
     }
     bool submit(const Request& r,bool physical){
         const auto* desc=descriptor(r.id);
@@ -747,11 +778,21 @@ public:
         // Keep the verified post-setter getter result so the UI shows the read
         // value at once; any other terminal result forces a fresh read.
         if(completion_.result==Result::Succeeded&&hasVerified_&&owned_&&c.epoch==epoch_&&revision_!=UINT64_MAX){
-            Snapshot v=verified_;v.revision=++revision_;v.expires=settingsMonotonicMs()+1000;
+            Snapshot v=verified_;v.revision=++revision_;v.expires=settingsMonotonicMs()+5000;
             const auto* d=descriptor(cacheId);
             v.qualified=writableContract(cacheId)&&c.policy&&(d&&d->kind==Kind::Scalar?scalarDomain(cacheId,v,v.value):true);c.snapshot=v;
         }else c.snapshot=Snapshot();
-        if(cacheId!=request_.id)cache_[unsigned(request_.id)].snapshot=Snapshot();
+        if(cacheId==Contract::Bluetooth){
+            const bool keep=c.snapshot.available;
+            for(Contract sub:{Contract::BluetoothEnable,Contract::BluetoothDisable,Contract::BluetoothSelect,Contract::BluetoothDelete}){
+                Cache& dst=cache_[unsigned(sub)];
+                if(keep&&revision_!=UINT64_MAX){
+                    Snapshot sv=c.snapshot;sv.revision=++revision_;sv.qualified=writableContract(sub)&&c.policy;
+                    dst.snapshot=sv;dst.epoch=c.epoch;dst.source=c.source;dst.policy=c.policy;
+                }else dst.snapshot=Snapshot();
+            }
+            if(!keep){c.wanted=true;wake_.notify_one();}
+        }else if(cacheId!=request_.id)cache_[unsigned(request_.id)].snapshot=Snapshot();
         if(completion_.result==Result::Succeeded&&resetWorkflowContract(request_.id)){
             const Category cat=request_.id==Contract::ResetPicture?Category::Picture:Category::Sound;
             for(const auto& d:descriptors())if(d.category==cat){cache_[unsigned(d.id)].snapshot=Snapshot();cache_[unsigned(d.id)].wanted=true;}

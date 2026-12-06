@@ -144,7 +144,7 @@ Run from the repository root:
 ```
 python3 -m unittest discover -s backends/directfb-launcher -p test_native_browser_profile.py -q
 python3 -m unittest discover -s backends/directfb-launcher -p 'test_native_*.py' -q
-node --test backends/directfb-launcher/native_app_profile.test.cjs backends/directfb-launcher/native_service.test.cjs backends/directfb-launcher/native_plex_profile.test.cjs backends/directfb-launcher/native_service_embed.test.cjs
+python3 -m unittest backends/directfb-launcher/test_supervisor_broker.py -q
 ```
 
 The synthetic C++ fake DSO exercises real transport argument construction and

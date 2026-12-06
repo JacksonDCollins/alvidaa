@@ -1012,6 +1012,98 @@ static void remainingSettingsAndTuningTests(){
         assert(ui.suspend());
     }
 }
+static void waitFreshTests(){
+    FakeModel model;model.apply=true;
+    model.object("kilby.sl2.i32.sound.main.volume").value=15;
+    model.object("kilby.sl2.i32.sound.main.mute").value=0;
+    model.object("kilby.sl2.i32.sound.main.mute").max=1;
+    Transport rpc(model);
+    RpcQualification q;q.serializedWorkerReads=true;q.legacyScalarObservedWrites=true;
+    Service service(rpc,q);
+    // Wait until worker is ready (ownership without eager sweep leaves cache cold).
+    service.ownership(true,1);
+    for(int i=0;i<100;++i){
+        service.ownership(true,1);
+        if(service.waitFresh(Contract::Volume,50))break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    // Mute is still cold; a raw read would miss, waitFresh warms it for first-press stepContract.
+    Snapshot s;
+    assert(!service.read(Contract::Mute,s));
+    service.ownership(true,1);
+    assert(service.waitFresh(Contract::Mute,300));
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.tick(settingsMonotonicMs());
+    assert(ui.stepContract(Contract::Mute,1));
+    assert(ui.pending());
+    for(int i=0;i<100&&ui.pending();++i){
+        service.ownership(true,1);
+        ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(!ui.pending()&&model.object("kilby.sl2.i32.sound.main.mute").value==1);
+    assert(ui.takeNotice()=="Mute On");
+    // Revoked ownership returns false immediately without blocking.
+    assert(ui.suspend());
+    assert(service.ownership(false,2));
+    assert(!service.waitFresh(Contract::Volume,300));
+}
+static void stepInPlaceAndBluetoothWarmTests(){
+    FakeModel model;model.apply=true;
+    model.object("kilby.sl2.i32.video.brightness").value=50;
+    model.object("kilby.sl2.vstr.bluetooth.support").vector={"BluetoothSupport","1"};
+    model.object("kilby.sl2.i32.bluetooth.enum.status").value=1;
+    model.object("kilby.sl2.vstr.bluetooth.device.list").vector={"BT Speaker","00:11:22:33:44:55","5","0"};
+    model.object("kilby.sl2.vstr.bluetooth.pairing.passkey").vector={};
+    Transport rpc(model);
+    RpcQualification q;
+    q.serializedWorkerReads=true;
+    q.legacyScalarObservedWrites=true;
+    q.bluetoothWorkflows=true;
+    q.bluetoothDiscoveryMs=50;
+    Service service(rpc,q);
+    // 1. Stepping a scalar from Screen::Items stays on Screen::Items while pending (no Pending flicker).
+    awaitRead(service,Contract::Brightness);
+    Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Picture));
+    auto rows=ui.rows();size_t brRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Brightness"){brRow=i;break;}
+    assert(brRow<rows.size());
+    assert(ui.step(brRow,1));
+    assert(ui.pending()&&ui.screen()==Controller::Screen::Items);
+    for(int i=0;i<100&&ui.pending();++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        assert(ui.screen()==Controller::Screen::Items);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::Items&&model.object("kilby.sl2.i32.video.brightness").value==51);
+    assert(ui.takeNotice()=="Brightness 51");
+    // 2. Opening Bluetooth warms BluetoothEnable/Disable via mirror and tick() keeps ManagedList warm >1.2s without manual awaits.
+    awaitRead(service,Contract::Bluetooth);
+    ui.enter(settingsMonotonicMs());
+    ui.activate(unsigned(Category::Sound));
+    rows=ui.rows();size_t btRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Bluetooth audio devices"){btRow=i;break;}
+    assert(btRow<rows.size());
+    ui.activate(btRow);assert(ui.screen()==Controller::Screen::ManagedList);
+    for(int i=0;i<50;++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    // Enable Bluetooth (internal sub-contract) reaches Confirm without any manual awaitRead(BluetoothEnable).
+    ui.activate(1);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.back();assert(ui.screen()==Controller::Screen::ManagedList);
+    // Discover devices reaches Confirm and completes cleanly after >1.2s on ManagedList.
+    ui.activate(0);assert(ui.screen()==Controller::Screen::Confirm);
+    ui.activate(0);assert(ui.pending());
+    for(int i=0;i<200&&ui.pending();++i){
+        service.ownership(true,1);ui.tick(settingsMonotonicMs());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    assert(!ui.pending()&&ui.screen()==Controller::Screen::ManagedList);
+    assert(ui.suspend());
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
@@ -1023,5 +1115,7 @@ int main(){
     workflowAdapterTests();
     capabilityDiscoveryTests();
     remainingSettingsAndTuningTests();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows, capability discovery, resets and DVB-T tuning passed\n";
+    waitFreshTests();
+    stepInPlaceAndBluetoothWarmTests();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows, capability discovery, resets, DVB-T tuning, waitFresh and pass2 regressions passed\n";
 }

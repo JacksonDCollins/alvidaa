@@ -2,11 +2,11 @@
 
 **Status:** Experimental **Lane 4** backend — merged to `main` as an opt-in
 standalone native engine while Lanes 1 (unrooted) and 3 (multi-model rooted
-Native Home) remain the current defaults. Verified in supervised host-started
-sessions on **55A7KAU (`V0000.09.09O.P1015`, MTK9602 / ARMv7)**; Group 2 remote
-hotkeys/CEC toast and Group 3 C++ supervisor + reversible boot installer are
-implemented and offline-tested, with live 55A7KAU verification queued in
-[TODO.md](../../TODO.md).
+Native Home) remain the current defaults. On **55A7KAU (`V0000.09.09O.P1015`,
+MTK9602 / ARMv7)**, the standalone Group 3 C++ supervisor and reversible boot
+installer are live-verified (RAM trial, watchdog recovery, cold boot, app
+launch/return, short and deep STR standby, uninstall, Group 2 remote hotkeys,
+native scalar/Bluetooth settings, and stock Settings escape hatch + Home return).
 
 ## Why a DirectFB backend?
 
@@ -63,9 +63,9 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
 | GPU rendering (GLES3-only, drawn straight onto the window; no CPU fallback) | Verified on TV (navigation with/without `glFinish`, HDMI3 source switch, Plex launch/exit + multi-program `glProgramBinary` reopen; `finish_avg=8.51 ms`, `avg_ms=39.0 ms` async / `52.9 ms` finished, warm Apps focus median `17.05 ms`; see [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
 | Physical-input "No signal" card & Picture/Sound choice settings | Verified on 55A7KAU ([finding 147](../models/55A7KAU/V0000.09.09O.P1015/findings/147-group2-no-signal-and-settings.md)) |
-| Remote hot keys & CEC volume toast | Implemented & host-tested ([finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md)); live 55A7KAU verification pending |
-| Standalone C++ supervisor & reversible boot-time install | Implemented, ARMv7 cross-compiled & offline-tested ([finding 149](../models/55A7KAU/V0000.09.09O.P1015/findings/149-group3-cpp-supervisor-and-boot-install.md)); live 55A7KAU staging & cold-boot verification pending |
-| Native TV settings parity, runtime capability probing & stock Settings escape hatch | Implemented, ARMv7 cross-compiled, host-tested & read-only RPC-verified on 55A7KAU; live mutating writes & physical Home-key return pending |
+| Remote hot keys & CEC volume toast | Verified on 55A7KAU (Source cycling, Settings toggle, YouTube launch/return, uninstalled app toast, TV-speaker Volume/Mute, wake from unplugged HDMI; see [finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md) and [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
+| Standalone C++ supervisor & reversible boot-time install | Verified on 55A7KAU (RAM trial, watchdog recovery, cold boot, app launch/return, short & deep STR standby, uninstall — see [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
+| Native TV settings parity, runtime capability probing & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, in-place scalar edits without flicker, Bluetooth discovery/confirm, and stock Settings handoff + physical Home-key return; destructive workflows like Wi-Fi/tuning/resets still unexercised) |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
 | Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
@@ -100,10 +100,11 @@ python3 backends/directfb-launcher/tv-runner/build-fmtv.py \
 python3 backends/directfb-launcher/tv-runner/prepare-assets.py \
   --output firmware/directfb-launcher/assets
 
-# Run an interactive physical-remote session (restores stock hisenseUI when stopped):
-python3 backends/directfb-launcher/tv-runner/run-fmtv.py \
-  --execute --interactive \
-  --candidate firmware/directfb-launcher/alvidaa-candidate \
+# Check readiness, then run a bounded physical-remote session (in-place restore profile):
+python3 backends/directfb-launcher/tv-runner/install-standalone.py doctor \
+  --execute --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519
+python3 backends/directfb-launcher/tv-runner/install-standalone.py trial \
+  --trial-seconds 120 --execute \
   --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519
 ```
 
@@ -153,17 +154,14 @@ hardware-only validation:
    selection + dynamic graphics device group discovery), and
    `install-standalone.py --model-profile` remove 55A7KAU hardcoding.
 5. **Remaining (hardware-only):**
-   - **Live 55A7KAU verification:** Group 2 remote hotkeys/CEC toast, Group 3
-     `alvidaa-supervisor` + reversible boot-time install (including forced
-     fallback drill and cold boot), mutating native settings writes, and
-     physical Home-key return from stock Settings (see [TODO.md](../../TODO.md)).
+   - **Live 55A7KAU verification:** destructive native settings workflows
+     (Wi-Fi/Ethernet switching, Bluetooth pairing, picture/sound resets, DVB-T
+     tuning; see [TODO.md](../../TODO.md)).
    - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** a
      contributor ran Lane 4 on 100U7SAU `V02.09.50U.Q0311` with a field patch
      (takeover, GPU, remote, catalogue, Netflix/YouTube launch and Home return).
      The integrated form, the reboot restore and the boot hook still need a run
      there; MTK9618 is untested.
-   - **Retire legacy on-TV Node (`phoenix`) supervisor scripts** once Group 3
-     is hardware-verified and trials migrate to `alvidaa-supervisor`.
 
 ## Where collaboration would help most
 
@@ -186,11 +184,9 @@ hardware-only validation:
    ~90 ms to **3.1–3.4 ms** (see
    [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)
    and [FUTURE-WANTS.md](../../backends/directfb-launcher/FUTURE-WANTS.md)).
-2. **Replacing the Node (`phoenix`) supervisor** with a tiny C++ root helper
-   while keeping the UI binary unprivileged (UID 311).
-3. **Testing on other SoCs / VIDAA versions** (MTK9618, MTK9655, HiSilicon) to
+2. **Testing on other SoCs / VIDAA versions** (MTK9618, MTK9655, HiSilicon) to
    see which DirectFB/Fusion groups and model-service contracts transfer.
-4. **Physical-remote validation** inside native apps (YouTube, Netflix, Prime
+3. **Physical-remote validation** inside native apps (YouTube, Netflix, Prime
    Video) and remote hot keys (Netflix, Source, Menu, Power).
 
 ## Licensing note

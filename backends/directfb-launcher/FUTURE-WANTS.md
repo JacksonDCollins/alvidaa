@@ -190,12 +190,15 @@ run natively without launching stock `hisenseUI`:
   - `ChannelEdit` / `ChannelAttributeSet` stay hidden (`supported() == false`) pending
     recovery of the `lomodelrpc::AccessTableImpl::createIterator` ABI and live verification
     of mixed-type `StepType::StringThenIntegers` `Argument` marshaling.
-- Verified via host unit tests (`test_native_settings*.py`, 97/97 launcher + 36/36
-  tv-runner tests), ARMv7 cross-build (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`),
-  and a read-only live RPC & capability verification of every contract on 55A7KAU
-  (`V0000.09.09O.P1015`). Live mutating writes (Wi-Fi connect, Ethernet switching,
-  Bluetooth pairing, picture/sound resets, DVB-T tuning), plus second-model hardware
-  validation (e.g., MTK9618/MTK9655), remain to be verified in person.
+- Verified via host unit tests (`test_native_settings*.py`), ARMv7 cross-build
+  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), read-only live RPC &
+  capability verification of every contract on 55A7KAU (`V0000.09.09O.P1015`),
+  and live Pass 2 TV verification of in-place scalar edits (`Brightness`
+  without Pending/Unavailable flicker) and Bluetooth `Discover devices` /
+  `Enable Bluetooth` confirmation + bounded discovery settlement. Destructive /
+  mutating workflows (Wi-Fi connect, Ethernet switching, Bluetooth pairing,
+  picture/sound resets, DVB-T tuning), plus second-model hardware validation
+  (e.g., MTK9618/MTK9655), remain to be verified in person.
 
 ## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 
@@ -218,8 +221,9 @@ Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
   `EVIOCGRAB`) for physical `KEY_HOME`/`KEY_HOMEPAGE` (after a 1.5s grace period),
   `--return-file`, or `SIGUSR1` to re-takeover Lane 4, or exits cleanly on stop-file/signal.
 - Verified via offline unit and end-to-end lifecycle tests (`test_native_parity.py`,
-  `test_supervisor_lifecycle.py`) and ARMv7 cross-build + ephemeral live TV boot smoke
-  test; physical-remote navigation + Home-key return on-TV remains to be confirmed in person.
+  `test_supervisor_lifecycle.py`), ARMv7 cross-build, and live 55A7KAU Pass 2
+  handoff + physical Home-key return (`stock-settings-handoff` → `stock-settings-active`
+  → `stock-settings-return` → `first-frame`).
 
 ## Lane 3 (`native-alvidaa.js`) UI & preference parity (2026-12-02; UI parity implemented 2026-12-03)
 
@@ -242,5 +246,5 @@ Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
 
 Remaining:
 
-- Retire legacy on-TV Node (`phoenix`) supervisor scripts (`takeover.cjs`,
-  `native_service.cjs`, etc.) once trial harnesses migrate to `alvidaa-supervisor`.
+- The legacy on-TV Node (`phoenix`) supervisor and its scripted TV runners
+  have been retired. Use the standalone bounded `trial` for live checks.

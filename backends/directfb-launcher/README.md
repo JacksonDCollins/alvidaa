@@ -5,14 +5,10 @@ TV's existing DirectFB/Fusion services, a 1920×1080 ARGB window on layer 1,
 and bitmap labels. It needs no desktop environment, browser renderer or font
 service of its own. It is not replacement firmware or a media decoder.
 
-**Status (candidate023):** runs as a supervised host-started replacement session
-(`run-fmtv.py`) with stock `hisenseUI` stopped and restored on the same boot.
-Verified on the 55A7KAU: Dock/Apps grid navigation, scalar settings (Volume
-write/persist/restore), HDMI1/2/3 switching with physical Home return, web-app
-launch and return (Plex, 9Now, and a 4-step input/app journey), and native-app
-launch and return (YouTube, Netflix, Prime Video via injected trials). Physical
-remote/panel verification inside native apps, hot keys, and boot-time install
-remain open. Nothing is installed on the TV.
+**Status:** Lane 4 uses the standalone C++ supervisor for bounded RAM trials
+and reversible boot installs. On 55A7KAU, automatic boot, native app launch and
+return, short and deep STR standby without restarting the UI, and clean uninstall were
+verified. See the [live install and standby findings](../../docs/models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md).
 See the [port ledger](../../docs/models/55A7KAU/V0000.09.09O.P1015/findings/141-directfb-port-ledger.md),
 [native-apps TV results](../../docs/models/55A7KAU/V0000.09.09O.P1015/findings/144-native-apps-on-tv.md),
 [web-app native feasibility](../../docs/models/55A7KAU/V0000.09.09O.P1015/findings/143-native-versions-of-web-apps.md),
@@ -66,10 +62,10 @@ The cross-build and supervised TV trial scripts live in `tv-runner/`:
 - `tv-runner/prepare-assets.py --output <dir>`:
   Node-free Python asset builder (requires `rsvg-convert` plus `go` or
   `python3-pil`; works on Linux and WSL1 hosts where Linux `node` cannot run).
-- `tv-runner/run-fmtv.py --execute --interactive --candidate <dir> --host <tv-ip> --port <ssh-port>`:
-  stages the binary into TV tmpfs, temporarily stops stock `hisenseUI`, runs
-  the DirectFB launcher, and restores stock `hisenseUI` on the same boot when
-  stopped. Nothing is installed permanently on the TV.
+- `tv-runner/install-standalone.py doctor` checks readiness. `trial` stages
+  a bounded standalone session without installing a boot hook. See the
+  [build and trial commands](../../docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md).
+  The former on-TV Node supervisor and its scripted trials are retired.
 
 ## Implementation
 
@@ -93,28 +89,21 @@ The cross-build and supervised TV trial scripts live in `tv-runner/`:
 - `native_session.hpp`, `native_session_protocol.hpp`: shared C++ handoff
   controller and bounded service protocol, used by both the host emulator and
   the ARM native entry.
-- `native_service.cjs`, `native_app_message.cjs`, `native_app_profile.cjs`,
-  `native_plex_profile.cjs`, `native_catalog.cjs`, `native_artwork.cjs`:
-  default-deny broker for browser apps, native apps (YouTube, Netflix, Prime
-  Video), catalog/artwork publishing, and observed Exit/Home key handling.
+- `supervisor/`: C++ watchdog, restore logic, app broker and catalogue publisher.
 - `model.c`, `draw.c`, `window.c`, `process_gate.c`: shared DirectFB window
   loop, seccomp fork/exec gate, and the minimal 6-tile fallback used by
   `emulator/demo.cjs` and `--legacy`.
 - `emulator/`: host-only software DirectFB shim (`display.c`, `session.cpp`,
   `cli.cjs`, `demo.cjs`) using GLES3 pbuffer rendering (`-DFMTV_HOST_PBUFFER`)
   for running and testing the launcher with no TV.
-- `tv-runner/`: parameterized ARMv7 cross-build (`build-fmtv.py`) and
-  supervised reversible TV runner (`run-fmtv.py`, `takeover.cjs`,
-  `restore-stock.cjs`, trial scripts).
+- `tv-runner/`: ARMv7 build, assets, and standalone trial/install tooling.
 - `runtime_compat/`: optional GCC 15+ `libsupc++` termination shim and
   pre-deployment ELF C++ ABI gate (`check_cxx_abi.py`).
 
 ## Safety and resource policy
 
-No persistent boot/autostart changes, image mounts, or layer reconfiguration are
-part of this implementation. `tv-runner/run-fmtv.py` stages into TV tmpfs,
-temporarily stops stock `hisenseUI`, and explicitly restores stock `hisenseUI`
-on the same boot via `secure_exec` when stopped. Persistent reserves are
+Trials do not install autostart. Persistent installs are a separate opt-in
+using the reversible boot hook. Persistent reserves are
 65 MiB on `/APPS` and 32 MiB on `/var/local`. **No reboot-based test resets**,
 including watchdog fallbacks, on any profile that can restart stock in place
 (`mtk9602-hisenseui`). The one exception is opt-in per profile:
@@ -161,9 +150,7 @@ From the repository root:
 
 ```sh
 node --test backends/directfb-launcher/emulator/emulator.test.cjs \
-  backends/directfb-launcher/native_*.test.cjs \
-  backends/directfb-launcher/fmtv_upload.test.cjs \
-  backends/directfb-launcher/tv-runner/*.test.cjs
+  backends/directfb-launcher/fmtv_upload.test.cjs
 python3 -m unittest -v backends/directfb-launcher/test_fmtv_gl_raster.py
 python3 -m unittest discover -s backends/directfb-launcher -p 'test_native_*.py'
 python3 -m unittest discover -s backends/directfb-launcher/tv-runner -p 'test_*.py'

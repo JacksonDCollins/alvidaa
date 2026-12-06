@@ -363,9 +363,12 @@ int main(int argc, char** argv) {
     assert(shell.status().find("\"page\":0") != std::string::npos);
 
     assert(shell.hotkey(int(native_hotkeys::Kind::Mute), nullptr, "Mute", 320));
-    assert(shell.tick(330, 1700000000000LL));
+    // Consecutive VolumeUp settles the already-completed Mute step before stepping Volume.
+    assert(shell.hotkey(int(native_hotkeys::Kind::VolumeUp), nullptr, "Volume +", 325));
     assert(adapter.mute == 1);
-    assert(shell.status().find("\"toast\":\"Mute On\"") != std::string::npos);
+    assert(shell.tick(330, 1700000000000LL));
+    assert(adapter.volume == 17);
+    assert(shell.status().find("\"toast\":\"Volume 17\"") != std::string::npos);
 
     // Volume at 0 with VolumeDown reports boundary without submitting.
     adapter.volume = 0;
