@@ -76,7 +76,12 @@ Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](
 
 ## Quickstart — the launcher
 
+Type these in a terminal **on your always-on host** (the Pi / NAS / PC from [Requirements](#requirements)), inside a clone of this repo, on the same LAN as the TV — not on the TV. The server reaches the TV over the LAN (the RemoteNow MQTT channel); the TV's own browser then loads the launcher page back from the server. You don't need an AI agent to run any of this — that's only how the project was built.
+
 ```sh
+# 0. Clone this repo and work inside it (on the host)
+git clone https://github.com/carteakey/alvidaa && cd alvidaa
+
 # 1. Extract the 2024 client cert (details: docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md)
 #    Unzip res/raw/client_mobile_android.p12 from the official VIDAA Smart TV APK, then:
 openssl pkcs12 -legacy -in client_mobile_android.p12 \
@@ -93,8 +98,8 @@ TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
 # 3. Serve
 ./venv/bin/python vidaa_server.py <tv-ip> 8765
 
-# 4. On the TV browser: open http://<server-ip>:8765/ -> "+ INSTALL AS APP"
-#    -> OK -> restart TV -> open "Home"
+# 4. On the TV itself (with the remote, not the terminal): open the TV browser,
+#    go to http://<server-ip>:8765/ -> "+ INSTALL AS APP" -> OK -> restart TV -> open "Home"
 ```
 
 - **Where the cert comes from:** `client_mobile_android.p12` lives in `res/raw/` of the official VIDAA/RemoteNow mobile app package — the same credential the phone remote uses to reach your TV. Full walkthrough: [findings 01](docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md).
