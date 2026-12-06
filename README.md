@@ -2,7 +2,7 @@
 
 ![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
 
-**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->38<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
+**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
 Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
 
@@ -102,7 +102,7 @@ Newer `09.09` / `09.60` / `09.62` builds use different paths (such as `basic/fet
 | `launcher/`, `server/`, `bridge/` | No-root web launcher, Python MQTT server, and Go loopback bridge |
 | `tools/launcher-host/` | Lane 3 native Home scaffold (`native-alvidaa`, `Free My TV`, rollback & verification) |
 | `backends/directfb-launcher/` | Lane 4 (experimental) standalone C++/GLES3 DirectFB launcher, C++ supervisor, and offline software-TV emulator |
-| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->38<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
+| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
 | `docs/research/` | `inventory.json`, `exploits.json`, [TESTED-MODELS.md](docs/research/TESTED-MODELS.md), [EXPLOITS.md](docs/research/EXPLOITS.md), and the patched-firmware playbook |
 | `docs/launcher/` | Deployment guides, lane architecture ([LANES.md](docs/launcher/LANES.md)), and Android launcher comparisons |
 | `docs/project/` | [STORY.md](docs/project/STORY.md) and the AI prompt ladder ([HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md)) |
@@ -127,7 +127,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 | HE40E5600FFWTS | V0100.01.00A.N0410 | untested | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
 | 100U7Q | V0000.09.60I.Q0813 | untested | achieved | [@oOHiyoriOo](https://github.com/oOHiyoriOo) |
 | 75UR9S | V0000.09.60W.Q0624 | untested | achieved | [@EvzenP](https://github.com/EvzenP) |
-| 43E7DS | 09.60W.Q0612 (EU_A) | working | achieved | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab) |
+| 43E7DS | 09.60W.Q0612 (EU_A) | working | achieved | [@ryjr2ddznn-lab](https://github.com/ryjr2ddznn-lab), [@mattiacolombomc](https://github.com/mattiacolombomc) |
 | 50A6Q | V0000.09.61B.Q0721 | untested | achieved | [@aadnaane](https://github.com/aadnaane) |
 | 55A7KAU | V0000.09.09O.P1015 | working | achieved | [@JacksonDCollins](https://github.com/JacksonDCollins) |
 | 75U8QTUK | V0000.09.60I.Q0813 (UK) | working | achieved | [@kingpandacc](https://github.com/kingpandacc) |
@@ -137,7 +137,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 | 32A35HUV | V0000.09.01O.P0814 | working | achieved | [@EmoFa](https://github.com/EmoFa) |
 | 50A7HAU | V0000.06.12X.N1212 | untested | untested | [@gonzule](https://github.com/gonzule) |
 | 55E75LEVS | V0000.09.61B.Q0704 | working | achieved | [@mustafaGlobal](https://github.com/mustafaGlobal) |
-| 55U61KEVS; 75E86GAVS | V0000.09.62C.Q0924 | working | achieved | [@miramaki](https://github.com/miramaki), [@jaypaulb](https://github.com/jaypaulb), [@JustSchwendi](https://github.com/JustSchwendi), [@phaltmea](https://github.com/phaltmea) |
+| 55U61KEVS; 75E86GAVS | V0000.09.62C.Q0924 | working | achieved | [@miramaki](https://github.com/miramaki), [@jaypaulb](https://github.com/jaypaulb), [@JustSchwendi](https://github.com/JustSchwendi), [@phaltmea](https://github.com/phaltmea), [@am1re](https://github.com/am1re) |
 | 43A6K | V0000.09.09C.P0930 | working | achieved | [@Hlushok](https://github.com/Hlushok) |
 | 65C350LE | V0000.09.09H.P0930 | untested | untested | [@VaheSaroyan](https://github.com/VaheSaroyan) |
 | 50U7DSE | V0000.09.62N.Q0923 | working | achieved | [@roelven](https://github.com/roelven) |

@@ -13,8 +13,9 @@ guide includes and leaves out").
 
 > **Applies to `VS1140FE2_0407` (brand `tve` / Toshiba-Vestel; SoC Novatek
 > NT72690, aarch64 kernel with armhf (32-bit ARM) userland; VIDAA `U09.09`);
-> firmware `V0000.09.09R.Q0107`.** This is the first Novatek NT72690 root row
-> in the repo. The existing
+> firmware `V0000.09.09R.Q0107`.** This is the first Toshiba-Vestel (`tve`)
+> and superwatch-family Novatek NT72690 root row in the repo (alongside the
+> PFM-rooted [50A6Q](../../50A6Q/V0000.09.61B.Q0721/README.md)). The existing
 > [VS1165UD1_0400](../../VS1165UD1_0400/V0000.06.10S.N1222/README.md) is a
 > MediaTek unit with a different SoC (MT9602) and a different VIDAA version
 > (U06.10) where only a compatibility report exists. Whether the same firmware

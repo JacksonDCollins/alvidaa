@@ -21,6 +21,12 @@ inline bool extendedRecipe(const Request& r,const Snapshot* s,std::vector<Step>&
   std::vector<std::string> tokens;for(const auto& id:s->lockedSources){if(!sourceToken(id))return false;if(id!=r.target)tokens.push_back(id);}if(r.enabled)tokens.push_back(r.target);
   std::string value;for(const auto& id:tokens){if(!value.empty())value+=',';value+=id;}out.push_back({StepType::String,d->key,0,{value}});return true;
  }
+ if(r.id==Contract::InputRename){
+  if(!sourceToken(r.target)||s->inputSources.size()>128||r.text.empty()||r.text.size()>18)return false;
+  for(unsigned char c:r.text)if(c<32||c>126)return false;
+  unsigned matches=0;for(const auto& source:s->inputSources)if(source.id==r.target)++matches;if(matches!=1)return false;
+  out.push_back({StepType::Action,d->key,0,{r.target,r.text}});return true;
+ }
  if(r.id==Contract::Bluetooth||r.id==Contract::BluetoothEnable||r.id==Contract::BluetoothDisable){out.push_back({StepType::Action,d->key,0,{}});return true;}
  if(r.id==Contract::BluetoothSelect||r.id==Contract::BluetoothDelete){
   const auto* device=bluetoothTarget(*s,r.target);if(!device||!boundedIdentity(r.target)||(device->profile!=4&&device->profile!=5)||device->state!=r.expectedState||device->state<0||device->state>2)return false;
@@ -32,15 +38,42 @@ inline bool extendedRecipe(const Request& r,const Snapshot* s,std::vector<Step>&
   out.push_back({StepType::StringThenIntegers,d->key,0,{r.target},{code,r.enabled?1:0}});return true;
  }
  if(r.id==Contract::ManualTune||r.id==Contract::AutoTune){
-  // This profile is deliberately target-specific, not a guessed global scan wizard.
-  if(r.tunerProfile!=TunerProfile::AustralianDvbt||s->tunerProfile!=r.tunerProfile||s->country!="AUS"||s->tunerSource!=11)return false;
-  if(r.id==Contract::ManualTune){unsigned matches=0;if(s->tuningChannels.size()>256)return false;for(const auto& channel:s->tuningChannels)if(channel.id==r.target)++matches;if(matches!=1||!boundedIdentity(r.target))return false;}
+  if(r.tunerProfile==TunerProfile::Unqualified||s->tunerProfile!=r.tunerProfile)return false;
+  const int expectedSource=tunerProfileSource(r.tunerProfile);
+  if(expectedSource<=0||s->tunerSource!=expectedSource)return false;
+  if(r.tunerProfile==TunerProfile::AustralianDvbt&&s->country!="AUS")return false;
+  if(r.id==Contract::ManualTune){
+   // DVB-C/DVB-S manual tuning needs symbol-rate/QAM/polarisation forms; keep them AutoTune-only.
+   if(r.tunerProfile==TunerProfile::DvbCable||r.tunerProfile==TunerProfile::DvbSatellite)return false;
+   unsigned matches=0;if(s->tuningChannels.size()>256)return false;
+   for(const auto& channel:s->tuningChannels)if(channel.id==r.target)++matches;
+   if(matches!=1||!boundedIdentity(r.target))return false;
+  }
   // Executor supplies a unique wall-clock-ms string and MUST observe exact source
   // resource admission before executing ANY later step. Timeout is a failure.
   out.push_back({StepType::SourceAdmission,"kilby.sl2.action.source.channel.search",0,{}});
-  out.push_back({StepType::Action,"kilby.sl2.action.channel.search.network.set",0,{"11","-1","200"}});
-  if(r.id==Contract::ManualTune){out.push_back({StepType::Integer,"kilby.sl2.i32.channel.search.dialog.manual.open",1,{}});out.push_back({StepType::Integer,"kilby.sl2.i32.servicemode.tunerinfo.enable",1,{}});out.push_back({StepType::String,"kilby.sl2.str.current.dvbt.channel.number",0,{r.target}});}
-  out.push_back({StepType::Action,d->key,0,r.id==Contract::ManualTune?std::vector<std::string>{"1"}:std::vector<std::string>{"0","0","0"}});return true;
+  if(tunerProfileIsDvb(r.tunerProfile)){
+   out.push_back({StepType::Action,"kilby.sl2.action.channel.search.network.set",0,{std::to_string(expectedSource),"-1","200"}});
+   if(r.id==Contract::ManualTune){
+    out.push_back({StepType::Integer,"kilby.sl2.i32.channel.search.dialog.manual.open",1,{}});
+    out.push_back({StepType::Integer,"kilby.sl2.i32.servicemode.tunerinfo.enable",1,{}});
+    out.push_back({StepType::String,"kilby.sl2.str.current.dvbt.channel.number",0,{r.target}});
+   }
+   out.push_back({StepType::Action,d->key,0,r.id==Contract::ManualTune?std::vector<std::string>{"1"}:std::vector<std::string>{"0","0","0"}});
+   return true;
+  }
+  // ATSC (Antenna/Cable) and ISDB-T: channel number via kilby.sl2.i32.search.frequency; Start(["1"] / ["0"]).
+  if(r.id==Contract::ManualTune){
+   int chNum=0;
+   if(r.target.empty()||r.target.size()>6)return false;
+   for(char c:r.target){if(c<'0'||c>'9')return false;chNum=chNum*10+(c-'0');}
+   if(chNum<=0)return false;
+   out.push_back({StepType::Integer,"kilby.sl2.i32.channel.search.dialog.manual.open",1,{}});
+   out.push_back({StepType::Integer,"kilby.sl2.i32.servicemode.tunerinfo.enable",1,{}});
+   out.push_back({StepType::Integer,"kilby.sl2.i32.search.frequency",chNum,{}});
+  }
+  out.push_back({StepType::Action,d->key,0,r.id==Contract::ManualTune?std::vector<std::string>{"1"}:std::vector<std::string>{"0"}});
+  return true;
  }
  return false;
 }

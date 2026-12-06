@@ -86,47 +86,9 @@ presentation and local input. Normal modes reject broker-supplied `ui-*` actions
 Plex selection still consumes the owned gesture and enters the existing qualified
 session/profile/policy flow. Catalog contents cannot grant device authority.
 
-The private packager recognizes `build.json`'s `ui: native-alvidaa`, ships no
-JavaScript UI files, starts no UI worker, and retains the existing guard,
-privilege drop, memory gates and restoration. Native execution requires explicit
-interactive, status-only, or navigation-only mode; the older synthetic Free My TV
-sequence is not reused against a different UI.
-
-`run-fmtv.py --execute --navigation-only` is a separate bounded screenshot trial,
-exclusive with interactive/status/bundle modes and native-alvidaa candidates only.
-It starts `--replacement-fmtv-navigation` and accepts exactly Down press/release,
-then Select press/release over the inherited private FD6: fresh Dock → Apps shortcut
-→ Apps grid. Actual private page/focus, generation, step receipts and a newer
-presented revision gate progression. Physical UI input, app/source/settings actions,
-speech, settings-adapter admission and view restoration are denied. Broker launch
-qualification is also denied. It never enters the global input/Plex script.
-
-The supervisor allows at most 65 seconds, fails a missing step receipt/redraw after
-3 seconds, and retains existing heartbeat, identity/resource floors and watchdog
-recovery. Separate `capture-now` and `capture-after-key` requests each require a
-positive host acknowledgment within 25 seconds; elapsed time never advances the
-trial. The host keeps bootstrap stdin open only for these navigation-only capture
-acknowledgments after upload. Disconnect, failure, late/replayed/wrong-phase receipts
-or an unexpected view fail the trial. Native identity/stock absence and the 196608 KiB
-renderer floor are rechecked immediately before controls and capture acceptance.
-
-Each capture is bound to a unique request, phase, generation, step, page/focus and
-minimum displayed revision. The native owner must maintain that view while capture
-is pending. The revision is a lower bound, **not exact pixel-frame identity**: clock
-and artwork redraws may continue. Python requires exactly two newly created, regular,
-non-symlink PNG/JPEG image receipts, positive helper exits, bounded sizes, signatures,
-1920×1080 PNG dimensions and SHA256 hashes, matched remote acceptance/completion,
-and successful stock recovery. Evidence files are private (0600). Header checks are
-not an independent full decoder or proof of depicted content; the existing capture
-helper decodes with ffmpeg, and parent screenshot inspection remains required.
-Timeout, unexpected state, missing receipts or capture failure cannot pass acceptance.
-Evidence is injected UI navigation only—not physical-remote acceptance or app-launch
-qualification.
-
-Without a supplied catalog, the TV package still supplies **Plex only and no inputs**.
-Other app launches, source switching, vendor settings and vendor TTS are not
-implemented/qualified by this presentation port. Those limitations are not silently
-replaced with stock Home.
+The former Node supervisor's navigation screenshot trial is retired. Use
+`install-standalone.py trial` for attended TV checks, or the software emulator
+for offline navigation.
 
 ## Import captured metadata offline
 
@@ -139,7 +101,7 @@ The catalog contains `apps` and `inputs` (or `sources`) arrays. IDs/names can us
 canonical `id`/`name` or captured `appId`/`appName`, `sourceId`/`rename` fields.
 Optional `iconName` is a local PNG/JPEG basename under `--art-root`; `iconKey`
 can reference an existing asset. Artwork import requires generated assets, not
-`--assets`. The private `run-fmtv.py` packager accepts the same two options.
+`--assets`.
 
 `catalog.cjs` only normalizes data and imports bounded local artwork. It never
 loads the stock SDK, fetches URLs or grants launch authority. Imported inputs are

@@ -18,6 +18,7 @@ int alvidaa_loader_prepare_client(void);
 #include <boost/shared_ptr.hpp>
 #endif
 #include <atomic>
+#include <mutex>
 #ifdef ALVIDAA_FMTV
 #include "native_ui_gate.hpp"
 #endif
@@ -38,10 +39,81 @@ int alvidaa_loader_prepare_client(void);
 #include <unistd.h>
 
 using namespace hs::appmanager;
-static const gid_t graphics_groups[]={3010,3013};
-static bool graphics_device_matches(unsigned index,const struct stat& device) {
+static const gid_t graphics_groups[] __attribute__((unused))={3010,3013};
+static bool __attribute__((unused)) graphics_device_matches(unsigned index,const struct stat& device) {
     return index<2&&S_ISCHR(device.st_mode)&&device.st_uid==0&&
            device.st_gid==graphics_groups[index]&&(device.st_mode&0060)==0060;
+}
+// The UI keeps only the groups of these root-owned, group-rw graphics nodes, found
+// by probing what exists (never stock's admin caps, never a per-model gid list).
+// MTK9602: fusion 3010, fb 3013, mali 3016. MTK9655 (rtype-cpu): dfb 3038, mali;
+// DirectFBCreate needs the fusion shm file (root:mi 3010 0660) and surface Lock
+// maps dmabufs through /dev/iommu_mtkd (root:iommu 3037). Those two "extra" nodes are
+// probed only when the profile is mtk9655-systemui (ALVIDAA_EXTRA_GRAPHICS_NODES=1),
+// so other models keep exactly the fusion0/fb0/mali0 groups.
+struct GraphicsNode { const char* path; bool regular_file; bool required; bool invalid_is_fatal; bool extra; };
+static const char graphics_shm_dir[]="/dev/shm/shm_tmp";
+static const GraphicsNode graphics_nodes[]={
+    {"/dev/fusion0",false,true,true,false},
+    {"/dev/fb0",false,false,true,false},
+    {"/dev/mali0",false,false,false,false},
+    {"/dev/iommu_mtkd",false,false,false,true},
+    {"/dev/shm/shm_tmp/fusion.0",true,false,false,true},
+};
+static constexpr size_t graphics_node_count=sizeof(graphics_nodes)/sizeof(graphics_nodes[0]);
+// Extra nodes must also not be world-writable. The tmpfs file must have one link (no
+// hard link of some other root file) in a root-owned directory that others cannot
+// write, or can only write with the sticky bit set (so they cannot replace root's file).
+static bool graphics_node_valid_gid(const struct stat& node,const GraphicsNode& spec,
+                                    const struct stat* shm_dir,gid_t& gid_out) {
+    if(!(spec.regular_file?S_ISREG(node.st_mode):S_ISCHR(node.st_mode))||node.st_uid!=0||node.st_gid<100||
+       (node.st_mode&0060)!=0060)return false;
+    if(spec.extra&&((node.st_mode&0002)||node.st_gid!=(spec.regular_file?3010u:3037u)))return false;
+    if(spec.regular_file&&(node.st_nlink!=1||!shm_dir||!S_ISDIR(shm_dir->st_mode)||shm_dir->st_uid!=0||
+       ((shm_dir->st_mode&0022)&&!(shm_dir->st_mode&S_ISVTX))))return false;
+    gid_out=node.st_gid;
+    return true;
+}
+// nodes[i] is the lstat of graphics_nodes[i], or null when the node is absent; shm_dir is
+// the lstat of graphics_shm_dir or null. Extra nodes count only when extra_nodes is set.
+static bool resolve_graphics_groups(const struct stat* const nodes[graphics_node_count],bool extra_nodes,
+                                    const struct stat* shm_dir,gid_t out[graphics_node_count],size_t& count) {
+    count=0;
+    for(size_t i=0;i<graphics_node_count;++i){
+        gid_t gid=0;
+        if(graphics_nodes[i].extra&&!extra_nodes)continue;
+        if(!nodes[i]){if(graphics_nodes[i].required)return false;continue;}
+        if(!graphics_node_valid_gid(*nodes[i],graphics_nodes[i],shm_dir,gid)){
+            if(graphics_nodes[i].invalid_is_fatal)return false;
+            continue;
+        }
+        bool seen=false;
+        for(size_t j=0;j<count;++j)seen=seen||out[j]==gid;
+        if(!seen)out[count++]=gid;
+    }
+    return count>0;
+}
+// Arrow keys delivered only through APM KeyArrive (MTK9655, profile apmArrowKeys).
+static bool apm_arrow_keys=false;
+// App statuses the idle check treats as not owning the screen besides stopped/failed:
+// "target:status" entries from the profile's residentIdleStatus (MTK9655 with
+// SystemUI gone: browser:background, AirPlayBridge:paused).
+static std::string resident_idle_status;
+static bool idle_app_status(const char* target,const std::string& value) {
+    if(value=="stopped"||value=="failed")return true;
+    const std::string entry=std::string(target)+":"+value;
+    size_t pos=0;
+    while(pos<=resident_idle_status.size()){
+        size_t comma=resident_idle_status.find(',',pos);
+        if(comma==std::string::npos)comma=resident_idle_status.size();
+        if(resident_idle_status.compare(pos,comma-pos,entry)==0&&comma-pos==entry.size())return true;
+        pos=comma+1;
+    }
+    return false;
+}
+static const char* resolve_process_name(const char* preferred) {
+    if(preferred&&!strcmp(preferred,"SystemUI"))return "SystemUI";
+    return "hisenseUI";
 }
 static volatile sig_atomic_t stopping;
 static bool navigation_only=false;
@@ -119,6 +191,48 @@ static bool source_overlay_key(const DFBInputEvent* event) {
     }
     return false;
 }
+// Direct in-app hotkey switching: armed while a native/browser app owns the
+// screen (NativeSession::Native, not an input source). Pressing a dedicated
+// App/Source/Settings/Picture/Sound hotkey latches the symbol and signals
+// app-switch to the broker so the app exits cleanly and the launcher immediately
+// dispatches the target hotkey on return.
+static std::atomic<bool> app_hotkey_armed{false};
+static std::atomic<unsigned> app_hotkey_generation{0};
+static std::atomic<int> app_wake_symbol{0},app_pending_hotkey{0};
+static std::mutex app_hotkey_mutex;
+static std::string app_hotkey_selection;
+static bool app_overlay_key(const DFBInputEvent* event) {
+    if(!app_hotkey_armed.load())return false;
+    if(event->key_symbol==DIKS_HOME||event->key_symbol==DIKS_EXIT){
+        app_wake_symbol=0;app_pending_hotkey=0;
+        return false;
+    }
+    const auto hk=native_hotkeys::lookup(event->key_symbol);
+    if(!native_hotkeys::wakes_from_source(hk.kind))return false;
+    if(hk.kind==native_hotkeys::Kind::App&&hk.app_id){
+        std::lock_guard<std::mutex> l(app_hotkey_mutex);
+        if(app_hotkey_selection==hk.app_id)return false;
+    }
+    if(event->type==DIET_KEYPRESS){
+        if(event->flags&native_hotkeys::kRepeatFlag)return true;
+        // MTK9655 delivers two presses without a release while an app has focus;
+        // MTK9602 delivers press then release. Both complete cleanly here.
+        const int held=app_wake_symbol.load();
+        if(held!=event->key_symbol){
+            app_wake_symbol=event->key_symbol;
+            return true;
+        }
+    }else if(event->type==DIET_KEYRELEASE){
+        if(app_wake_symbol.load()!=event->key_symbol)return false;
+    }else{
+        return false;
+    }
+    app_wake_symbol=0;
+    app_pending_hotkey=event->key_symbol;
+    report("app-hotkey-switch");
+    capture_route("app-switch",std::to_string(app_hotkey_generation.load()),hk.app_id?hk.app_id:"");
+    return true;
+}
 template<class T> static T load_symbol(const char* name) {
     void* p=dlsym(RTLD_DEFAULT,name);
     if(!p){report("missing-symbol");_exit(125);}
@@ -130,6 +244,14 @@ class TrialApplication final : public AppInterface {
     pthread_mutex_t mutex_;
     pthread_cond_t released_;
     bool active_=false, quit_=false, paused_=false, clean_=true, focused_=false;
+    bool str_suspended_=false, str_focus_lost_=false;
+    std::atomic<bool> str_reacquire_focus_{false};
+    std::atomic<bool> str_redraw_{false};
+    using NotifyStatusFn = int(*)(void*,const std::string&,int);
+    void* apm_client_=nullptr;
+    NotifyStatusFn notify_status_=nullptr;
+    static constexpr int kStrSuspendReason=2;
+    static constexpr int kAppStatusFinishSuspend=8;
     pthread_t renderer_={};
     struct Key { enum launcher_key key; int down; } queue_[64];
     unsigned head_=0, count_=0;
@@ -195,6 +317,7 @@ public:
     }
     ~TrialApplication() override { pthread_cond_destroy(&released_); pthread_mutex_destroy(&mutex_); }
     std::string getName() override { return "launcher"; }
+    bool active() { pthread_mutex_lock(&mutex_);bool v=active_;pthread_mutex_unlock(&mutex_);return v; }
     bool focused() { pthread_mutex_lock(&mutex_);bool v=focused_;pthread_mutex_unlock(&mutex_);return v; }
     bool cancelled() { pthread_mutex_lock(&mutex_);bool v=quit_||paused_;pthread_mutex_unlock(&mutex_);return v||stopping; }
     bool accept_launcher_focus(int result) {
@@ -223,9 +346,14 @@ public:
     bool resume_owned() {
         pthread_mutex_lock(&mutex_);
         bool ok=!quit_&&!stopping&&!active_&&clean_;
-        if(ok){paused_=false;focused_=false;head_=0;count_=0;reset_press_paths();}
+        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);head_=0;count_=0;reset_press_paths();}
         pthread_mutex_unlock(&mutex_);return ok;
     }
+    void set_apm_status_client(void* client,NotifyStatusFn fn) {
+        pthread_mutex_lock(&mutex_);apm_client_=client;notify_status_=fn;pthread_mutex_unlock(&mutex_);
+    }
+    bool take_str_reacquire_focus() { return str_reacquire_focus_.exchange(false); }
+    bool take_str_redraw() { return str_redraw_.exchange(false); }
     bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
     int stop_graphics(bool terminal=false) {
         pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
@@ -257,22 +385,69 @@ public:
     int take_cec_vol_delta() { return cec_vol_delta_.exchange(0); }
     int onRunning(std::string a,std::string b) override { capture_route("running",a,b);report("running-notification");return alive()?0:-1; }
     int onGetFocus() override {
-        pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;if(ok)focused_=true;
+        pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;
+        if(ok){focused_=true;str_suspended_=false;str_focus_lost_=false;}
         pthread_mutex_unlock(&mutex_);report("focus-gained");return ok?0:-1;
     }
-    int onLostFocus() override { report("focus-lost");return stop_graphics(); }
+    int onLostFocus() override {
+        pthread_mutex_lock(&mutex_);
+        const bool in_str=str_suspended_;
+        if(in_str)str_focus_lost_=true;
+        const bool ok=!quit_&&!stopping;
+        pthread_mutex_unlock(&mutex_);
+        if(in_str){report("str-focus-lost");return ok?0:-1;}
+        report("focus-lost");return stop_graphics();
+    }
     int onResourceReady() override { report("resources-ready");return alive()?0:-1; }
     int onReleaseResource() override { report("release-request");return stop_graphics(); }
-    int onDestroy(std::string,std::string) override { return stop_graphics(true); }
-    int onDestroyEx(std::string,std::string) override { return stop_graphics(true); }
-    int onSuspend(std::string,std::string) override { return stop_graphics(); }
-    int onSuspendEx(std::string,std::string) override { return stop_graphics(); }
+    int onDestroy(std::string,std::string) override { report("destroy-cb");return stop_graphics(true); }
+    int onDestroyEx(std::string,std::string) override { report("destroy-ex-cb");return stop_graphics(true); }
+    int onSuspend(std::string,std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-suspend-cb":"suspend-cb");return in_str?(ok?0:-1):stop_graphics();
+    }
+    int onSuspendEx(std::string,std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-suspend-ex-cb":"suspend-ex-cb");return in_str?(ok?0:-1):stop_graphics();
+    }
     int onResume(std::string a,std::string b) override { capture_route("resume",a,b);return alive()?0:-1; }
     int onResumeEx(std::string a,std::string b) override { capture_route("resume-ex",a,b);return alive()?0:-1; }
-    int onSTRSuspending(std::string,APMSuspendReason_t) override { return stop_graphics(); }
-    int onSTRSuspend(std::string,APMSuspendReason_t) override { return stop_graphics(); }
-    int onSTRResume(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
-    int onSTRResuming(std::string,APMResumeReason_t) override { return cancelled()?-1:0; }
+    int onSTRSuspending(std::string,APMSuspendReason_t reason) override {
+        report_result("str-suspending",int(reason));
+        if(int(reason)==kStrSuspendReason){pthread_mutex_lock(&mutex_);str_suspended_=true;pthread_mutex_unlock(&mutex_);}
+        return alive()?0:-1;
+    }
+    int onSTRSuspend(std::string app_name,APMSuspendReason_t reason) override {
+        report_result("str-suspend",int(reason));
+        if(int(reason)==kStrSuspendReason){
+            void* c=nullptr;NotifyStatusFn fn=nullptr;
+            pthread_mutex_lock(&mutex_);str_suspended_=true;c=apm_client_;fn=notify_status_;pthread_mutex_unlock(&mutex_);
+            // Stock hisenseUI keeps DirectFB open across STR and reports APP_STATUS_FINISH_SUSPEND (8).
+            if(c&&fn)fn(c,app_name.empty()?getName():app_name,kAppStatusFinishSuspend);
+        }
+        return alive()?0:-1;
+    }
+    int finish_str_resume(APMResumeReason_t reason) {
+        pthread_mutex_lock(&mutex_);
+        const bool was_str=str_suspended_||int(reason)==kStrSuspendReason;
+        if(was_str){
+            str_suspended_=false;
+            if(str_focus_lost_){str_focus_lost_=false;str_reacquire_focus_.store(true);}
+        }
+        const bool ok=!quit_&&!stopping;
+        pthread_mutex_unlock(&mutex_);
+        if(was_str)str_redraw_.store(true);
+        return ok?0:-1;
+    }
+    int onSTRResume(std::string,APMResumeReason_t reason) override {
+        report_result("str-resume",int(reason));
+        return finish_str_resume(reason);
+    }
+    int onSTRResuming(std::string,APMResumeReason_t reason) override {
+        // Short standby (AppCurator IdleState -> WorkingState) sends onSTRSuspending -> onSTRResuming without onSTRResume.
+        report_result("str-resuming",int(reason));
+        return finish_str_resume(reason);
+    }
     int onUIAppStatusNotify(std::string a,std::string b) override { capture_route("status",a,b);report("status-notification");return 0; }
     int notifyAppEventMessage(std::string a,std::string event,std::string c) override {
         capture_route("event",a,event,c);
@@ -284,7 +459,10 @@ public:
         report(event=="register_ok"?"registration-notification":"app-notification");return 0;
     }
     int onGetAppStatus(std::string,std::string,std::string) override { return -1; }
-    int notifyClientSuspend(std::string) override { return stop_graphics(); }
+    int notifyClientSuspend(std::string) override {
+        pthread_mutex_lock(&mutex_);const bool in_str=str_suspended_;const bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);
+        report(in_str?"str-client-suspend":"client-suspend");return in_str?(ok?0:-1):stop_graphics();
+    }
     int notifyClientReady(std::string) override { return alive()?0:-1; }
     bool enqueue_hotkey(const DFBInputEvent* event,KeyPath path) {
         if(navigation_only||!event||source_home_armed.load())return false;
@@ -314,6 +492,7 @@ public:
         capture_route("key",std::to_string(event->type),std::to_string(event->key_symbol),
                       std::to_string(event->key_code)+","+std::to_string(event->key_id)+","+std::to_string(event->flags));
         if(source_overlay_key(event))return 0;
+        if(app_overlay_key(event))return 0;
         if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
             return enqueue_hotkey(event,KeyPath::Apm)?0:-1;
         // Qualified P1015 Enter callback: code 28, KEYCODE valid, symbol zero.
@@ -331,6 +510,9 @@ public:
         case DIKS_ENTER:case DIKS_OK:case DIKS_SELECT:
         case DIKS_BACK:case DIKS_HOME:case DIKS_EXIT:case DIKS_ESCAPE:
             return input(event,KeyPath::Apm)?0:-1;
+        case DIKS_CURSOR_UP:case DIKS_CURSOR_DOWN:case DIKS_CURSOR_LEFT:case DIKS_CURSOR_RIGHT:
+            // MTK9655 (rtype-cpu): arrows never arrive as DirectFB window events.
+            return apm_arrow_keys&&input(event,KeyPath::Apm)?0:-1;
         default:return -1;
         }
     }
@@ -444,13 +626,20 @@ static bool settings_trial_gesture=false;
 static bool native_hotkey_volume=false;
 static bool native_settings_physical(void*,native_settings::Contract id) {
     const auto* descriptor=native_settings::descriptor(id);
-    if(!descriptor||(descriptor->legacy<0&&!native_settings::pictureSoundScalar(id)))return false;
+    if(!descriptor)return false;
+    const bool isScalar=descriptor->legacy>=0||native_settings::pictureSoundScalar(id)||native_settings::systemCecAccessibilityScalar(id);
+    const bool isWorkflow=native_settings::inputLockContract(id)||native_settings::inputRenameContract(id)||
+        native_settings::channelEditContract(id)||native_settings::networkWorkflowContract(id)||
+        native_settings::bluetoothWorkflowContract(id)||native_settings::resetWorkflowContract(id)||
+        native_settings::tuningWorkflowContract(id);
+    if(!isScalar&&!isWorkflow)return false;
     native_settings_ownership();
     // The trial's single step is a supervised test input, not physical remote evidence.
     if(settings_trial)return settings_trial_gesture&&native_settings_owned&&id==native_settings::Contract::Volume;
     if(navigation_only||plex_trial)return false;
     if(native_hotkey_volume&&(id==native_settings::Contract::Volume||id==native_settings::Contract::Mute))
         return native_settings_owned;
+    if(isWorkflow)return native_settings_owned&&native_current_key==LAUNCH_SELECT;
     // Select confirms a reviewed value. Left/Right is the stock-style immediate
     // step, reachable only from an admitted scalar/choice row (Controller::step).
     return native_settings_owned&&(native_current_key==LAUNCH_SELECT||native_current_key==LAUNCH_LEFT||native_current_key==LAUNCH_RIGHT);
@@ -498,6 +687,18 @@ static bool native_source_select(const char* id,bool owned) {
     if(!selected)alvidaa_ui_resume(native_ui);
     return selected;
 }
+// Temporary stock TV Settings escape hatch (Action::Settings, kind 2). Same
+// physical-gesture, owned Drawing, settings-quiescence, UI suspension and
+// ui_gate barriers as apps/sources; emits a bounded request on FD 3 and stops
+// the UI cleanly so the root supervisor restores stock hisenseUI until return.
+static bool native_stock_settings_handoff(bool owned) {
+    if(!native_gesture||!owned)return false;
+    if(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui))return false;
+    if(!ui_gate.select(session->generation(),native_gesture,now_ms(),owned)){alvidaa_ui_resume(native_ui);return false;}
+    if(dprintf(3,"{\"stage\":\"stock-settings-request\",\"generation\":%u}\n",session->generation())<0){stopping=1;return false;}
+    stopping=1;
+    return true;
+}
 static int native_action(void*,int kind,const char* id,int physical) {
     if(navigation_only)return 0;
     if(plex_trial&&(kind!=0||!id||trial_app!=id||!native_gesture||session->generation()!=1))return 0;
@@ -506,6 +707,7 @@ static int native_action(void*,int kind,const char* id,int physical) {
     bool owned=native_ui&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled();
     if(!physical||!owned||!id)return 0;
     if(kind==1)return native_source_select(id,owned)?1:0;
+    if(kind==2&&strcmp(id,"stock-settings")==0)return native_stock_settings_handoff(owned)?1:0;
     // Scalar writes must use the qualified settings adapter, never send-status-only legacy calls.
     if(kind!=0||!native_gesture||strnlen(id,81)>80)return 0;
     const std::string route=model_service?model_service->ui_route(id):(strcmp(id,"42")==0?"42":"");
@@ -1014,10 +1216,20 @@ static DFBResult source_osd_draw(IDirectFBSurface* surface,int width,int height,
     }
     return result;
 }
+static void* apm_client=nullptr;
+static int (*apm_request_focus)(void*,const std::string&)=nullptr;
 static int source_osd_poll(void* context) {
+    if(application&&application->take_str_reacquire_focus()&&apm_client&&apm_request_focus){
+        const std::string name("launcher");
+        int focus=-1;
+        {SourceDeadline bound;focus=apm_request_focus(apm_client,name);}
+        report_result("str-focus-reacquired",focus);
+        if(!application->accept_launcher_focus(focus))return -1;
+    }
+    const bool wake_redraw=application&&application->take_str_redraw();
     const int changed=source_osd_launcher.poll(context);
     if(changed<0||changed>1)return changed;
-    if(!source_osd_hold())return source_osd.shown?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home: redraw the launcher.
+    if(!source_osd_hold())return (wake_redraw||source_osd.shown)?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home or STR wake: redraw the launcher.
     if(!source_osd.shown)return 1;
     if(!source_osd.released&&session->state()==NativeSession::Releasing){
         // The window is hidden and graphics stay ours: this is the source's
@@ -1111,6 +1323,12 @@ static void native_dispatch_one_hotkey(int symbol) {
         alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
         native_gesture=0;
     }else if(hk.kind==native_hotkeys::Kind::VolumeUp||hk.kind==native_hotkeys::Kind::VolumeDown||hk.kind==native_hotkeys::Kind::Mute){
+        if(native_settings_adapter){
+            native_settings_ownership();
+            const auto contract=hk.kind==native_hotkeys::Kind::Mute?native_settings::Contract::Mute:native_settings::Contract::Volume;
+            native_settings_adapter->waitFresh(contract,300);
+            native_settings_ownership();
+        }
         native_hotkey_volume=true;
         alvidaa_ui_hotkey(native_ui,int(hk.kind),hk.app_id,hk.name);
         native_hotkey_volume=false;
@@ -1120,10 +1338,15 @@ static void native_dispatch_one_hotkey(int symbol) {
 }
 static void native_dispatch_hotkeys() {
     if(!native_ui||!session||navigation_only||plex_trial||settings_trial||source_trial||journey_trial)return;
-    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->focused()||application->cancelled())return;
+    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->active()||!application->focused()||application->cancelled())return;
     const int wake=source_pending_hotkey.exchange(0);
     if(wake){
         native_dispatch_one_hotkey(wake);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    const int app_wake=app_pending_hotkey.exchange(0);
+    if(app_wake){
+        native_dispatch_one_hotkey(app_wake);
         if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
     }
     int symbol=0;
@@ -1148,6 +1371,18 @@ static int wait_ms(unsigned ms) {
     native_settings_ownership();
     settings_trial_tick();
     source_tick();
+    {
+        const bool in_native_app=session&&session->state()==NativeSession::Native&&
+            !source_home_armed.load()&&(!source_supervisor||!source_supervisor->active())&&
+            !navigation_only&&!plex_trial&&!settings_trial&&!source_trial&&!journey_trial;
+        if(in_native_app){
+            {std::lock_guard<std::mutex> l(app_hotkey_mutex);app_hotkey_selection=session->selection();}
+            app_hotkey_generation=session->generation();
+            app_hotkey_armed=true;
+        }else if(app_hotkey_armed.exchange(false)){
+            app_wake_symbol=0;
+        }
+    }
     source_trial_tick();
     journey_tick();
     static uint64_t next_inputs=0;
@@ -1230,6 +1465,8 @@ template<class T> static T graphics_symbol(void* library,const char* name) {
 static DFBResult create_graphics(IDirectFB** dfb) {
     *dfb=nullptr;
     void* library=dlopen("/mslib/libdirectfb-1.4.so.0.2.0",RTLD_NOW|RTLD_GLOBAL);
+    if(!library)library=dlopen("/vendor/lib/directfb/libdirectfb-1.4.so.0.2.0",RTLD_NOW|RTLD_GLOBAL);
+    if(!library)library=dlopen("libdirectfb-1.4.so.0",RTLD_NOW|RTLD_GLOBAL);
     if(!library){report("graphics-load-failed");return DFB_FAILURE;}
     auto version=graphics_symbol<const char*(*)(unsigned,unsigned,unsigned)>(library,"DirectFBCheckVersion");
     auto init=graphics_symbol<DFBResult(*)(int*,char***)>(library,"DirectFBInit");
@@ -1285,28 +1522,35 @@ int main(int argc,char** argv) {
     }
     pid_t parent=getppid();if(parent<=1||geteuid()!=0)return 125;
     struct rlimit core={0,0};if(setrlimit(RLIMIT_CORE,&core))return 125;
-    // The stock launcher belongs to fusion (3010). Clearing every group makes
-    // /dev/fusion0 (root:3010, 0660) inaccessible even while stock UI is alive.
-    // The next traced failure was /dev/fb0 EACCES (root:3013, 0660).
-    // Keep these two verified device groups, not stock's administrative caps.
+    // Keep the groups of the verified graphics nodes (graphics_nodes), never stock's admin caps.
+    gid_t groups[graphics_node_count]={};size_t group_count=0;
     if(!check){
-        const char* devices[]={"/dev/fusion0","/dev/fb0"};
-        for(unsigned i=0;i<2;++i){struct stat device={};if(lstat(devices[i],&device)||!graphics_device_matches(i,device))return 125;}
+        const bool extra_nodes=getenv("ALVIDAA_EXTRA_GRAPHICS_NODES")&&!strcmp(getenv("ALVIDAA_EXTRA_GRAPHICS_NODES"),"1");
+        struct stat node_stats[graphics_node_count]={},shm_dir_stat={};
+        const struct stat* nodes[graphics_node_count]={};
+        for(size_t i=0;i<graphics_node_count;++i){
+            if(graphics_nodes[i].extra&&!extra_nodes)continue;
+            if(!lstat(graphics_nodes[i].path,&node_stats[i]))nodes[i]=&node_stats[i];
+            else if(graphics_nodes[i].invalid_is_fatal&&errno!=ENOENT)return 125;
+        }
+        const bool shm_dir_found=extra_nodes&&!lstat(graphics_shm_dir,&shm_dir_stat);
+        if(!resolve_graphics_groups(nodes,extra_nodes,shm_dir_found?&shm_dir_stat:nullptr,groups,group_count))return 125;
     }
-    // The Mali driver node is root:mali (3016, 0660); stock hisenseUI holds that group.
-    // The launcher is GPU-only: always keep group 3016 when /dev/mali0 matches. Without it
-    // eglInitialize fails (TV trial fmtv-20261201T051511Z) and the UI exits with the error.
-    gid_t groups[3]={graphics_groups[0],graphics_groups[1],3016};size_t group_count=2;
-    struct stat mali={};
-    if(!check&&!lstat("/dev/mali0",&mali)&&S_ISCHR(mali.st_mode)&&mali.st_uid==0&&
-       mali.st_gid==3016&&(mali.st_mode&0060)==0060)group_count=3;
+    apm_arrow_keys=getenv("ALVIDAA_APM_ARROWS")&&!strcmp(getenv("ALVIDAA_APM_ARROWS"),"1");
+    if(const char* resident=getenv("ALVIDAA_RESIDENT_IDLE"))
+        if(strlen(resident)<=256)resident_idle_status=resident;
     if(setgroups(check?0:group_count,check?nullptr:groups)||setgid(311)||setuid(311))return 125;
     __user_cap_header_struct cap_header={_LINUX_CAPABILITY_VERSION_3,0};
     __user_cap_data_struct caps[2]={};
     if(syscall(SYS_capget,&cap_header,caps)||caps[0].effective||caps[1].effective)return 125;
     if(!check)report("uid311-graphics-groups-no-effective-capabilities");
     if(prctl(PR_SET_PDEATHSIG,SIGKILL)||getppid()!=parent||prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0))return 125;
-    if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":"hisenseUI",0,0,0))return 125;
+    const char* proc_name=resolve_process_name(getenv("ALVIDAA_PROC_NAME"));
+    if(prctl(PR_SET_NAME,(check||graphics_check)?"alvidaa-check":proc_name,0,0,0))return 125;
+    if(const char* hk_cfg=getenv("ALVIDAA_HOTKEY_CONFIG")){
+        const size_t hk_count=native_hotkeys::load_apm_ini_file(hk_cfg);
+        if(dprintf(3,"{\"stage\":\"hotkey-config-loaded\",\"count\":%u}\n",unsigned(hk_count))<0)stopping=1;
+    }
     if(!alvidaa_loader_prepare_client())return 125;
     struct sigaction sa={};sigemptyset(&sa.sa_mask);sa.sa_handler=deadline;
     if(sigaction(SIGALRM,&sa,nullptr))return 125;
@@ -1321,19 +1565,30 @@ int main(int argc,char** argv) {
     if(firmware_mode&&!capture_routes)return 125;
     boost::shared_ptr<TrialApplication> concrete(new TrialApplication);
     boost::shared_ptr<AppInterface> app=concrete;application=concrete.get();
-    for(const char* lib:{"/usr/local/lib/libframe.so","/usr/local/lib/libcsp-lmq-r2tcp.so","/usr/local/lib/libapp-manager-client.so"})
+    for(const char* lib:{"/usr/local/lib/libframe.so","/usr/local/lib/libapp-manager-client.so"})
         if(!dlopen(lib,RTLD_NOW|RTLD_GLOBAL)){report("load-failed");_exit(125);}
+    const auto queue_pref=native_model_abi::parse_queue_preference(getenv("ALVIDAA_IPC_QUEUE"));
+    const auto queue_family=native_model_abi::open_queue_library(queue_pref);
+    if(queue_family==native_model_abi::QueueFamily::Unknown){report("load-failed");_exit(125);}
+    const auto queue=native_model_abi::resolve_queue(native_model_abi::default_resolve,nullptr,queue_family);
+    if(!queue.valid()){report("ipc-transport-failed");_exit(125);}
+    if(dprintf(3,"{\"stage\":\"ipc-transport\",\"queue\":\"%s\"}\n",queue.family_name)<0)stopping=1;
     load_symbol<void(*)()>("cspOsalInitOnce")();load_symbol<void(*)()>("cspOsalInitThread")();load_symbol<void(*)()>("cspDebugInit")();
-    alignas(8) unsigned char proxy[0x1078]={},process[8]={};
+    // 0x2000-byte placement buffer gives headroom above MTK9602's 0x1078 lmq::Proxy for MTK9655 kmq::Proxy.
+    alignas(8) unsigned char proxy[0x2000]={},process[8]={};
     const std::string host("127.0.0.1"),port("12321"),name("launcher");
-    load_symbol<void(*)(void*,const std::string&,const std::string&,bool)>("_ZN3lmq2r23tcp5ProxyC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESA_b")(proxy,host,port,false);
-    if(load_symbol<int(*)(void*)>("_ZN3lmq2r23tcp5Proxy10initializeEv")(proxy))_exit(126);
-    void* server=load_symbol<void*(*)(void*)>("_ZN3lmq2r23tcp5Proxy9getServerEv")(proxy);if(!server)_exit(126);
+    queue.proxy_ctor(proxy,host,port,false);
+    if(queue.proxy_init(proxy))_exit(126);
+    void* server=queue.proxy_get_server(proxy);if(!server)_exit(126);
     load_symbol<void(*)(void*)>("_ZN5frame7Process11getInstanceEv")(process);
-    load_symbol<void(*)(void*,void*)>("_ZN5frame7Process12setLmqServerEP17_lmqServer_struct")(process,server);
+    queue.process_set_server(process,server);
     load_symbol<void(*)(void*)>("_ZN5frame7Process5spawnEv")(process);
     load_symbol<void(*)()>("_ZN2hs9apmclient14ApmClientProxy21CreateAppManagerProxyEv")();
     void* client=load_symbol<void*(*)()>("_ZN2hs9apmclient16AppManagerClient11getInstanceEv")();if(!client)_exit(126);
+    {
+        auto notify_status=reinterpret_cast<int(*)(void*,const std::string&,int)>(dlsym(RTLD_DEFAULT,"_ZN2hs9apmclient16AppManagerClient19notifyAppStatusInfoERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEENS_10appmanager15APPStatusInfo_tE"));
+        application->set_apm_status_client(client,notify_status);
+    }
     report("replacement-ready");
     if(model_check){bool ok=native_model_check(server,&stopping);report_result("model-check-complete",ok?0:-1);_exit(ok?0:126);}
     if(service_check){
@@ -1363,7 +1618,11 @@ int main(int argc,char** argv) {
     int registered=registration(client,name,app);report_result("registration-returned",registered);
     if(registered){report("registration-failed");_exit(126);}
     phase=REQUESTING_FOCUS;report("focus-requested");
-    int focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE")(client,name);
+    auto request_focus=load_symbol<int(*)(void*,const std::string&)>("_ZN2hs9apmclient16AppManagerClient12requestFocusERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE");
+#ifdef ALVIDAA_NATIVE_UI
+    apm_client=client;apm_request_focus=request_focus;
+#endif
+    int focus=request_focus(client,name);
     report_result("focus-request-returned",focus);
     if(!application->accept_launcher_focus(focus))stopping=1;
     else report("launcher-focus-request-accepted");
@@ -1418,7 +1677,7 @@ int main(int argc,char** argv) {
                     capture_route("app-status",target,value,std::to_string(status));
                     // "failed" is also not running: the TV reported browser/failed in
                     // owner session fmtv-20261118T093824Z and refused every app.
-                    idle=idle&&status==0&&(value=="stopped"||value=="failed");
+                    idle=idle&&status==0&&idle_app_status(target,value);
                 }
                 return idle&&!stopping;
             });
@@ -1438,6 +1697,15 @@ int main(int argc,char** argv) {
     settings_qualification.serializedWorkerReads=true;
     settings_qualification.legacyScalarObservedWrites=true;
     settings_qualification.pictureSoundScalarObservedWrites=true;
+    settings_qualification.systemCecAccessibilityScalarObservedWrites=true;
+    settings_qualification.inputLockWrites=true;
+    settings_qualification.inputRenameWorkflows=true;
+    settings_qualification.channelEditWorkflows=true;
+    settings_qualification.networkWorkflows=true;
+    settings_qualification.bluetoothWorkflows=true;
+    settings_qualification.resetWorkflows=true;
+    settings_qualification.tuningWorkflows=true;
+    settings_qualification.eagerCapabilityDiscovery=true;
     std::unique_ptr<NativeSettingsRpc> settings_rpc;
     std::unique_ptr<SettingsAdapter> settings_owner;
     if((!navigation_only||settings_trial)&&!plex_trial&&model_service&&settings_qualification.serializedWorkerReads){
@@ -1513,6 +1781,7 @@ int main(int argc,char** argv) {
 #endif
                     ui_gate.invalidate();
                     source_pending_hotkey=0;source_wake_symbol=0;source_home_held=false;
+                    app_pending_hotkey=0;app_wake_symbol=0;app_hotkey_armed=false;
                 }else
 #endif
                 result=launcher_run_owned_model(dfb,1,0,&clock,next_key,&persistent_model);

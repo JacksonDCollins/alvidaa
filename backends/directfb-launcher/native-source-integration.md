@@ -44,26 +44,16 @@ VIDAA itself uses. The single production switch is
    fails on an action error for our request, arms Home while the input is shown
    and calls `Supervisor::home` on a physical Home press/release pair received
    through APM `onKeyEvent`.
-5. The Plex broker (`native_service.cjs`) ignores `source:*` session rows and
-   model events for that generation; source lifecycles never pass through it.
+5. The standalone broker skips `source:*` session rows; the source controller
+   owns that handoff.
 
 Any post-admission failure blocks the shared session; the process exits and the
 existing controller recovery restores stock.
 
 ## Bounded TV trial
 
-`run-fmtv.py --execute --source-trial [--source-input HDMI1|HDMI2|HDMI3|AVS|TV]`
-starts `--replacement-fmtv-source-trial` (production UI and source stack).
-After the first frame the controller sends `ui-source-trial 1 <input|->`; the
-native process then emits `source-trial-initial`, activates the Dock tile with an
-injected Select gesture, emits `source-trial-submitted` and `source-trial-active`,
-holds 5 s with graphics released, injects Home through `source_home` (labelled
-`injected-test-input`; a physical Home is only logged as `source-home-key`),
-waits for the generation-2 redraw, emits `source-trial-returned` and
-`source-trial-completed`, then closes its own window for the ordinary
-release/unregister exit (code 0). The default input is the model's current input
-when it is a listed external input. Raw `input.current` changes are logged as
-`source-model-event`.
+The former Node-driven scripted input trial is retired. Use the standalone
+bounded `trial` and the physical remote to check input selection and Home return.
 
 ## Transport/lifetime contract
 

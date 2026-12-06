@@ -4,6 +4,7 @@
 // for the C++ DirectFB launcher supervisor (C++11, header-only).
 
 #include "../alvidaa/vendor/picojson.h"
+#include "../model_record.hpp"
 
 #include <cerrno>
 #include <climits>
@@ -105,47 +106,16 @@ inline bool is_simple_model_value(const std::string& v) {
     return true;
 }
 
-// Strict equivalent of native_service.cjs::decode(hex, keys).
-// Rejects duplicate keys, escapes, unknown keys, and oversized payloads.
+// Hex-encoded model record (tvSource current / app status). keys are the
+// required keys; the shared rule in model_record.hpp tolerates unknown scalar
+// members and rejects duplicates, escapes, nesting and oversized payloads.
 inline bool decode_model_object(const std::string& hex,
                                 const std::vector<std::string>& keys,
                                 std::map<std::string, std::string>& out) {
     if (hex.size() > 2048 || (hex.size() & 1u) != 0) return false;
     std::string text;
     if (!hex_decode_utf8(hex, 1024, text)) return false;
-    // Reject any backslash escapes before parsing (simple identifiers only).
-    if (text.find('\\') != std::string::npos) return false;
-    picojson::value root;
-    if (!parse_json(text, root) || !root.is<picojson::object>()) return false;
-    const picojson::object& obj = root.get<picojson::object>();
-    if (obj.size() != keys.size()) return false;
-    std::map<std::string, std::string> result;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        picojson::object::const_iterator it = obj.find(keys[i]);
-        if (it == obj.end() || !it->second.is<std::string>()) return false;
-        const std::string& val = it->second.get<std::string>();
-        if (!is_simple_model_value(val)) return false;
-        result[keys[i]] = val;
-    }
-    // Strip ASCII whitespace from input and ensure exact byte count matches
-    // canonical JSON (prevents duplicate keys from slipping past picojson).
-    std::string stripped;
-    stripped.reserve(text.size());
-    for (size_t i = 0; i < text.size(); ++i) {
-        char c = text[i];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') continue;
-        stripped.push_back(c);
-    }
-    // Reconstruct canonical compact JSON in key order from stripped input by
-    // verifying no extra tokens exist (exact length + every "k":"v" present once).
-    size_t expected_len = 2;  // '{' and '}'
-    if (!keys.empty()) expected_len += keys.size() - 1;  // commas
-    for (std::map<std::string, std::string>::const_iterator it = result.begin(); it != result.end(); ++it) {
-        expected_len += 2 + it->first.size() + 1 + 2 + it->second.size();  // "k":"v"
-    }
-    if (stripped.size() != expected_len) return false;
-    out.swap(result);
-    return true;
+    return alvidaa_model_record::decode(text, keys, out);
 }
 
 inline bool is_decimal_digits(const std::string& s, size_t min_len, size_t max_len, bool allow_leading_zero) {
@@ -223,6 +193,8 @@ struct FileReadPolicy {
     bool check_uid;
     uid_t uid;
     bool allow_uid_zero_or_uid;
+    bool allow_alt_uid;
+    uid_t alt_uid;
     bool check_gid;
     gid_t gid;
     bool check_nlink_one;
@@ -238,6 +210,8 @@ struct FileReadPolicy {
           check_uid(false),
           uid(0),
           allow_uid_zero_or_uid(false),
+          allow_alt_uid(false),
+          alt_uid(0),
           check_gid(false),
           gid(0),
           check_nlink_one(false),
@@ -260,9 +234,10 @@ inline bool same_stat_identity(const struct stat& a, const struct stat& b) {
 inline bool read_file_checked(const std::string& path,
                               const FileReadPolicy& policy,
                               std::string& out_bytes,
-                              int* out_errno = nullptr) {
+                              int* out_errno = nullptr,
+                              int dir_fd = AT_FDCWD) {
     if (out_errno) *out_errno = 0;
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = openat(dir_fd, path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         if (out_errno) *out_errno = errno;
         return false;
@@ -278,7 +253,8 @@ inline bool read_file_checked(const std::string& path,
     }
     if (policy.check_uid) {
         bool uid_ok = (before.st_uid == policy.uid) ||
-                      (policy.allow_uid_zero_or_uid && before.st_uid == 0);
+                      (policy.allow_uid_zero_or_uid && before.st_uid == 0) ||
+                      (policy.allow_alt_uid && before.st_uid == policy.alt_uid);
         if (!uid_ok) {
             close(fd);
             return false;
@@ -323,7 +299,7 @@ inline bool read_file_checked(const std::string& path,
 
     if (policy.verify_lstat_path) {
         struct stat lst = {};
-        if (lstat(path.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode) ||
+        if (fstatat(dir_fd, path.c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(lst.st_mode) ||
             lst.st_dev != before.st_dev || lst.st_ino != before.st_ino) {
             return false;
         }

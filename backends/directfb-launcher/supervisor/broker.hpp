@@ -53,16 +53,21 @@ public:
     struct Callbacks {
         std::function<void(const std::string&)> send;
         std::function<bool(const std::string&)> qualify;
+        // Qualification for an already-running app (exit/return/app-message).
+        // Omits the launch memory floor so returning from heavy resident apps
+        // succeeds in place instead of failing the broker. Defaults to qualify.
+        std::function<bool(const std::string&)> qualify_active;
         std::function<uint64_t()> now_ms;
         std::function<void(const std::string&)> log_json;
     };
 
     NativeBroker(const Callbacks& cb,
                  const BrowserApps* browser_apps,
-                 bool allow_exit = true)
+                 bool allow_exit = true, const std::string& profile_id = "")
         : cb_(cb),
           browser_apps_(browser_apps),
           allow_exit_(allow_exit),
+          qda_idle_profile_(profile_id == "mtk9602-hisenseui" || profile_id == "auto-hisenseui"),
           route_("42"),
           app_id_("42"),
           source_name_("browser"),
@@ -114,10 +119,33 @@ public:
     bool settle_armed() const { return settle_armed_; }
     uint64_t settle_deadline_ms() const { return settle_deadline_ms_; }
 
-    bool fail() {
+    // The UI ended its session itself; its reason is a short fixed word, not vendor data.
+    void log_session_end(const std::string& action, const std::string& detail) {
+        if (!cb_.log_json) return;
+        picojson::object o;
+        o["stage"] = picojson::value(std::string("session-ended"));
+        o["action"] = picojson::value(action);
+        o["detail"] = picojson::value(detail.substr(0, 64));
+        o["pending"] = picojson::value(pending_);
+        o["native"] = picojson::value(native_);
+        o["route"] = picojson::value(route_);
+        cb_.log_json(picojson::value(o).serialize());
+    }
+
+    // The caller's line and the row being handled name which rule failed in the log.
+    bool fail(int line = __builtin_LINE()) {
         cancel_settle();
         if (!failed_) {
             failed_ = true;
+            if (cb_.log_json) {
+                picojson::object o;
+                o["stage"] = picojson::value(std::string("broker-fail"));
+                o["line"] = picojson::value(static_cast<double>(line));
+                o["row"] = picojson::value(row_stage_);
+                o["pending"] = picojson::value(pending_);
+                o["native"] = picojson::value(native_);
+                cb_.log_json(picojson::value(o).serialize());
+            }
             if (cb_.send) {
                 cb_.send("cancel\n");
             }
@@ -146,6 +174,9 @@ public:
         if (failed_) return false;
         std::string stage;
         if (!json_string(row, "stage", stage)) return true;
+        row_stage_ = stage;
+        std::string action;
+        if (json_string(row, "action", action) && action.size() <= 32) row_stage_ += ":" + action;
 
         if (stage == "session") {
             return handle_session(row);
@@ -219,6 +250,15 @@ public:
         std::string cb_kind;
         if (!json_string(route, "callback", cb_kind)) return true;
 
+        if (cb_kind == "app-status") {
+            // Remembered only to explain a refused launch in the log; never an input to a decision.
+            std::string a_hex, b_hex, target, value;
+            if (json_string(route, "a", a_hex) && json_string(route, "b", b_hex) &&
+                hex_decode_utf8(a_hex, 32, target) && hex_decode_utf8(b_hex, 32, value) &&
+                (idle_app_status_.size() < 8 || idle_app_status_.count(target))) {
+                idle_app_status_[target] = value;
+            }
+        }
         if (cb_kind == "key") {
             if (!allow_exit_ || !native_ || exit_requested_) return true;
             bool mal1 = false, mal2 = false;
@@ -227,12 +267,30 @@ public:
             if (mal1 || mal2) return fail();
             int type = ex ? ex : hm;
             std::string key = ex ? "exit" : (hm ? "home" : "");
-            if (type == 1) exit_held_ = key;
-            if (type == 2 && !key.empty() && exit_held_ == key) {
+            // A release completes the press (MTK9602). MTK9655 never forwards a release
+            // while an app has focus but delivers every press twice, so a second press of
+            // the held key completes it too. A lone press still waits.
+            bool complete = !key.empty() && exit_held_ == key && (type == 1 || type == 2);
+            if (type == 1 && !complete) exit_held_ = key;
+            if (complete) {
                 exit_held_.clear();
                 exit_key_pending_ = true;
                 pump_app();
             }
+            return true;
+        }
+        if (cb_kind == "app-switch") {
+            if (!allow_exit_ || !native_ || exit_requested_) return true;
+            std::string a_hex, gen_str;
+            uint64_t gen_val = 0;
+            if (!json_string(route, "a", a_hex) || !hex_decode_utf8(a_hex, 32, gen_str) ||
+                !parse_u64_strict(gen_str, gen_val)) {
+                return fail();
+            }
+            if (gen_val != generation_) return true;
+            exit_held_.clear();
+            exit_key_pending_ = true;
+            pump_app();
             return true;
         }
 
@@ -277,7 +335,7 @@ public:
 
     bool request_exit() {
         if (!allow_exit_ || !native_ || !pending_.empty() || exit_requested_ || failed_) return false;
-        if (!qualified()) return fail();
+        if (!qualified_active()) return fail();
         exit_requested_ = true;
         pending_ = "exit";
         cancel_settle();
@@ -302,6 +360,10 @@ private:
         return cb_.qualify && cb_.qualify(route_);
     }
 
+    bool qualified_active() const {
+        return cb_.qualify_active ? cb_.qualify_active(route_) : qualified();
+    }
+
     uint64_t now_ms() const {
         return cb_.now_ms ? cb_.now_ms() : 0;
     }
@@ -311,16 +373,15 @@ private:
                (catalog_app_.valid && catalog_app_.is_native && app_status == "paused");
     }
 
-    bool is_our_app_status_id(const std::string& status_app_id) const {
-        return status_app_id == app_id_ ||
-               (catalog_app_.valid && catalog_app_.is_native &&
-                !native_status_id_.empty() && status_app_id == native_status_id_);
+    // Native status is shared telemetry. Identity comes from the requested source and
+    // session; browser routes additionally carry the app ID we submitted.
+    bool status_compatible(const std::string& id) const {
+        return (catalog_app_.valid && catalog_app_.is_native) || id == app_id_;
     }
 
-    bool model_left(const std::string& cur_source,
-                    const std::string& st_app_id,
-                    const std::string& st_status) const {
-        return cur_source != source_name_ && is_our_app_status_id(st_app_id) && is_left_status(st_status);
+    bool model_left(const std::string& cur_source, const std::string& cur_session,
+                    const std::string& st_app_id, const std::string& st_status) const {
+        return resting_source(cur_source, cur_session) && status_compatible(st_app_id) && is_left_status(st_status);
     }
 
     bool own_source(const std::string& cur_source, const std::string& cur_session) const {
@@ -337,10 +398,42 @@ private:
 
     bool state_left(const std::string& cur_source, const std::string& cur_session,
                     const std::string& st_app_id, const std::string& st_status) const {
-        return state_rule() && current_.valid && status_.valid &&
-               current_.revision > active_revision_ && status_.revision > active_revision_ &&
-               resting_source(cur_source, cur_session) &&
-               is_our_app_status_id(st_app_id) && is_left_status(st_status);
+        if (!state_rule() || !current_.valid || !status_.valid || status_.revision <= active_revision_ ||
+            !status_compatible(st_app_id) || !is_left_status(st_status)) {
+            return false;
+        }
+        if (current_.revision > active_revision_ && resting_source(cur_source, cur_session)) return true;
+        // A browser app that closed itself (window.close(), exitByUser) reports "stopped", but
+        // without the stock home screen nothing moves the current source off our launch
+        // (MTK9655, rtype-cpu). The source still being our own launch is then a rest state.
+        return !catalog_app_.is_native && st_status == "stopped" && own_source(cur_source, cur_session);
+    }
+
+    // While our app runs the TV's single app-status record is also written by others: a
+    // background service reporting "stopped" (ambilight), or an app ours handed off to
+    // reporting while the current source is still our launch (DMP "started" for a stream
+    // given to the TV's player). Neither says anything about our app, so the broker keeps
+    // our app's last status (MTK9655, rtype-cpu). An app that really takes the screen
+    // moves the current source, and then the record is not foreign any more.
+    bool foreign_status(const std::string& st_app_id, const std::string& st_status,
+                        const std::string& cur_source, const std::string& cur_session) const {
+        return native_ && !(catalog_app_.valid && catalog_app_.is_native) && status_.valid && status_.has_value &&
+               status_.app_id == app_id_ && st_app_id != app_id_ &&
+               (st_status == "stopped" || own_source(cur_source, cur_session));
+    }
+
+    void log_foreign_status(const std::string& st_app_id, const std::string& st_status) {
+        if (!cb_.log_json) return;
+        std::string key = "foreign " + st_app_id + " " + st_status;
+        if (wait_logged_.find(key) != wait_logged_.end() || wait_logged_.size() >= 16) return;
+        wait_logged_.insert(key);
+        picojson::object o;
+        o["stage"] = picojson::value(std::string("native-status-ignored"));
+        o["appId"] = picojson::value(app_id_);
+        o["generation"] = picojson::value(double(generation_));
+        o["statusAppId"] = picojson::value(st_app_id);
+        o["appStatus"] = picojson::value(st_status);
+        cb_.log_json(picojson::value(o).serialize());
     }
 
     bool state_left_current() const {
@@ -356,7 +449,7 @@ private:
                status_.revision > exit_snapshot_revision_ &&
                current_.session_id == std::to_string(exit_timestamp_) &&
                current_.source_name == "None" &&
-               is_our_app_status_id(status_.app_id) && is_left_status(status_.app_status);
+               status_compatible(status_.app_id) && is_left_status(status_.app_status);
     }
 
     void cancel_settle() {
@@ -416,7 +509,7 @@ private:
         if (settle_armed_ && key == settle_key_) return;
         cancel_settle();
         bool holding = own_source(current_.source_name, current_.session_id);
-        if (left_at_ == 0 && !(holding && is_our_app_status_id(status_.app_id) && status_.app_status == "started")) {
+        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && status_.app_status == "started")) {
             left_at_ = now_ms();
         }
         if (state_left_current()) {
@@ -473,7 +566,7 @@ private:
 
     void submit_exit() {
         if (!exit_profile_.valid || !has_exit_snapshot_) return;
-        if (!native_ || pending_ != "exit" || revision_ > exit_snapshot_revision_ || !qualified()) {
+        if (!native_ || pending_ != "exit" || revision_ > exit_snapshot_revision_ || !qualified_active()) {
             fail();
             return;
         }
@@ -547,7 +640,6 @@ private:
         active_revision_ = 0;
         self_returning_ = false;
         self_return_retries_ = 0;
-        native_status_id_.clear();
         left_at_ = 0;
         wait_logged_.clear();
         has_return_receipt_ = false;
@@ -566,7 +658,7 @@ private:
             return true;
         }
         if (source_generation_ != 0 && has_gen && gen == source_generation_) {
-            if (action == "stop" || action == "failure") failed_ = true;
+            if (action == "stop" || action == "failure") { log_session_end(action, detail); failed_ = true; }
             return true;
         }
         if (source_generation_ != 0 && has_gen && gen > source_generation_) {
@@ -575,7 +667,7 @@ private:
 
         if (action == "prepare") {
             bool catalog_route = (browser_apps_ != nullptr) && detail != "42" &&
-                                 is_decimal_digits(detail, 1, 16, false);
+                                 (is_decimal_digits(detail, 1, 16, false) || is_side_loaded_tile_id(detail));
             if (!has_gen || gen == 0 || (detail != route_ && !catalog_route && detail != "42")) {
                 return fail();
             }
@@ -662,6 +754,7 @@ private:
             return true;
         }
         if (action == "stop" || action == "failure") {
+            log_session_end(action, detail);
             failed_ = true;
             return true;
         }
@@ -704,9 +797,17 @@ private:
             keys.push_back("appId");
             keys.push_back("appStatus");
             std::map<std::string, std::string> decoded;
+            bool decoded_ok = decode_model_object(value_hex, keys, decoded);
+            const bool cur_known = current_.valid && current_.has_value;
+            if (decoded_ok && foreign_status(decoded["appId"], decoded["appStatus"],
+                                             cur_known ? current_.source_name : std::string(),
+                                             cur_known ? current_.session_id : std::string())) {
+                log_foreign_status(decoded["appId"], decoded["appStatus"]);
+                return true;
+            }
             status_.valid = true;
             status_.revision = rev;
-            if (decode_model_object(value_hex, keys, decoded)) {
+            if (decoded_ok) {
                 status_.has_value = true;
                 status_.app_id = decoded["appId"];
                 status_.app_status = decoded["appStatus"];
@@ -774,6 +875,11 @@ private:
         bool decoded_ok = decode_model_object(cur_hex, cur_keys, cur_map) &&
                           decode_model_object(st_hex, st_keys, st_map);
         if (!decoded_ok && pending_ != "prepare") return fail();
+        if (decoded_ok && foreign_status(st_map["appId"], st_map["appStatus"], cur_map["sourceName"], cur_map["sessionId"])) {
+            log_foreign_status(st_map["appId"], st_map["appStatus"]);
+            st_map["appId"] = status_.app_id;
+            st_map["appStatus"] = status_.app_status;
+        }
 
         std::string pending = pending_;
         pending_.clear();
@@ -785,7 +891,13 @@ private:
                 const std::string& st_st = st_map["appStatus"];
                 idle_status = (st_st == "stopped") ||
                               (st_id == "launcher" && st_st == "registered") ||
+                              // MTK9655: this background service registers with APM after the
+                              // launcher and was seen as the last status app (rtype-cpu).
+                              (st_id == "ai_manager" && st_st == "registered") ||
                               (st_id == "AirPlayDaemon" && st_st == "started") ||
+                              // P1015 boot Home: the shared status retains paused QDA while dmp is current.
+                              (qda_idle_profile_ && cur_map["sourceName"] == "dmp" &&
+                               st_id == "QDA" && st_st == "paused") ||
                               (st_st == "paused" && browser_apps_ != nullptr && is_native_family_status_id(st_id));
             }
             admitted_ = decoded_ok && policy && profile_provided && idle_apps_stopped &&
@@ -798,6 +910,30 @@ private:
                 prepared_source_ = cur_map["sourceName"];
                 prepared_app_id_ = st_map["appId"];
                 prepared_app_status_ = st_map["appStatus"];
+            }
+            if (!admitted_ && cb_.log_json) {
+                // A refusal shows the user only a generic notice: record which gate said no.
+                picojson::object o;
+                o["stage"] = picojson::value(std::string("native-launch-refused"));
+                o["route"] = picojson::value(route_);
+                o["decoded"] = picojson::value(decoded_ok);
+                o["policy"] = picojson::value(bool(policy));
+                o["profileProvided"] = picojson::value(bool(profile_provided));
+                o["idleAppsStopped"] = picojson::value(idle_apps_stopped);
+                o["idleStatus"] = picojson::value(idle_status);
+                o["sourceFree"] = picojson::value(cur_map["sourceName"] != source_name_);
+                o["catalogApp"] = picojson::value(route_ == "42" || catalog_app_.valid);
+                o["qualified"] = picojson::value(qualified());
+                o["sourceName"] = picojson::value(cur_map["sourceName"]);
+                o["statusAppId"] = picojson::value(st_map["appId"]);
+                o["appStatus"] = picojson::value(st_map["appStatus"]);
+                std::string apps;
+                for (std::map<std::string, std::string>::const_iterator it = idle_app_status_.begin();
+                     it != idle_app_status_.end(); ++it) {
+                    apps += (apps.empty() ? "" : ",") + it->first + "=" + it->second;
+                }
+                o["appStatuses"] = picojson::value(apps);
+                cb_.log_json(picojson::value(o).serialize());
             }
             send_line("admit " + std::to_string(generation_) + (admitted_ ? " 1\n" : " 0\n"));
             return true;
@@ -821,9 +957,9 @@ private:
         }
 
         if (pending == "return") {
-            if (!native_ || !exit_observed() || !profile_provided || !qualified() ||
+            if (!native_ || !exit_observed() || !profile_provided || !qualified_active() ||
                 cur_session != std::to_string(exit_timestamp_) || cur_source != "None" ||
-                !is_our_app_status_id(st_app_id) || !is_left_status(st_status)) {
+                !status_compatible(st_app_id) || !is_left_status(st_status)) {
                 return fail();
             }
             return_current_session_ = cur_session;
@@ -841,13 +977,13 @@ private:
 
         if (pending == "self-return") {
             bool home = exit_requested_;
-            if (!native_ || !self_returning_ || !allow_exit_ || !profile_provided || !qualified()) {
+            if (!native_ || !self_returning_ || !allow_exit_ || !profile_provided || !qualified_active()) {
                 return fail();
             }
             if (home) {
                 if (!idle_apps_stopped || !current_.valid || !status_.valid ||
                     current_.revision <= active_revision_ || status_.revision <= active_revision_ ||
-                    !model_left(cur_source, st_app_id, st_status)) {
+                    !model_left(cur_source, cur_session, st_app_id, st_status)) {
                     return fail();
                 }
             } else {
@@ -869,23 +1005,18 @@ private:
         }
 
         // activation / exit / app-message
-        if (catalog_app_.valid && catalog_app_.is_native && native_status_id_.empty() &&
-            cur_session == std::to_string(timestamp_) && cur_source == source_name_ &&
-            st_status == "started" && st_app_id != "launcher" && st_app_id != app_id_) {
-            native_status_id_ = st_app_id;
-        }
         bool active = current_.valid && current_.has_value && status_.valid && status_.has_value &&
                       current_.revision > baseline_ && status_.revision > baseline_ &&
                       cur_session == std::to_string(timestamp_) && cur_source == source_name_ &&
-                      is_our_app_status_id(st_app_id) && st_status == "started" &&
+                      status_compatible(st_app_id) && st_status == "started" &&
                       current_.session_id == cur_session && current_.source_name == cur_source &&
-                      status_.app_id == st_app_id && status_.app_status == st_status;
+                      status_compatible(status_.app_id) && status_.app_status == st_status;
 
         if (pending == "exit") {
             if (!active && allow_exit_ && native_ && profile_provided && idle_apps_stopped &&
-                qualified() && current_.valid && status_.valid &&
+                qualified_active() && current_.valid && status_.valid &&
                 current_.revision > active_revision_ && status_.revision > active_revision_ &&
-                model_left(cur_source, st_app_id, st_status)) {
+                model_left(cur_source, cur_session, st_app_id, st_status)) {
                 self_returning_ = true;
                 pending_ = "self-return";
                 send_model("self-return-snapshot");
@@ -900,7 +1031,7 @@ private:
         }
 
         if (pending == "app-message") {
-            if (!active || !native_ || !profile_provided || !qualified() ||
+            if (!active || !native_ || !profile_provided || !qualified_active() ||
                 !has_active_app_request_ || !browser_apps_) {
                 return fail();
             }
@@ -917,6 +1048,16 @@ private:
         }
 
         // activation
+        if (!active) {
+            // Says which condition a launch that never confirms is stuck on (finding 151).
+            const bool session_ok = cur_session == std::to_string(timestamp_);
+            const bool fresh = current_.valid && status_.valid &&
+                               current_.revision > baseline_ && status_.revision > baseline_;
+            log_waiting(std::string("activation") + (session_ok ? "" : " session") + (fresh ? "" : " stale") +
+                            (cur_source == source_name_ ? "" : " source") +
+                            (status_compatible(st_app_id) ? "" : " app"),
+                        cur_source, st_app_id, st_status);
+        }
         activated_ = active;
         if (activated_) active_revision_ = rev;
         send_line("state " + std::to_string(generation_) + " " + (active ? route_ : std::string("none")) +
@@ -927,6 +1068,7 @@ private:
     Callbacks cb_;
     const BrowserApps* browser_apps_;
     bool allow_exit_;
+    const bool qda_idle_profile_;
 
     ResolvedApp catalog_app_;
     std::string route_;
@@ -982,13 +1124,14 @@ private:
     uint32_t active_revision_;
     bool self_returning_;
     int self_return_retries_;
-    std::string native_status_id_;
     bool settle_armed_;
     uint64_t settle_deadline_ms_;
     uint32_t settle_generation_;
     std::string settle_key_;
     uint64_t left_at_;
     std::set<std::string> wait_logged_;
+    std::string row_stage_;
+    std::map<std::string, std::string> idle_app_status_;
     bool has_return_receipt_;
     std::string return_receipt_rule_;
     std::string return_receipt_source_;
