@@ -39,6 +39,8 @@ Two honest limits:
 - **It is not a content filter or parental control.** alvidaa clears the sponsored tiles and recommendations *on the home screen* — the first thing you see every time the TV wakes — but it does **not** filter ads or content *inside* apps. Use each app's own parental settings for that.
 - **Network ads and telemetry are a separate job.** Pair it with DNS blocking on your router (see the [quickstart](#quickstart--the-launcher)) to stop the data leaving the TV.
 
+**Will Netflix, Disney+ and 4K still work?** Yes. alvidaa launches the TV's own streaming apps through the vendor's app service — exactly the way the stock home does — so they keep using the TV's licensed **Widevine / PlayReady** DRM and play at the same quality, 4K and HDR included. There is no "root drops Netflix to SD" effect here: alvidaa never circumvents DRM, and even the rooted lanes write only to the TV's user storage, never its signed system partitions or secure boot, so the DRM stack is left intact. The flip side of not touching DRM is that these services **can't** be moved into a custom or third-party app (the keys live inside the vendor stack) — alvidaa doesn't try, and nothing here helps pirate content.
+
 ---
 
 ## Requirements
