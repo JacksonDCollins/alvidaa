@@ -43,7 +43,9 @@ void handle_return_signal(int sig) {
     g_return_signal = sig;
 }
 
-void emit_json(const picojson::object& o) {
+// Every log line carries wall-clock ms so events can be matched to what the owner saw.
+void emit_json(picojson::object o) {
+    o["tMs"] = picojson::value(static_cast<double>(wall_ms()));
     std::string line = picojson::value(o).serialize();
     line.push_back('\n');
     ssize_t unused = write(STDOUT_FILENO, line.data(), line.size());
@@ -1260,29 +1262,59 @@ int run_supervisor(const CliOptions& opt) {
         bcb.send = [&](const std::string& line) {
             if (fd6_w >= 0) write_all_best_effort(fd6_w, line);
         };
-        bcb.qualify = [&](const std::string& route) -> bool {
-            if (!ready || !registered || !first_frame || child_exited) return false;
+        // Logged once per change: a refused launch otherwise says only "qualified:false".
+        std::string qualify_refusal;
+        auto qualify_reason = [&](const std::string& route) -> std::string {
+            if (!ready || !registered || !first_frame || child_exited) return "ui-not-ready";
             if (opt.guard.check_memory_floor &&
                 read_mem_available_kib(opt.guard.meminfo_path) < opt.guard.runtime_mem_kib) {
-                return false;
+                return "memory-floor";
             }
             if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
-                return false;
+                return "stock-ui-present";
             }
             ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
-            if (!same_identity(cur, ui_id)) return false;
-            return (route == "42") ? browser_apps.check_plex_profile() : browser_apps.check_browser_firmware();
+            if (!same_identity(cur, ui_id)) return "ui-identity";
+            return ((route == "42") ? browser_apps.check_plex_profile() : browser_apps.check_browser_firmware())
+                       ? "" : "firmware-pins";
+        };
+        bcb.qualify = [&](const std::string& route) -> bool {
+            const std::string reason = qualify_reason(route);
+            if (reason != qualify_refusal) {
+                qualify_refusal = reason;
+                if (!reason.empty()) emit_stage("qualify-refused", reason);
+            }
+            return reason.empty();
         };
         bcb.now_ms = []() -> uint64_t { return wall_ms(); };
         bcb.log_json = [](const std::string& line) {
-            std::string s = line + "\n";
-            ssize_t unused = write(STDOUT_FILENO, s.data(), s.size());
-            (void)unused;
+            picojson::value v;
+            if (parse_json(line, v) && v.is<picojson::object>()) emit_json(v.get<picojson::object>());
         };
         NativeBroker broker(bcb, &browser_apps, true, opt.profile_id);
 
         std::string pending3, pending8;
         char drain_buf[4096];
+        // Last few UI reports, written to the log only when the UI fails: stage names and
+        // small scalar fields, never model payloads. Says why a render loop returned.
+        std::vector<std::string> ui_trail;
+        auto note_ui = [&](const picojson::object& obj) {
+            std::string stage;
+            if (!json_string(obj, "stage", stage) || stage.size() > 48 || stage.compare(0, 13, "native-model-") == 0) return;
+            std::string entry = stage;
+            for (const char* key : {"action", "detail", "reason", "phase"}) {
+                std::string text;
+                if (json_string(obj, key, text) && text.size() <= 48) entry += std::string(" ") + key + "=" + text;
+            }
+            for (const char* key : {"result", "generation"}) {
+                picojson::object::const_iterator it = obj.find(key);
+                if (it != obj.end() && it->second.is<double>()) {
+                    entry += std::string(" ") + key + "=" + std::to_string(static_cast<long long>(it->second.get<double>()));
+                }
+            }
+            if (ui_trail.size() >= 32) ui_trail.erase(ui_trail.begin());
+            ui_trail.push_back(entry);
+        };
 
         while (!child_exited) {
             if (g_stop_signal != 0) {
@@ -1320,6 +1352,9 @@ int run_supervisor(const CliOptions& opt) {
                         pending3.erase(0, nl + 1);
                         picojson::value ev;
                         std::string stg;
+                        if (line.size() <= 16384 && parse_json(line, ev) && ev.is<picojson::object>()) {
+                            note_ui(ev.get<picojson::object>());
+                        }
                         if (line.size() <= 16384 && parse_json(line, ev) && ev.is<picojson::object>() &&
                             json_string(ev.get<picojson::object>(), "stage", stg) &&
                             stg == "stock-settings-request" && ready && native_drawing) {
@@ -1414,6 +1449,7 @@ int run_supervisor(const CliOptions& opt) {
                         const picojson::object& obj = ev.get<picojson::object>();
                         std::string stage;
                         json_string(obj, "stage", stage);
+                        note_ui(obj);
                         if (stage == "replacement-ready") {
                             ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
                             bool uid_ok = !opt.guard.require_ui_uid311 || cur.all_uids_equal(opt.guard.ui_uid);
@@ -1484,6 +1520,15 @@ int run_supervisor(const CliOptions& opt) {
                     fd8_r = -1;
                 }
             }
+        }
+        if (is_failure && !ui_trail.empty()) {
+            picojson::array trail;
+            for (size_t i = 0; i < ui_trail.size(); ++i) trail.push_back(picojson::value(ui_trail[i]));
+            picojson::object ev;
+            ev["stage"] = picojson::value(std::string("ui-trail"));
+            ev["reason"] = picojson::value(failure_reason);
+            ev["reports"] = picojson::value(trail);
+            emit_json(ev);
         }
         // shortcut: in-place restart is unverified on reboot-restore profiles (MTK9655); enable after a hardware trial.
         if (!is_failure || !stop_cause.empty() || stock_settings_handoff || opt.guard.restore_reboot ||

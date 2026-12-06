@@ -579,6 +579,44 @@ static void test_broker_lifecycles(const std::string& tmp) {
     assert(!broker.handle_line("{\"stage\":\"native-model-event\",\"revision\":5,\"kind\":0,\"valueHex\":\"" + dmp_cur + "\"}"));
     assert(broker.failed());
     assert(sent.back() == "cancel\n");
+
+    // 5) Prime Video reports "AMAZON" and then "amazon_ignition" (finding 151): the launch confirms
+    //    under the second id and its exit is seen under it too.
+    {
+        NativeBroker p(cb, &ba, true);
+        auto ev = [&](int rev, int kind, const std::string& hex) {
+            return "{\"stage\":\"native-model-event\",\"revision\":" + std::to_string(rev) + ",\"kind\":" + std::to_string(kind) + ",\"valueHex\":\"" + hex + "\"}";
+        };
+        auto snap = [&](int rev, bool idle, const std::string& cur, const std::string& st) {
+            return "{\"stage\":\"native-model-snapshot\",\"generation\":1,\"revision\":" + std::to_string(rev) +
+                   ",\"policy\":true,\"profileProvided\":true,\"idleAppsStopped\":" + (idle ? "true" : "false") +
+                   ",\"currentHex\":\"" + cur + "\",\"statusHex\":\"" + st + "\"}";
+        };
+        auto st = [](const char* id, const char* state) {
+            return hex_encode(std::string("{\"appId\":\"") + id + "\",\"appStatus\":\"" + state + "\"}");
+        };
+        const std::string state_row = "{\"stage\":\"session\",\"action\":\"state\",\"generation\":1,\"detail\":\"2\"}";
+        assert(p.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"2\"}"));
+        assert(p.handle_line(snap(30, true, idle_cur, idle_st)));
+        assert(sent.back() == "admit 1 1\n");
+        assert(p.handle_line(state_row));
+        assert(p.handle_line(snap(30, true, idle_cur, idle_st)));
+        assert(p.handle_line("{\"stage\":\"session\",\"action\":\"launch\",\"generation\":1,\"detail\":\"2\"}"));
+        assert(p.handle_line("{\"stage\":\"native-model-submitted\",\"generation\":1,\"request\":7}"));
+        const std::string cur = hex_encode("{\"sessionId\":\"" + std::to_string(fake_now) + "\",\"sourceName\":\"amazon\"}");
+        assert(p.handle_line(ev(31, 0, cur)));
+        assert(p.handle_line(ev(32, 1, st("AMAZON", "started"))));
+        assert(p.handle_line(ev(33, 1, st("amazon_ignition", "started"))));
+        assert(p.handle_line(state_row));
+        assert(p.handle_line(snap(33, false, cur, st("amazon_ignition", "started"))));
+        assert(sent.back() == "state 1 2 33 1\n");
+        assert(p.handle_line("{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":1,\"detail\":\"2\"}"));
+        assert(p.is_native());
+        // Another app starting while Prime runs is still foreign.
+        const size_t before = logs.size();
+        assert(p.handle_line(ev(34, 1, st("DMP", "started"))));
+        assert(logs.size() == before + 1 && logs.back().find("native-status-ignored") != std::string::npos);
+    }
 }
 
 

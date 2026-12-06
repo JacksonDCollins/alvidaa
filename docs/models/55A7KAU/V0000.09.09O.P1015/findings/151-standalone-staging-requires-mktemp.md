@@ -126,3 +126,15 @@ Verified on the TV from a boot start (boot `0a7ca705`): YouTube and physical Hom
 - **Profile detection.** `--model-profile` defaults to `auto`: on a live run the installer picks the one registry profile whose stock UI binary is on the TV and, where the profile pins firmware, whose pinned `secure_exec` matches. No match or several matches is a refusal. On this TV it reported `mtk9602-hisenseui`. The two SystemUI profiles (MTK9655, MTK9618) share a stock UI path and have no pins, so those TVs still need an explicit profile; nothing readable from the kernel on P1015 names the SoC.
 
 Reinstalled with this build (uninstall restored the original hook package byte for byte; reinstall matched the verified patched package).
+
+### Owner session on the restart build (boot `7eb9787e`)
+
+Owner report, matched to the log (no timestamps in that build's log; added since):
+
+- **Netflix, 9Now, YouTube:** launched and returned (`native-return`).
+- **Prime Video failed, twice.** The launch opened Prime but never confirmed: the status record read `AMAZON/started` and then `amazon_ignition/started`. The broker learned the first id it saw and then refused the second (`activation app`), so the session ended with `service-timeout` after 15 s. Each time the UI was restarted in place (`launcher-restart`, `inPlace:true`, then `ownership-granted` and `first-frame` with no stock stop in between), which is why the owner landed on the dashboard instead of the Apps grid. This is the first hardware evidence that the in-place restart works. Likely also the earlier unexplained `service-timeout`, though that one was YouTube and is not proven the same.
+- **After the second Prime failure, launches were refused.** Route `2`: the current source was still `amazon` (`sourceFree:false`), Prime having been left running under the restarted launcher. Route `1671`: `qualified:false`, sub-check not logged then (now logged as `qualify-refused`). Later launches worked again.
+- **Inputs, Settings (Backlight) and hotkeys** worked as expected. An app button pressed while inside another app does nothing; the owner must return to the launcher first. Not implemented.
+- **Standby:** Lane 4 was up on wake. The log shows the suspend status storm arriving while Netflix was the running app and a `native-return` (rule `state`) afterwards, with no `display-cleanup-failed` and no restart. Standby from the launcher's own screen was therefore not captured in this run; that cause is still open.
+
+Fix: a native app may now own several status ids. Any id seen `started` while the current source and session are our own launch is accepted before activation; after activation only ids named after our source (`amazon_ignition` for source `amazon`). Host test covers the Prime sequence and that an unrelated `DMP/started` is still ignored. Not yet on the TV.
