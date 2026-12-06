@@ -850,6 +850,28 @@ static void test_broker_mtk9655(const std::string& tmp) {
         assert(b.app_event_line(key_route("2", "61445", "102,63051,761")));
         assert(sent.back() == "model-exit-snapshot 4\n");
     }
+    // 7) Direct in-app hotkey switch (app-switch): active generation requests exit snapshot;
+    //    stale generation is ignored; malformed generation fails closed.
+    now += 10000;
+    {
+        NativeBroker b(cb, &ba, true);
+        launch_route(b, sent, now, 5, "100", cur_json("1", "dmp"), st_json("launcher", "registered"), rev);
+        size_t before = sent.size();
+        // Stale generation is ignored without failing the broker.
+        assert(b.app_event_line("{\"callback\":\"app-switch\",\"a\":\"" + hex_encode("4") + "\",\"b\":\"" + hex_encode("1") + "\"}"));
+        assert(!b.failed() && sent.size() == before);
+        // Matching generation triggers clean exit snapshot.
+        assert(b.app_event_line("{\"callback\":\"app-switch\",\"a\":\"" + hex_encode("5") + "\",\"b\":\"" + hex_encode("1") + "\"}"));
+        assert(!b.failed() && sent.back() == "model-exit-snapshot 5\n");
+    }
+    now += 10000;
+    {
+        NativeBroker b(cb, &ba, true);
+        launch_route(b, sent, now, 6, "100", cur_json("1", "dmp"), st_json("launcher", "registered"), rev);
+        // Malformed generation fails closed while exit is still pending/active.
+        assert(!b.app_event_line("{\"callback\":\"app-switch\",\"a\":\"" + hex_encode("not-a-number") + "\",\"b\":\"\"}"));
+        assert(b.failed());
+    }
 }
 
 int main(int argc, char** argv) {

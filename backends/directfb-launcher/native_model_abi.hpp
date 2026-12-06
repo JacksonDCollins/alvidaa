@@ -181,9 +181,20 @@ struct ModelSymbols {
     void (*get_vint_vector)(void*, std::vector<int>&);
     void (*invoke_action_lo)(void*, unsigned&, const std::vector<lomodelapi::Argument>&);
     void (*invoke_action_ki)(void*, unsigned&, const std::vector<kimodelapi::Argument>&);
+    void* (*create_table_iter_lo)(void*, const lomodelapi::IteratorType&, lomodelapi::ObserverTableIterator*,
+                                  const std::vector<lomodelapi::TableSelection>&, const std::vector<int>&,
+                                  const std::vector<lomodelapi::TableOrder>&);
+    void (*destroy_table_iter_lo)(void*, void*);
+    void* (*create_table_iter_ki)(void*, const kimodelapi::IteratorType&, kimodelapi::ObserverTableIterator*,
+                                  const std::vector<kimodelapi::TableSelection>&, const std::vector<int>&,
+                                  const std::vector<kimodelapi::TableOrder>&);
+    void (*destroy_table_iter_ki)(void*, void*);
+    void (*table_iter_total_count)(void*);
+    void (*table_iter_read_next_rows)(void*, int);
     const __cxxabiv1::__class_type_info* rtti_observer;
     const __cxxabiv1::__class_type_info* rtti_observer_string;
     const __cxxabiv1::__class_type_info* rtti_observer_action;
+    const __cxxabiv1::__class_type_info* rtti_observer_table;
 
     ModelSymbols()
         : family(Family::Unknown),
@@ -208,9 +219,16 @@ struct ModelSymbols {
           get_vint_vector(nullptr),
           invoke_action_lo(nullptr),
           invoke_action_ki(nullptr),
+          create_table_iter_lo(nullptr),
+          destroy_table_iter_lo(nullptr),
+          create_table_iter_ki(nullptr),
+          destroy_table_iter_ki(nullptr),
+          table_iter_total_count(nullptr),
+          table_iter_read_next_rows(nullptr),
           rtti_observer(nullptr),
           rtti_observer_string(nullptr),
-          rtti_observer_action(nullptr) {}
+          rtti_observer_action(nullptr),
+          rtti_observer_table(nullptr) {}
 
     bool valid_core() const {
         const bool has_family_ops =
@@ -224,6 +242,13 @@ struct ModelSymbols {
                get_int != nullptr &&
                rtti_observer != nullptr &&
                rtti_observer_action != nullptr;
+    }
+
+    bool has_table() const {
+        const bool has_family_table =
+            (family == Family::LoModelRpc && create_table_iter_lo && destroy_table_iter_lo) ||
+            (family == Family::KiModelRpc && create_table_iter_ki && destroy_table_iter_ki);
+        return has_family_table && table_iter_read_next_rows != nullptr;
     }
 
     int connect_observer(void* root, const std::string& key,
@@ -302,12 +327,22 @@ inline ModelSymbols try_resolve_model_family(Family target, ResolveFn resolve, v
             resolve("_ZN10lomodelrpc30AccessVectorNumericIntegerImpl9getVectorERSt6vectorIiSaIiEE", ctx));
         s.invoke_action_lo = cast_sym<decltype(s.invoke_action_lo)>(
             resolve("_ZN10lomodelrpc16AccessActionImpl6invokeERjRKSt6vectorIN10lomodelapi8ArgumentESaIS4_EE", ctx));
+        s.create_table_iter_lo = cast_sym<decltype(s.create_table_iter_lo)>(
+            resolve("_ZN10lomodelrpc15AccessTableImpl14createIteratorERKN10lomodelapi12IteratorTypeEPNS1_21ObserverTableIteratorERKSt6vectorINS1_14TableSelectionESaIS8_EERKS7_IiSaIiEERKS7_INS1_10TableOrderESaISH_EE", ctx));
+        s.destroy_table_iter_lo = cast_sym<decltype(s.destroy_table_iter_lo)>(
+            resolve("_ZN10lomodelrpc15AccessTableImpl15destroyIteratorEPN10lomodelapi13TableIteratorE", ctx));
+        s.table_iter_total_count = cast_sym<decltype(s.table_iter_total_count)>(
+            resolve("_ZN10lomodelrpc17TableIteratorImpl10totalCountEv", ctx));
+        s.table_iter_read_next_rows = cast_sym<decltype(s.table_iter_read_next_rows)>(
+            resolve("_ZN10lomodelrpc17TableIteratorImpl12readNextRowsEi", ctx));
         s.rtti_observer = cast_sym<decltype(s.rtti_observer)>(
             resolve("_ZTIN10lomodelapi8ObserverE", ctx));
         s.rtti_observer_string = cast_sym<decltype(s.rtti_observer_string)>(
             resolve("_ZTIN10lomodelapi14ObserverStringE", ctx));
         s.rtti_observer_action = cast_sym<decltype(s.rtti_observer_action)>(
             resolve("_ZTIN10lomodelapi14ObserverActionE", ctx));
+        s.rtti_observer_table = cast_sym<decltype(s.rtti_observer_table)>(
+            resolve("_ZTIN10lomodelapi21ObserverTableIteratorE", ctx));
         s.family = Family::LoModelRpc;
         s.family_name = "lomodelrpc";
         if (!s.valid_core()) return ModelSymbols();
@@ -350,12 +385,22 @@ inline ModelSymbols try_resolve_model_family(Family target, ResolveFn resolve, v
             resolve("_ZN10kimodelrpc30AccessVectorNumericIntegerImpl9getVectorERSt6vectorIiSaIiEE", ctx));
         s.invoke_action_ki = cast_sym<decltype(s.invoke_action_ki)>(
             resolve("_ZN10kimodelrpc16AccessActionImpl6invokeERjRKSt6vectorIN10kimodelapi8ArgumentESaIS4_EE", ctx));
+        s.create_table_iter_ki = cast_sym<decltype(s.create_table_iter_ki)>(
+            resolve("_ZN10kimodelrpc15AccessTableImpl14createIteratorERKN10kimodelapi12IteratorTypeEPNS1_21ObserverTableIteratorERKSt6vectorINS1_14TableSelectionESaIS8_EERKS7_IiSaIiEERKS7_INS1_10TableOrderESaISH_EE", ctx));
+        s.destroy_table_iter_ki = cast_sym<decltype(s.destroy_table_iter_ki)>(
+            resolve("_ZN10kimodelrpc15AccessTableImpl15destroyIteratorEPN10kimodelapi13TableIteratorE", ctx));
+        s.table_iter_total_count = cast_sym<decltype(s.table_iter_total_count)>(
+            resolve("_ZN10kimodelrpc17TableIteratorImpl10totalCountEv", ctx));
+        s.table_iter_read_next_rows = cast_sym<decltype(s.table_iter_read_next_rows)>(
+            resolve("_ZN10kimodelrpc17TableIteratorImpl12readNextRowsEi", ctx));
         s.rtti_observer = cast_sym<decltype(s.rtti_observer)>(
             resolve("_ZTIN10kimodelapi8ObserverE", ctx));
         s.rtti_observer_string = cast_sym<decltype(s.rtti_observer_string)>(
             resolve("_ZTIN10kimodelapi14ObserverStringE", ctx));
         s.rtti_observer_action = cast_sym<decltype(s.rtti_observer_action)>(
             resolve("_ZTIN10kimodelapi14ObserverActionE", ctx));
+        s.rtti_observer_table = cast_sym<decltype(s.rtti_observer_table)>(
+            resolve("_ZTIN10kimodelapi21ObserverTableIteratorE", ctx));
         s.family = Family::KiModelRpc;
         s.family_name = "kimodelrpc";
         if (!s.valid_core()) return ModelSymbols();
@@ -475,6 +520,58 @@ struct DualObserverAction {
     } ki;
 
     explicit DualObserverAction(ActionSink& s) : lo(s), ki(s) {}
+
+    bool verify_rtti(Family f,
+                     const __cxxabiv1::__class_type_info* base,
+                     const __cxxabiv1::__class_type_info* typed) {
+        if (!base || !typed) return false;
+        if (f == Family::KiModelRpc) {
+            return __cxxabiv1::__dynamic_cast(&ki, base, typed, 0) == &ki;
+        }
+        return __cxxabiv1::__dynamic_cast(&lo, base, typed, 0) == &lo;
+    }
+};
+
+struct TableIteratorSink {
+    virtual ~TableIteratorSink() = default;
+    virtual void on_invalidated() = 0;
+    virtual void on_ready(int status) = 0;
+    virtual void on_total_count(int count) = 0;
+    virtual void on_read_row(const std::vector<std::string>& row) = 0;
+    virtual void on_read_row_chunk(const std::vector<const std::vector<std::string>*>& rows) = 0;
+};
+
+struct DualObserverTableIterator {
+    struct Lo final : lomodelapi::ObserverTableIterator {
+        TableIteratorSink& sink;
+        explicit Lo(TableIteratorSink& s) : sink(s) {}
+        void invalidated() override { sink.on_invalidated(); }
+        void notifyCommitChanges(int) override {}
+        void notifyTotalCount(int count) override { sink.on_total_count(count); }
+        void notifySeekToRow(int) override {}
+        void notifySeekToContent(int) override {}
+        void notifyCursorPosition(int) override {}
+        void notifyReadRow(const std::vector<std::string>& row) override { sink.on_read_row(row); }
+        void notifyReadRowChunk(const std::vector<const std::vector<std::string>*>& rows) override { sink.on_read_row_chunk(rows); }
+        void notifyIteratorReady(int status) override { sink.on_ready(status); }
+        void notifyUpdate(int) override {}
+    } lo;
+    struct Ki final : kimodelapi::ObserverTableIterator {
+        TableIteratorSink& sink;
+        explicit Ki(TableIteratorSink& s) : sink(s) {}
+        void invalidated() override { sink.on_invalidated(); }
+        void notifyCommitChanges(int) override {}
+        void notifyTotalCount(int count) override { sink.on_total_count(count); }
+        void notifySeekToRow(int) override {}
+        void notifySeekToContent(int) override {}
+        void notifyCursorPosition(int) override {}
+        void notifyReadRow(const std::vector<std::string>& row) override { sink.on_read_row(row); }
+        void notifyReadRowChunk(const std::vector<const std::vector<std::string>*>& rows) override { sink.on_read_row_chunk(rows); }
+        void notifyIteratorReady(int status) override { sink.on_ready(status); }
+        void notifyUpdate(int) override {}
+    } ki;
+
+    explicit DualObserverTableIterator(TableIteratorSink& s) : lo(s), ki(s) {}
 
     bool verify_rtti(Family f,
                      const __cxxabiv1::__class_type_info* base,

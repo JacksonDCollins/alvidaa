@@ -136,20 +136,27 @@ without a device observation stays labelled as a claim.
         AudioOutput hardware gates, InputLocks, Wi-Fi/Ethernet, Bluetooth,
         ResetPicture/ResetSound, and Australian DVB-T tuning (verified via unit
         tests, ARMv7 build, and read-only live 55A7KAU RPC probe).
-      - [ ] Live 55A7KAU in-person verification of destructive mutating native
-        settings writes (Wi-Fi connect, Ethernet switch, Bluetooth pairing,
-        picture/sound resets, DVB-T tuning).
-      - [ ] Remaining non-everyday native TV settings (covered by the stock Settings
-        escape hatch in the meantime):
-        - Channel list / favourites editing (`ChannelEdit` / `ChannelAttributeSet`):
-          recover `lomodelrpc::AccessTableImpl::createIterator` ABI and verify
-          mixed-type `StepType::StringThenIntegers` `Argument` marshaling on device.
-        - Parental PIN unlock/change (`PinConfirm` / `ChangePin` + writable
-          `ParentalLock`): requires a vendor auth-verdict path without violating the
-          no-stored-PIN-read safety boundary.
-        - Non-Australian broadcast tuning profiles (DVB-C, DVB-S, ATSC, ISDB).
-        - Niche / pro sub-menus: 5-band audio EQ, 2/20-point white balance / CMS,
-          and custom input renaming.
+      - [x] Live 55A7KAU verification of safe mutating native settings subset
+        (Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`, Australian DVB-T
+        `ManualTune`, `InputRename` round-trip; see
+        [finding 151](docs/models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)).
+        *Skipped on this unit:* Ethernet switch (`eth0` unplugged) and Bluetooth
+        unpair/re-pair (only paired remotes present).
+      - [x] Direct in-app hotkey switching (`app_overlay_key` + broker
+        `app-switch`), channel list / favourites (`AccessTableImpl` /
+        `TableIteratorImpl` / `ObserverTableIterator` ABI + `StringThenIntegers`),
+        non-Australian broadcast tuning profiles (DVB-T/C/S, ATSC Antenna/Cable,
+        ISDB-T), and niche / pro sub-menus (5/7-band audio EQ + reset,
+        2/10/20-point white balance + resets, Color Tuner + reset, custom
+        `InputRename`). Live-verified on 55A7KAU (`YouTube → Prime Video` direct
+        hotkey switch, 7-band EQ, 20pt WB, Color Tuner, `InputRename`, live
+        empty table iterator read, `Australian DVB-T` manual tune); non-AU
+        tuning profiles and non-empty channel attribute writes verified in host
+        unit tests.
+      - [ ] Parental PIN unlock/change (`PinConfirm` / `ChangePin` + writable
+        `ParentalLock`): intentionally kept gated/refused pending a vendor
+        auth-verdict path that preserves the no-stored-PIN-read safety boundary
+        (covered by the stock Settings escape hatch in the meantime).
       - [x] Extract 55A7KAU P1015 constants (`secure_exec`/JS hashes, UIDs/GIDs,
         paths, hotkey table) into a model-profile registry (`models.json`,
         `supervisor/model_profile.hpp`, `install-standalone.py --model-profile`)

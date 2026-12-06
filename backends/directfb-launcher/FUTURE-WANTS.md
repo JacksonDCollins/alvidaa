@@ -182,30 +182,51 @@ run natively without launching stock `hisenseUI`:
   offset/parental-age tables, and reported `[min, max]` bounds. `NativeSettingsAdapter`
   runs an eager capability sweep on ownership grant (`eagerCapabilityDiscovery=true`) and
   `Controller` dynamically hides unsupported settings while keeping focus clamped.
+- **Extended / pro sub-menus & direct in-app hotkey switching (2026-12-06):**
+  - **Audio EQ:** 5-band (`120 Hz`–`7.5 kHz`) and 7-band (`100 Hz`–`10 kHz`)
+    equalizers + `ResetEqualizer`, dynamically hiding the unused band set.
+  - **Picture calibration:** 2-point WB (`ROffset`–`BGain`, `ResetWhiteBalance2pt`),
+    20-point WB (preferred when present; `ResetWhiteBalance20pt`), 10-point WB
+    fallback (`ResetWhiteBalance10pt`), and Color Tuner (`ColorTunerColor`,
+    `Hue`/`Sat`/`Luma`, `ResetColorTuner`).
+  - **Custom input renaming (`InputRename`):** lists `kilby.sl2.vstr.source.input.name`
+    inputs, edits names via on-screen keyboard (`<= 18` chars), writes via
+    `kilby.sl2.action.source.input.rename`, and verifies live readback.
+  - **Channel list / favourites (`ChannelEdit` / `ChannelAttributeSet`):**
+    dual `lomodelrpc`/`kimodelrpc` `AccessTableImpl::createIterator` +
+    `TableIteratorImpl` + `ObserverTableIterator` ABI and mixed-type
+    `StepType::StringThenIntegers` marshaling.
+  - **International broadcast tuning profiles:** `AustralianDvbt`,
+    `DvbTerrestrial`, `DvbCable`, `DvbSatellite`, `AtscAntenna`, `AtscCable`,
+    and `IsdbTerrestrial` (`ManualTune` / `AutoTune` gated by live tuner source
+    and firmware actions).
+  - **Direct in-app hotkey switching (`app_overlay_key` + broker `app-switch`):**
+    dedicated App/Source/Settings/Picture/Sound hotkeys pressed while an app is
+    running cleanly exit the current app via `app-switch` and automatically
+    dispatch the target hotkey once `alvidaa-ui` resumes active ownership.
 - **Intentionally gated / prohibited boundaries preserved:**
   - `SoftwareUpdate` and `FactoryReset` stay strictly `Kind::Prohibited`.
-  - `PinConfirm` / `ChangePin` stay hidden (`supported() == false`) because stock `4074.js`
-    reads `kilby.sl2.str.parental.lock.pin` locally and `pin.request.confirm` lacks an
-    auth-verdict schema without violating the no-stored-PIN-read safety boundary.
-  - `ChannelEdit` / `ChannelAttributeSet` stay hidden (`supported() == false`) pending
-    recovery of the `lomodelrpc::AccessTableImpl::createIterator` ABI and live verification
-    of mixed-type `StepType::StringThenIntegers` `Argument` marshaling.
-- Verified via host unit tests (`test_native_settings*.py`), ARMv7 cross-build
-  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), read-only live RPC &
-  capability verification of every contract on 55A7KAU (`V0000.09.09O.P1015`),
-  and live Pass 2 TV verification of in-place scalar edits (`Brightness`
-  without Pending/Unavailable flicker) and Bluetooth `Discover devices` /
-  `Enable Bluetooth` confirmation + bounded discovery settlement. Destructive /
-  mutating workflows (Wi-Fi connect, Ethernet switching, Bluetooth pairing,
-  picture/sound resets, DVB-T tuning), plus second-model hardware validation
-  (e.g., MTK9618/MTK9655), remain to be verified in person.
+  - `PinConfirm` / `ChangePin` stay hidden (`supported() == false`) and
+    refused in `NativeSettingsAdapter` because stock `4074.js` reads
+    `kilby.sl2.str.parental.lock.pin` locally and `pin.request.confirm` lacks
+    an auth-verdict schema without violating the no-stored-PIN-read safety boundary.
+- Verified via 126 host unit tests (`test_*.py`), ARMv7 cross-build
+  (`check_cxx_abi.py`: compatible, `GLIBC <= 2.28`), and live Pass 2 & Pass 4
+  verification on 55A7KAU (`V0000.09.09O.P1015`): flicker-free scalar edits,
+  Bluetooth discovery/confirm, Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`,
+  `Australian DVB-T` `ManualTune`, 7-band EQ, 20pt WB + Color Tuner,
+  `InputRename` round-trip, live channel-table iterator read (`0 channels`),
+  and direct `YouTube → Prime Video` in-app hotkey switching. Ethernet switch,
+  Bluetooth unpair/re-pair, non-AU tuning profiles, non-empty channel-attribute
+  writes, and second-model hardware validation (MTK9618/MTK9655) remain to be
+  verified on appropriate hardware.
 
 ## Temporary stock TV Settings escape hatch (2026-12-02; implemented 2026-12-03)
 
 Retained as an optional fallback for remaining manufacturer-only or unqualified items
-(Parental PIN unlock/change, Channel list/favourites editing, advanced calibration,
-`hisenseUI`-hosted apps) while everyday settings, resets, and Australian DVB-T tuning
-are handled natively above.
+(Parental PIN unlock/change, `hisenseUI`-hosted apps, vendor-only diagnostics)
+while everyday settings, pro calibration/EQ/rename sub-menus, channel list,
+resets, and broadcast tuning are handled natively above.
 
 Implemented across `alvidaa/shell.cpp`, `native_replacement.cpp`, and
 `supervisor/supervisor_main.cpp`:

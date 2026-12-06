@@ -275,6 +275,20 @@ public:
             }
             return true;
         }
+        if (cb_kind == "app-switch") {
+            if (!allow_exit_ || !native_ || exit_requested_) return true;
+            std::string a_hex, gen_str;
+            uint64_t gen_val = 0;
+            if (!json_string(route, "a", a_hex) || !hex_decode_utf8(a_hex, 32, gen_str) ||
+                !parse_u64_strict(gen_str, gen_val)) {
+                return fail();
+            }
+            if (gen_val != generation_) return true;
+            exit_held_.clear();
+            exit_key_pending_ = true;
+            pump_app();
+            return true;
+        }
 
         if (cb_kind == "exit-profile") {
             if (self_returning_ && exit_requested_) return true;

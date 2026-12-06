@@ -5,6 +5,7 @@
 #include "native_settings_capabilities.hpp"
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <initializer_list>
 #include <memory>
 #include <utility>
@@ -35,6 +36,16 @@ public:
         int (*setInteger)(void*,int)=nullptr;void (*setString)(void*,const std::string&)=nullptr;
         void (*invoke)(void*,unsigned&,const std::vector<lomodelapi::Argument>&)=nullptr;
         void (*invoke_ki)(void*,unsigned&,const std::vector<kimodelapi::Argument>&)=nullptr;
+        void* (*createTableLo)(void*,const lomodelapi::IteratorType&,lomodelapi::ObserverTableIterator*,
+                               const std::vector<lomodelapi::TableSelection>&,const std::vector<int>&,
+                               const std::vector<lomodelapi::TableOrder>&)=nullptr;
+        void (*destroyTableLo)(void*,void*)=nullptr;
+        void* (*createTableKi)(void*,const kimodelapi::IteratorType&,kimodelapi::ObserverTableIterator*,
+                               const std::vector<kimodelapi::TableSelection>&,const std::vector<int>&,
+                               const std::vector<kimodelapi::TableOrder>&)=nullptr;
+        void (*destroyTableKi)(void*,void*)=nullptr;
+        void (*tableTotalCount)(void*)=nullptr;
+        void (*tableReadNextRows)(void*,int)=nullptr;
     };
 private:
     struct Action final:native_model_abi::ActionSink {
@@ -50,11 +61,56 @@ private:
         void on_error(unsigned id,int code)override{push(id,true,code);}
         void push(unsigned id,bool error,int code){std::lock_guard<std::mutex> l(mutex);if(events.size()>=32){invalid=true;return;}Observation e;e.tag=tag;e.request=id;e.error=error;e.code=code;events.push_back(e);}
     };
+    struct TableCollector final:native_model_abi::TableIteratorSink {
+        std::mutex mutex;std::condition_variable cv;
+        bool ready=false,gotTotal=false,gotChunk=false,invalid=false;
+        int totalCount=-1;size_t lastChunkSize=0;
+        std::vector<std::vector<std::string>> rows;
+        native_model_abi::DualObserverTableIterator dual;
+        TableCollector():dual(*this){}
+        void on_invalidated()override{
+            {std::lock_guard<std::mutex> l(mutex);invalid=true;}
+            cv.notify_all();
+        }
+        void on_ready(int)override{
+            {std::lock_guard<std::mutex> l(mutex);ready=true;}
+            cv.notify_all();
+        }
+        void on_total_count(int count)override{
+            {std::lock_guard<std::mutex> l(mutex);totalCount=count;gotTotal=true;}
+            cv.notify_all();
+        }
+        void on_read_row(const std::vector<std::string>& row)override{
+            {
+                std::lock_guard<std::mutex> l(mutex);
+                if(rows.size()<1024)rows.push_back(row);
+                lastChunkSize=1;gotChunk=true;
+            }
+            cv.notify_all();
+        }
+        void on_read_row_chunk(const std::vector<const std::vector<std::string>*>& chunk)override{
+            {
+                std::lock_guard<std::mutex> l(mutex);
+                lastChunkSize=chunk.size();
+                for(const auto* p:chunk){
+                    if(!p)continue;
+                    if(rows.size()>=1024)break;
+                    rows.push_back(*p);
+                }
+                gotChunk=true;
+            }
+            cv.notify_all();
+        }
+    };
     Abi abi_;std::recursive_mutex& gate_;NativeModelService* model_=nullptr;
     std::unique_ptr<Action> action_;void* actionAccess_=nullptr;std::string actionKey_;
     uint64_t lastAdmissionWallMs_=0;
     bool isKi()const{return abi_.family==native_model_abi::Family::KiModelRpc;}
     bool hasInvoke()const{return isKi()?(abi_.invoke_ki!=nullptr):(abi_.invoke!=nullptr);}
+    bool hasTable()const{
+        const bool fam=isKi()?(abi_.createTableKi&&abi_.destroyTableKi):(abi_.createTableLo&&abi_.destroyTableLo);
+        return fam&&abi_.tableReadNextRows!=nullptr;
+    }
     void invokeAction(void* access,unsigned& requestId,const std::vector<lomodelapi::Argument>& args){
         if(isKi()){
             std::vector<kimodelapi::Argument> ki;ki.reserve(args.size());
@@ -103,6 +159,73 @@ private:
         abi_.intVector(c.access,values);if(values.size()!=size_t(size)||values.size()>count){values.clear();return false;}
         return true;
     }
+    // Never holds gate_ across condvar waits so UI-thread RPC calls are not stalled.
+    bool readTableRows(const char* key,const std::vector<int>& fields,std::vector<std::vector<std::string>>& outRows,unsigned timeoutMs=1500){
+        outRows.clear();
+        if(!hasTable())return false;
+        TableCollector collector;
+        void* access=nullptr;
+        void* iter=nullptr;
+        {
+            std::lock_guard<std::recursive_mutex> l(gate_);
+            if(!attach(key,6,nullptr,access))return false;
+            if(isKi()){
+                const kimodelapi::IteratorType mode=kimodelapi::IteratorType::ReadOnly;
+                std::vector<kimodelapi::TableSelection> sels;
+                std::vector<kimodelapi::TableOrder> orders;
+                iter=abi_.createTableKi(access,mode,&collector.dual.ki,sels,fields,orders);
+            }else{
+                const lomodelapi::IteratorType mode=lomodelapi::IteratorType::ReadOnly;
+                std::vector<lomodelapi::TableSelection> sels;
+                std::vector<lomodelapi::TableOrder> orders;
+                iter=abi_.createTableLo(access,mode,&collector.dual.lo,sels,fields,orders);
+            }
+            if(!iter){disconnectKey(key,nullptr,access);return false;}
+        }
+        auto cleanup=[&](){
+            std::lock_guard<std::recursive_mutex> l(gate_);
+            if(iter){
+                if(isKi())abi_.destroyTableKi(access,iter);
+                else abi_.destroyTableLo(access,iter);
+                iter=nullptr;
+            }
+            if(access){disconnectKey(key,nullptr,access);access=nullptr;}
+        };
+        bool ok=true;
+        int expectedTotal=-1;
+        if(abi_.tableTotalCount){
+            {std::lock_guard<std::recursive_mutex> l(gate_);abi_.tableTotalCount(iter);}
+            std::unique_lock<std::mutex> ul(collector.mutex);
+            collector.cv.wait_for(ul,std::chrono::milliseconds(timeoutMs),[&]{return collector.gotTotal||collector.invalid;});
+            if(collector.invalid||!collector.gotTotal){ul.unlock();cleanup();return false;}
+            expectedTotal=collector.totalCount;
+            if(expectedTotal<=0){ul.unlock();cleanup();return true;}
+        }
+        const size_t cap=expectedTotal>0?std::min<size_t>(1024,size_t(expectedTotal)):1024;
+        for(unsigned chunk=0;chunk<16;++chunk){
+            size_t have=0;
+            {
+                std::lock_guard<std::mutex> ul(collector.mutex);
+                if(collector.invalid){ok=false;break;}
+                have=collector.rows.size();
+                if(have>=cap)break;
+                collector.gotChunk=false;collector.lastChunkSize=0;
+            }
+            const int batch=int(std::min<size_t>(64,cap-have));
+            {std::lock_guard<std::recursive_mutex> l(gate_);abi_.tableReadNextRows(iter,batch);}
+            std::unique_lock<std::mutex> ul(collector.mutex);
+            collector.cv.wait_for(ul,std::chrono::milliseconds(timeoutMs),[&]{return collector.gotChunk||collector.invalid;});
+            if(collector.invalid||!collector.gotChunk){ok=false;break;}
+            const size_t got=collector.lastChunkSize;
+            const size_t nowHave=collector.rows.size();
+            if(got==0||nowHave>=cap||(expectedTotal<0&&got<size_t(batch)))break;
+        }
+        cleanup();
+        if(!ok)return false;
+        std::lock_guard<std::mutex> ul(collector.mutex);
+        outRows=std::move(collector.rows);
+        return true;
+    }
     static bool parseIntStrict(const std::string& s,int& out){
         if(s.empty()||s.size()>11)return false;
         size_t i=0;bool neg=false;
@@ -114,6 +237,12 @@ private:
         if(v<std::numeric_limits<int>::min()||v>std::numeric_limits<int>::max())return false;
         out=int(v);return true;
     }
+    static bool parseUInt32Strict(const std::string& s,uint32_t& out){
+        if(s.empty()||s.size()>10)return false;
+        uint64_t v=0;
+        for(char c:s){if(c<'0'||c>'9')return false;v=v*10+uint64_t(c-'0');if(v>0xffffffffULL)return false;}
+        out=uint32_t(v);return true;
+    }
     void disconnectAction(){if(actionAccess_)disconnectKey(actionKey_.c_str(),action_.get(),actionAccess_);actionAccess_=nullptr;action_.reset();actionKey_.clear();}
     bool gateAllowed(const native_settings::CapabilityGate& g){
         if(!g.key)return true;
@@ -122,6 +251,27 @@ private:
         int val=0;
         if(!number(g.key,val))return false;
         return g.hideWhenOne?(val!=1):(val>=g.minValue);
+    }
+    bool eqBandAllowed(native_settings::Contract id){
+        using namespace native_settings;
+        const bool is5=isEq5BandContract(id),is7=isEq7BandContract(id);
+        if(!is5&&!is7)return true;
+        if(!abi_.root||!abi_.type)return false;
+        if(abi_.type(abi_.root,"kilby.sl2.i32.sound.equalizer.band.sum")==1){
+            int bands=0;
+            if(number("kilby.sl2.i32.sound.equalizer.band.sum",bands)){
+                if(bands==7)return is7;
+                if(bands==5)return is5;
+            }
+        }
+        const bool has7=abi_.type(abi_.root,"kilby.sl2.i32.sound.equalizer.freq.100hz")==1;
+        return has7?is7:is5;
+    }
+    bool wb10ptAllowed(native_settings::Contract id){
+        using namespace native_settings;
+        if(!isWb10ptContract(id)&&id!=Contract::ResetWhiteBalance10pt)return true;
+        if(!abi_.root||!abi_.type)return false;
+        return abi_.type(abi_.root,"kilby.sl2.i32.video.20point.wb.enable")!=1;
     }
     bool dolbyAtmosSupported(){
         if(!abi_.root||!abi_.type)return false;
@@ -144,25 +294,103 @@ private:
         for(size_t i=0;i+1<support.size();i+=2)if(support[i]=="BluetoothSupport"&&support[i+1]=="1")return true;
         return false;
     }
-    bool ausDvbtTuningProfileReady(){
-        int support=0,location=0,source=0;
-        return number("kilby.sl2.i32.channel.search.tuner.support",support)&&support==1&&
-               number("kilby.sl2.i32.basic.settings.tvset.location",location)&&location==1&&
-               number("kilby.sl2.i32.channel.search.source",source)&&source==11;
+    bool detectTunerProfile(native_settings::TunerProfile& profile,std::string& country,int& source){
+        using namespace native_settings;
+        profile=TunerProfile::Unqualified;country.clear();source=0;
+        int support=0,src=0;
+        if(!number("kilby.sl2.i32.channel.search.tuner.support",support)||support!=1)return false;
+        if(!number("kilby.sl2.i32.channel.search.source",src))return false;
+        source=src;
+        if(src==11){
+            int location=0;
+            if(abi_.type&&abi_.type(abi_.root,"kilby.sl2.i32.basic.settings.tvset.location")==1&&
+               number("kilby.sl2.i32.basic.settings.tvset.location",location)&&location==1){
+                profile=TunerProfile::AustralianDvbt;country="AUS";
+            }else{
+                profile=TunerProfile::DvbTerrestrial;
+            }
+            return true;
+        }
+        if(src==12){profile=TunerProfile::DvbCable;return true;}
+        if(src==13){profile=TunerProfile::DvbSatellite;return true;}
+        if(src==15){profile=TunerProfile::AtscAntenna;return true;}
+        if(src==16){profile=TunerProfile::AtscCable;return true;}
+        if(src==19){profile=TunerProfile::IsdbTerrestrial;return true;}
+        return false;
     }
-    bool tuningActionsPresent(bool manual){
-        if(!abi_.root||!abi_.type)return false;
+    bool tuningActionsPresent(native_settings::TunerProfile profile,bool manual){
+        using namespace native_settings;
+        if(!abi_.root||!abi_.type||profile==TunerProfile::Unqualified)return false;
         if(abi_.type(abi_.root,"kilby.sl2.action.source.channel.search")!=5||
-           abi_.type(abi_.root,"kilby.sl2.action.channel.search.network.set")!=5||
            abi_.type(abi_.root,"kilby.sl2.action.channel.search.start")!=5||
            abi_.type(abi_.root,"kilby.sl2.action.channel.search.stop")!=5||
            abi_.type(abi_.root,"kilby.sl2.action.channel.search.finish")!=5||
            abi_.type(abi_.root,"kilby.sl2.i32.channel.search.running")!=1)return false;
+        if(tunerProfileIsDvb(profile)){
+            if(abi_.type(abi_.root,"kilby.sl2.action.channel.search.network.set")!=5)return false;
+            if(!manual)return true;
+            if(profile==TunerProfile::DvbCable||profile==TunerProfile::DvbSatellite)return false;
+            return abi_.type(abi_.root,"kilby.sl2.vstr.get.dvbt.channel.number")==4&&
+                   abi_.type(abi_.root,"kilby.sl2.str.current.dvbt.channel.number")==2&&
+                   abi_.type(abi_.root,"kilby.sl2.i32.channel.search.dialog.manual.open")==1&&
+                   abi_.type(abi_.root,"kilby.sl2.i32.servicemode.tunerinfo.enable")==1;
+        }
         if(!manual)return true;
-        return abi_.type(abi_.root,"kilby.sl2.vstr.get.dvbt.channel.number")==4&&
-               abi_.type(abi_.root,"kilby.sl2.str.current.dvbt.channel.number")==2&&
-               abi_.type(abi_.root,"kilby.sl2.i32.channel.search.dialog.manual.open")==1&&
-               abi_.type(abi_.root,"kilby.sl2.i32.servicemode.tunerinfo.enable")==1;
+        if(abi_.type(abi_.root,"kilby.sl2.i32.search.frequency")!=1||
+           abi_.type(abi_.root,"kilby.sl2.i32.channel.search.dialog.manual.open")!=1||
+           abi_.type(abi_.root,"kilby.sl2.i32.servicemode.tunerinfo.enable")!=1)return false;
+        if(profile==TunerProfile::IsdbTerrestrial)
+            return abi_.type(abi_.root,"kilby.sl2.vint32.get.sbtvd.channel.number")==3;
+        return profile==TunerProfile::AtscAntenna||profile==TunerProfile::AtscCable;
+    }
+    bool readChannelList(native_settings::Snapshot& out){
+        using namespace native_settings;
+        int dtvStandard=3;
+        {
+            std::lock_guard<std::recursive_mutex> l(gate_);
+            if(!hasTable()||!abi_.root||!abi_.type)return false;
+            if(abi_.type(abi_.root,"kilby.sl2.table.servicelist.list")!=6||
+               abi_.type(abi_.root,"kilby.sl2.action.servicelist.set.service.attribute")!=5)return false;
+            if(abi_.type(abi_.root,"kilby.sl2.i32.system.current.dtv.standard")==1)
+                number("kilby.sl2.i32.system.current.dtv.standard",dtvStandard);
+        }
+        const BroadcastStandard stdKind=dtvStandard==1?BroadcastStandard::ATSC:dtvStandard==2?BroadcastStandard::ISDB:BroadcastStandard::DVB;
+        std::vector<std::vector<std::string>> rows;
+        if(!readTableRows("kilby.sl2.table.servicelist.list",{0,1,2,3,4,5,6},rows,1500))return false;
+        for(const auto& row:rows){
+            if(row.size()<7)continue;
+            const std::string& num=row[0];
+            const std::string& name=row[1];
+            const std::string& attrStr=row[3];
+            std::string uid=!row[6].empty()?row[6]:(!row[4].empty()?row[4]:row[5]);
+            if(!boundedIdentity(uid))continue;
+            std::string label=num.empty()?name:(name.empty()?num:(num+" "+name));
+            if(label.empty())label=uid;
+            if(label.size()>80)label.resize(80);
+            if(!safeText(label,80))label=uid;
+            uint32_t attr=0;
+            parseUInt32Strict(attrStr,attr);
+            BroadcastChannel ch;
+            ch.uid=uid;ch.label=label;ch.standard=stdKind;
+            if(stdKind==BroadcastStandard::ATSC){
+                ch.skipped=(attr&32u)!=0;
+                ch.locked=(attr&64u)!=0;
+                ch.favourite=(attr&128u)!=0;
+            }else if(stdKind==BroadcastStandard::ISDB){
+                ch.skipped=(attr&1u)!=0;
+                ch.locked=(attr&2u)!=0;
+                ch.favourite=(attr&(4u|8u|16u|32u))!=0;
+            }else{
+                ch.locked=(attr&16u)!=0;
+                ch.skipped=false;
+                ch.favourite=(attr&((1u<<21)|(1u<<23)|(1u<<24)|(1u<<25)))!=0;
+            }
+            out.channels.push_back(ch);
+            if(out.channels.size()>=1024)break;
+        }
+        out.display=std::to_string(out.channels.size())+(out.channels.size()==1?" channel":" channels");
+        out.available=true;
+        return true;
     }
     void fillChoiceRules(native_settings::Snapshot& out,const std::vector<native_settings::ChoiceRule>& rules){
         using namespace native_settings;
@@ -189,6 +417,7 @@ private:
     }
     bool populateScalarChoices(native_settings::Contract id,native_settings::Snapshot& out){
         using namespace native_settings;
+        if(!eqBandAllowed(id)||!wb10ptAllowed(id))return false;
         if(const CapabilityGate* gate=contractCapabilityGate(id)){
             if(!gateAllowed(*gate))return false;
         }
@@ -312,6 +541,12 @@ public:
         abi_.setString=s.set_string;
         abi_.invoke=s.invoke_action_lo;
         abi_.invoke_ki=s.invoke_action_ki;
+        abi_.createTableLo=s.create_table_iter_lo;
+        abi_.destroyTableLo=s.destroy_table_iter_lo;
+        abi_.createTableKi=s.create_table_iter_ki;
+        abi_.destroyTableKi=s.destroy_table_iter_ki;
+        abi_.tableTotalCount=s.table_iter_total_count;
+        abi_.tableReadNextRows=s.table_iter_read_next_rows;
     }
     ~NativeSettingsRpc(){std::lock_guard<std::recursive_mutex> l(gate_);disconnectAction();}
     NativeSettingsRpc(const NativeSettingsRpc&)=delete;NativeSettingsRpc& operator=(const NativeSettingsRpc&)=delete;
@@ -332,6 +567,7 @@ public:
         std::lock_guard<std::recursive_mutex> l(gate_);
         if(d->kind==Kind::Scalar){
             if(abi_.type(abi_.root,d->key)!=1)return false;
+            if(!eqBandAllowed(id)||!wb10ptAllowed(id))return false;
             if(id==Contract::PictureMode&&abi_.type(abi_.root,"kilby.sl2.action.video.set.picture.adjustment")!=5)return false;
             if(id==Contract::DolbyAtmos&&!dolbyAtmosSupported())return false;
             if(const CapabilityGate* gate=contractCapabilityGate(id))return gateAllowed(*gate);
@@ -347,8 +583,13 @@ public:
                    abi_.type(abi_.root,"kilby.sl2.str.hisfactory.software.show.version")==2||
                    abi_.type(abi_.root,"kilby.sl2.str.software.update.current.version")==2;
         }
-        if(id==Contract::ResetPicture||id==Contract::ResetSound)return abi_.type(abi_.root,d->key)==5;
+        if(resetWorkflowContract(id)){
+            if(!wb10ptAllowed(id))return false;
+            return abi_.type(abi_.root,d->key)==5;
+        }
         if(id==Contract::InputLocks)return abi_.type(abi_.root,d->key)==2&&abi_.type(abi_.root,"kilby.sl2.vstr.source.input.name")==4;
+        if(id==Contract::InputRename)return abi_.type(abi_.root,d->key)==5&&abi_.type(abi_.root,"kilby.sl2.vstr.source.input.name")==4;
+        if(channelEditContract(id))return hasTable()&&abi_.type(abi_.root,"kilby.sl2.table.servicelist.list")==6&&abi_.type(abi_.root,d->key)==5;
         if(contractRequiresBluetooth(id))return bluetoothHardwareSupported()&&abi_.type(abi_.root,"kilby.sl2.i32.bluetooth.enum.status")==1;
         if(id==Contract::NetworkScan)return networkModeSupported(2)&&abi_.type(abi_.root,d->key)==1;
         if(id==Contract::WiredDhcp||id==Contract::WiredStatic||id==Contract::WirelessMode||id==Contract::WifiConnect){
@@ -357,12 +598,14 @@ public:
                    abi_.type(abi_.root,d->key)==5;
         }
         if(id==Contract::ManualTune||id==Contract::AutoTune){
-            return ausDvbtTuningProfileReady()&&tuningActionsPresent(id==Contract::ManualTune);
+            TunerProfile profile=TunerProfile::Unqualified;std::string country;int source=0;
+            return detectTunerProfile(profile,country,source)&&tuningActionsPresent(profile,id==Contract::ManualTune);
         }
         return false;
     }
     bool read(native_settings::Contract id,native_settings::Snapshot& out){
         using namespace native_settings;out=Snapshot();const auto* d=descriptor(id);if(!d)return false;
+        if(channelEditContract(id))return readChannelList(out);
         std::lock_guard<std::recursive_mutex> l(gate_);
         if(d->kind==Kind::Scalar){
             Connection c(*this,d->key);
@@ -373,8 +616,8 @@ public:
             if(!number(d->key,out.value))return false;
             out.display=out.value==0?"Off":out.value==1?"On":("Mode "+std::to_string(out.value));
             out.available=true;
-        }else if(id==Contract::ResetPicture||id==Contract::ResetSound){
-            if(!abi_.root||!abi_.type||abi_.type(abi_.root,d->key)!=5)return false;
+        }else if(resetWorkflowContract(id)){
+            if(!abi_.root||!abi_.type||!wb10ptAllowed(id)||abi_.type(abi_.root,d->key)!=5)return false;
             out.display="Restore defaults";out.available=true;
         }else if(id==Contract::NetworkStatus){
             if(!number(d->key,out.value))return false;
@@ -447,22 +690,55 @@ public:
                 out.inputSources.push_back({token,sources[i+2]});}
             size_t at=0;while(at<locked.size()){size_t end=locked.find(',',at);if(end==std::string::npos)end=locked.size();std::string token=locked.substr(at,end-at);if(!sourceToken(token)||out.lockedSources.size()>=128)return false;out.lockedSources.push_back(token);at=end+1;}
             out.available=true;
-        }else if(id==Contract::ManualTune){
-            std::vector<std::string> channels;if(!strings("kilby.sl2.vstr.get.dvbt.channel.number",channels,256,160))return false;
-            for(const auto& c:channels)if(boundedIdentity(c))out.tuningChannels.push_back({c,c});else return false;
-            if(ausDvbtTuningProfileReady()&&tuningActionsPresent(true)){
-                out.tunerProfile=TunerProfile::AustralianDvbt;
-                out.country="AUS";
-                out.tunerSource=11;
-                out.display="Australian DVB-T";
+        }else if(id==Contract::InputRename){
+            if(!abi_.root||!abi_.type||abi_.type(abi_.root,d->key)!=5)return false;
+            std::vector<std::string> sources;
+            if(!strings("kilby.sl2.vstr.source.input.name",sources,128,240)||sources.size()%4)return false;
+            for(size_t i=0;i<sources.size();i+=4){
+                std::string token=sources[i];for(char& c:token)if(c>='a'&&c<='z')c-=32;
+                if(!sourceToken(token)||!safeText(sources[i+2],64))return false;
+                out.inputSources.push_back({token,sources[i+2]});
             }
+            out.display=std::to_string(out.inputSources.size())+(out.inputSources.size()==1?" input":" inputs");
             out.available=true;
+        }else if(id==Contract::ManualTune){
+            TunerProfile profile=TunerProfile::Unqualified;std::string country;int source=0;
+            if(detectTunerProfile(profile,country,source)&&tuningActionsPresent(profile,true)){
+                if(tunerProfileIsDvb(profile)){
+                    std::vector<std::string> channels;
+                    if(!strings("kilby.sl2.vstr.get.dvbt.channel.number",channels,256,160))return false;
+                    for(const auto& c:channels)if(boundedIdentity(c))out.tuningChannels.push_back({c,c});else return false;
+                }else if(profile==TunerProfile::IsdbTerrestrial){
+                    std::vector<int> channels;
+                    if(!integers("kilby.sl2.vint32.get.sbtvd.channel.number",channels,256))return false;
+                    for(int ch:channels){
+                        if(ch<=0)continue;
+                        std::string s=std::to_string(ch);
+                        out.tuningChannels.push_back({s,s});
+                    }
+                }else if(profile==TunerProfile::AtscAntenna){
+                    for(int ch=2;ch<=69;++ch){std::string s=std::to_string(ch);out.tuningChannels.push_back({s,s});}
+                }else if(profile==TunerProfile::AtscCable){
+                    for(int ch=1;ch<=135;++ch){std::string s=std::to_string(ch);out.tuningChannels.push_back({s,s});}
+                }
+                out.tunerProfile=profile;
+                out.country=country;
+                out.tunerSource=source;
+                out.display=tunerProfileName(profile);
+                out.available=true;
+            }else{
+                std::vector<std::string> channels;
+                if(!strings("kilby.sl2.vstr.get.dvbt.channel.number",channels,256,160))return false;
+                for(const auto& c:channels)if(boundedIdentity(c))out.tuningChannels.push_back({c,c});else return false;
+                out.available=true;
+            }
         }else if(id==Contract::AutoTune){
-            if(!ausDvbtTuningProfileReady()||!tuningActionsPresent(false))return false;
-            out.tunerProfile=TunerProfile::AustralianDvbt;
-            out.country="AUS";
-            out.tunerSource=11;
-            out.display="Australian DVB-T";
+            TunerProfile profile=TunerProfile::Unqualified;std::string country;int source=0;
+            if(!detectTunerProfile(profile,country,source)||!tuningActionsPresent(profile,false))return false;
+            out.tunerProfile=profile;
+            out.country=country;
+            out.tunerSource=source;
+            out.display=tunerProfileName(profile);
             out.available=true;
         }else return false; // Includes PIN/password/challenge storage: no read path.
         return out.available;
@@ -529,7 +805,7 @@ public:
         if(tag.generation!=request.generation||tag.sequence!=request.sequence||tag.stage!=stage||
            (!allowWifiSecret&&request.secretSize)||request.id==Contract::PinConfirm||request.id==Contract::ChangePin||
            !validateRequest(request,snapshot,now)||!recipe(request,steps,&snapshot)||stage>=steps.size())return false;
-        const Step& s=steps[stage];if(s.arguments.size()>16)return false;
+        const Step& s=steps[stage];if(s.arguments.size()+s.integerArguments.size()>16)return false;
         for(const auto& a:s.arguments)if(a.size()>10368)return false;
         std::lock_guard<std::recursive_mutex> l(gate_);
         // Zero is a client send result, not backend application/settlement.
@@ -548,9 +824,8 @@ public:
             return true;
         }
         const bool isSourceAdmission=s.type==StepType::SourceAdmission&&std::strcmp(s.key,"kilby.sl2.action.source.channel.search")==0;
-        if((s.type!=StepType::Action&&!isSourceAdmission)||!hasInvoke()||action_)return false;
-        // StringThenIntegers remains disabled: textual Argument ABI does not
-        // establish the SDK's typed mixed-argument conversion contract.
+        const bool isStringThenInts=s.type==StepType::StringThenIntegers&&std::strcmp(s.key,"kilby.sl2.action.servicelist.set.service.attribute")==0;
+        if((s.type!=StepType::Action&&!isSourceAdmission&&!isStringThenInts)||!hasInvoke()||action_)return false;
         action_.reset(new Action);action_->tag=tag;actionKey_=s.key;
         if(!attachObserver(s.key,5,action_.get(),actionAccess_)){disconnectAction();return false;}
         std::vector<lomodelapi::Argument> args;
@@ -560,6 +835,10 @@ public:
             if(wallMs<=lastAdmissionWallMs_)wallMs=lastAdmissionWallMs_+1;
             lastAdmissionWallMs_=wallMs;
             args.emplace_back(int8_t(0),std::to_string(wallMs));
+        }else if(isStringThenInts){
+            size_t idx=0;
+            for(const auto& a:s.arguments)args.emplace_back(int8_t(idx++),a);
+            for(int v:s.integerArguments)args.emplace_back(int8_t(idx++),std::to_string(v));
         }else{
             for(size_t i=0;i<s.arguments.size();++i)args.emplace_back(int8_t(i),s.arguments[i]);
         }

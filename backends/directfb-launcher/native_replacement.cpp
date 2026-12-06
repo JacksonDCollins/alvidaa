@@ -18,6 +18,7 @@ int alvidaa_loader_prepare_client(void);
 #include <boost/shared_ptr.hpp>
 #endif
 #include <atomic>
+#include <mutex>
 #ifdef ALVIDAA_FMTV
 #include "native_ui_gate.hpp"
 #endif
@@ -190,6 +191,48 @@ static bool source_overlay_key(const DFBInputEvent* event) {
     }
     return false;
 }
+// Direct in-app hotkey switching: armed while a native/browser app owns the
+// screen (NativeSession::Native, not an input source). Pressing a dedicated
+// App/Source/Settings/Picture/Sound hotkey latches the symbol and signals
+// app-switch to the broker so the app exits cleanly and the launcher immediately
+// dispatches the target hotkey on return.
+static std::atomic<bool> app_hotkey_armed{false};
+static std::atomic<unsigned> app_hotkey_generation{0};
+static std::atomic<int> app_wake_symbol{0},app_pending_hotkey{0};
+static std::mutex app_hotkey_mutex;
+static std::string app_hotkey_selection;
+static bool app_overlay_key(const DFBInputEvent* event) {
+    if(!app_hotkey_armed.load())return false;
+    if(event->key_symbol==DIKS_HOME||event->key_symbol==DIKS_EXIT){
+        app_wake_symbol=0;app_pending_hotkey=0;
+        return false;
+    }
+    const auto hk=native_hotkeys::lookup(event->key_symbol);
+    if(!native_hotkeys::wakes_from_source(hk.kind))return false;
+    if(hk.kind==native_hotkeys::Kind::App&&hk.app_id){
+        std::lock_guard<std::mutex> l(app_hotkey_mutex);
+        if(app_hotkey_selection==hk.app_id)return false;
+    }
+    if(event->type==DIET_KEYPRESS){
+        if(event->flags&native_hotkeys::kRepeatFlag)return true;
+        // MTK9655 delivers two presses without a release while an app has focus;
+        // MTK9602 delivers press then release. Both complete cleanly here.
+        const int held=app_wake_symbol.load();
+        if(held!=event->key_symbol){
+            app_wake_symbol=event->key_symbol;
+            return true;
+        }
+    }else if(event->type==DIET_KEYRELEASE){
+        if(app_wake_symbol.load()!=event->key_symbol)return false;
+    }else{
+        return false;
+    }
+    app_wake_symbol=0;
+    app_pending_hotkey=event->key_symbol;
+    report("app-hotkey-switch");
+    capture_route("app-switch",std::to_string(app_hotkey_generation.load()),hk.app_id?hk.app_id:"");
+    return true;
+}
 template<class T> static T load_symbol(const char* name) {
     void* p=dlsym(RTLD_DEFAULT,name);
     if(!p){report("missing-symbol");_exit(125);}
@@ -274,6 +317,7 @@ public:
     }
     ~TrialApplication() override { pthread_cond_destroy(&released_); pthread_mutex_destroy(&mutex_); }
     std::string getName() override { return "launcher"; }
+    bool active() { pthread_mutex_lock(&mutex_);bool v=active_;pthread_mutex_unlock(&mutex_);return v; }
     bool focused() { pthread_mutex_lock(&mutex_);bool v=focused_;pthread_mutex_unlock(&mutex_);return v; }
     bool cancelled() { pthread_mutex_lock(&mutex_);bool v=quit_||paused_;pthread_mutex_unlock(&mutex_);return v||stopping; }
     bool accept_launcher_focus(int result) {
@@ -448,6 +492,7 @@ public:
         capture_route("key",std::to_string(event->type),std::to_string(event->key_symbol),
                       std::to_string(event->key_code)+","+std::to_string(event->key_id)+","+std::to_string(event->flags));
         if(source_overlay_key(event))return 0;
+        if(app_overlay_key(event))return 0;
         if(native_hotkeys::lookup(event->key_symbol).kind!=native_hotkeys::Kind::None)
             return enqueue_hotkey(event,KeyPath::Apm)?0:-1;
         // Qualified P1015 Enter callback: code 28, KEYCODE valid, symbol zero.
@@ -583,7 +628,10 @@ static bool native_settings_physical(void*,native_settings::Contract id) {
     const auto* descriptor=native_settings::descriptor(id);
     if(!descriptor)return false;
     const bool isScalar=descriptor->legacy>=0||native_settings::pictureSoundScalar(id)||native_settings::systemCecAccessibilityScalar(id);
-    const bool isWorkflow=native_settings::inputLockContract(id)||native_settings::networkWorkflowContract(id)||native_settings::bluetoothWorkflowContract(id);
+    const bool isWorkflow=native_settings::inputLockContract(id)||native_settings::inputRenameContract(id)||
+        native_settings::channelEditContract(id)||native_settings::networkWorkflowContract(id)||
+        native_settings::bluetoothWorkflowContract(id)||native_settings::resetWorkflowContract(id)||
+        native_settings::tuningWorkflowContract(id);
     if(!isScalar&&!isWorkflow)return false;
     native_settings_ownership();
     // The trial's single step is a supervised test input, not physical remote evidence.
@@ -1290,10 +1338,15 @@ static void native_dispatch_one_hotkey(int symbol) {
 }
 static void native_dispatch_hotkeys() {
     if(!native_ui||!session||navigation_only||plex_trial||settings_trial||source_trial||journey_trial)return;
-    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->focused()||application->cancelled())return;
+    if(session->state()!=NativeSession::Drawing||source_osd.shown||!application->active()||!application->focused()||application->cancelled())return;
     const int wake=source_pending_hotkey.exchange(0);
     if(wake){
         native_dispatch_one_hotkey(wake);
+        if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
+    }
+    const int app_wake=app_pending_hotkey.exchange(0);
+    if(app_wake){
+        native_dispatch_one_hotkey(app_wake);
         if(session->state()!=NativeSession::Drawing||!application->focused()||application->cancelled())return;
     }
     int symbol=0;
@@ -1318,6 +1371,18 @@ static int wait_ms(unsigned ms) {
     native_settings_ownership();
     settings_trial_tick();
     source_tick();
+    {
+        const bool in_native_app=session&&session->state()==NativeSession::Native&&
+            !source_home_armed.load()&&(!source_supervisor||!source_supervisor->active())&&
+            !navigation_only&&!plex_trial&&!settings_trial&&!source_trial&&!journey_trial;
+        if(in_native_app){
+            {std::lock_guard<std::mutex> l(app_hotkey_mutex);app_hotkey_selection=session->selection();}
+            app_hotkey_generation=session->generation();
+            app_hotkey_armed=true;
+        }else if(app_hotkey_armed.exchange(false)){
+            app_wake_symbol=0;
+        }
+    }
     source_trial_tick();
     journey_tick();
     static uint64_t next_inputs=0;
@@ -1634,6 +1699,8 @@ int main(int argc,char** argv) {
     settings_qualification.pictureSoundScalarObservedWrites=true;
     settings_qualification.systemCecAccessibilityScalarObservedWrites=true;
     settings_qualification.inputLockWrites=true;
+    settings_qualification.inputRenameWorkflows=true;
+    settings_qualification.channelEditWorkflows=true;
     settings_qualification.networkWorkflows=true;
     settings_qualification.bluetoothWorkflows=true;
     settings_qualification.resetWorkflows=true;
@@ -1714,6 +1781,7 @@ int main(int argc,char** argv) {
 #endif
                     ui_gate.invalidate();
                     source_pending_hotkey=0;source_wake_symbol=0;source_home_held=false;
+                    app_pending_hotkey=0;app_wake_symbol=0;app_hotkey_armed=false;
                 }else
 #endif
                 result=launcher_run_owned_model(dfb,1,0,&clock,next_key,&persistent_model);

@@ -467,9 +467,14 @@ int main() {
         r100.syms["_ZN10kimodelrpc30AccessVectorNumericIntegerImpl7getSizeERi"] = p;
         r100.syms["_ZN10kimodelrpc30AccessVectorNumericIntegerImpl9getVectorERSt6vectorIiSaIiEE"] = p;
         r100.syms["_ZN10kimodelrpc16AccessActionImpl6invokeERjRKSt6vectorIN10kimodelapi8ArgumentESaIS4_EE"] = p;
+        r100.syms["_ZN10kimodelrpc15AccessTableImpl14createIteratorERKN10kimodelapi12IteratorTypeEPNS1_21ObserverTableIteratorERKSt6vectorINS1_14TableSelectionESaIS8_EERKS7_IiSaIiEERKS7_INS1_10TableOrderESaISH_EE"] = p;
+        r100.syms["_ZN10kimodelrpc15AccessTableImpl15destroyIteratorEPN10kimodelapi13TableIteratorE"] = p;
+        r100.syms["_ZN10kimodelrpc17TableIteratorImpl10totalCountEv"] = p;
+        r100.syms["_ZN10kimodelrpc17TableIteratorImpl12readNextRowsEi"] = p;
         r100.syms["_ZTIN10kimodelapi8ObserverE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::Observer)));
         r100.syms["_ZTIN10kimodelapi14ObserverStringE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::ObserverString)));
         r100.syms["_ZTIN10kimodelapi14ObserverActionE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::ObserverAction)));
+        r100.syms["_ZTIN10kimodelapi21ObserverTableIteratorE"] = const_cast<void*>(static_cast<const void*>(&typeid(kimodelapi::ObserverTableIterator)));
 
         QueueSymbols q100 = resolve_queue(&FakeResolver::resolve, &r100);
         assert(q100.valid() && q100.family == QueueFamily::Kmq);
@@ -478,7 +483,46 @@ int main() {
         assert(m100.set_string && m100.get_min && m100.get_max && m100.set_int);
         assert(m100.get_int64 && m100.get_vstr_size && m100.get_vstr_vector);
         assert(m100.get_vint_size && m100.get_vint_vector);
+        assert(m100.has_table() && m100.rtti_observer_table);
         assert(m100.rtti_observer && m100.rtti_observer_string && m100.rtti_observer_action);
+    }
+
+    // 8. LoModelRpc table symbols + DualObserverTableIterator forwarding (Lo & Ki)
+    {
+        FakeResolver rlo;
+        add_lo_model_syms(rlo);
+        void* p = reinterpret_cast<void*>(&dummy_fn);
+        ModelSymbols without_tbl = resolve_model(&FakeResolver::resolve, &rlo);
+        assert(without_tbl.valid_core() && !without_tbl.has_table());
+        rlo.syms["_ZN10lomodelrpc15AccessTableImpl14createIteratorERKN10lomodelapi12IteratorTypeEPNS1_21ObserverTableIteratorERKSt6vectorINS1_14TableSelectionESaIS8_EERKS7_IiSaIiEERKS7_INS1_10TableOrderESaISH_EE"] = p;
+        rlo.syms["_ZN10lomodelrpc15AccessTableImpl15destroyIteratorEPN10lomodelapi13TableIteratorE"] = p;
+        rlo.syms["_ZN10lomodelrpc17TableIteratorImpl10totalCountEv"] = p;
+        rlo.syms["_ZN10lomodelrpc17TableIteratorImpl12readNextRowsEi"] = p;
+        rlo.syms["_ZTIN10lomodelapi21ObserverTableIteratorE"] = const_cast<void*>(static_cast<const void*>(&typeid(lomodelapi::ObserverTableIterator)));
+        ModelSymbols with_tbl = resolve_model(&FakeResolver::resolve, &rlo);
+        assert(with_tbl.valid_core() && with_tbl.has_table() && with_tbl.rtti_observer_table);
+
+        struct Sink final : TableIteratorSink {
+            int total = -1, ready = 0, invalidated = 0;
+            std::vector<std::vector<std::string>> rows;
+            void on_invalidated() override { ++invalidated; }
+            void on_ready(int) override { ++ready; }
+            void on_total_count(int n) override { total = n; }
+            void on_read_row(const std::vector<std::string>& row) override { rows.push_back(row); }
+            void on_read_row_chunk(const std::vector<const std::vector<std::string>*>& chunk) override {
+                for (size_t i = 0; i < chunk.size(); ++i) if (chunk[i]) rows.push_back(*chunk[i]);
+            }
+        } sink;
+        DualObserverTableIterator dual(sink);
+        std::vector<std::string> r1 = {"7", "Seven"};
+        std::vector<std::string> r2 = {"9", "Nine"};
+        std::vector<const std::vector<std::string>*> chunk = {&r1, nullptr, &r2};
+        dual.lo.notifyIteratorReady(1);
+        dual.lo.notifyTotalCount(2);
+        dual.lo.notifyReadRowChunk(chunk);
+        dual.ki.notifyReadRow(r1);
+        dual.ki.invalidated();
+        assert(sink.ready == 1 && sink.total == 2 && sink.rows.size() == 3 && sink.rows[1][1] == "Nine" && sink.invalidated == 1);
     }
 
     return 0;

@@ -63,9 +63,9 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Refused launches (Vudu, TV Browser, system pages) | Keeps launcher open with notice |
 | GPU rendering (GLES3-only, drawn straight onto the window; no CPU fallback) | Verified on TV (navigation with/without `glFinish`, HDMI3 source switch, Plex launch/exit + multi-program `glProgramBinary` reopen; `finish_avg=8.51 ms`, `avg_ms=39.0 ms` async / `52.9 ms` finished, warm Apps focus median `17.05 ms`; see [finding 145](../models/55A7KAU/V0000.09.09O.P1015/findings/145-gpu-renderer-on-tv.md)) |
 | Physical-input "No signal" card & Picture/Sound choice settings | Verified on 55A7KAU ([finding 147](../models/55A7KAU/V0000.09.09O.P1015/findings/147-group2-no-signal-and-settings.md)) |
-| Remote hot keys & CEC volume toast | Verified on 55A7KAU (Source cycling, Settings toggle, YouTube launch/return, uninstalled app toast, TV-speaker Volume/Mute, wake from unplugged HDMI; see [finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md) and [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
+| Remote hot keys, direct in-app hotkey switching & CEC volume toast | Verified on 55A7KAU (Source cycling, Settings toggle, YouTube launch/return, direct `YouTube → Prime Video` in-app hotkey switch via `app-switch`, uninstalled app toast, TV-speaker Volume/Mute, wake from unplugged HDMI; see [finding 148](../models/55A7KAU/V0000.09.09O.P1015/findings/148-group2-remote-hotkeys.md) and [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
 | Standalone C++ supervisor & reversible boot-time install | Verified on 55A7KAU (RAM trial, watchdog recovery, cold boot, app launch/return, short & deep STR standby, uninstall — see [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
-| Native TV settings parity, runtime capability probing & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, in-place scalar edits without flicker, Bluetooth discovery/confirm, and stock Settings handoff + physical Home-key return; destructive workflows like Wi-Fi/tuning/resets still unexercised) |
+| Native TV settings parity, pro sub-menus, channel list, tuning profiles & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, flicker-free scalar edits, Bluetooth discovery/confirm, Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`, `Australian DVB-T` `ManualTune`, 7-band EQ, 20pt WB + Color Tuner, `InputRename` round-trip, live channel-table iterator read, and stock Settings handoff + Home return; non-AU tuning profiles and non-empty channel attribute edits host-tested; Ethernet switch / BT unpair skipped on this unit; Parental PIN stays strictly gated/refused) |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
 | Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
@@ -139,11 +139,15 @@ hardware-only validation:
 1. **Done offline — Compressed on-disk assets (`FRA2`):** zlib-compressed
    `.rgba` rasters drop the standard `install-standalone.py plan` footprint
    from ~47.4 MiB to **5.97 MiB** on flash.
-2. **Done offline — Native TV settings + stock Settings escape hatch:**
+2. **Verified on 55A7KAU — Native TV settings, pro sub-menus & stock Settings escape hatch:**
    Everyday Picture/Sound/HDMI-CEC/Accessibility/System/Parental controls,
-   Wi-Fi/Ethernet, Bluetooth, picture/sound resets, and Australian DVB-T tuning
-   run natively with runtime capability probing (`native_settings_capabilities.hpp`),
-   backed by *"Open stock TV Settings (temporary)"* with physical Home-key return.
+   5/7-band audio EQ, 2/10/20-point white balance + Color Tuner, custom
+   `InputRename`, `ChannelEdit` table iterator, Wi-Fi/Ethernet, Bluetooth,
+   picture/sound resets, and international broadcast tuning profiles
+   (DVB-T/C/S, ATSC, ISDB-T) run natively with runtime capability probing
+   (`native_settings_capabilities.hpp`), backed by *"Open stock TV Settings
+   (temporary)"* with physical Home-key return (Parental PIN stays strictly
+   gated/refused).
 3. **Done offline — Lane 3 ↔ Lane 4 UX parity:** Gallery backdrops, 16 studio
    hardware/door PNGs, input hiding/reordering, explicit boot input, 12h clock,
    and OLED drifting idle clock are in `alvidaa/shell.cpp`, and Lane 4's in-UI
@@ -154,14 +158,14 @@ hardware-only validation:
    selection + dynamic graphics device group discovery), and
    `install-standalone.py --model-profile` remove 55A7KAU hardcoding.
 5. **Remaining (hardware-only):**
-   - **Live 55A7KAU verification:** destructive native settings workflows
-     (Wi-Fi/Ethernet switching, Bluetooth pairing, picture/sound resets, DVB-T
-     tuning; see [TODO.md](../../TODO.md)).
    - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** a
      contributor ran Lane 4 on 100U7SAU `V02.09.50U.Q0311` with a field patch
      (takeover, GPU, remote, catalogue, Netflix/YouTube launch and Home return).
      The integrated form, the reboot restore and the boot hook still need a run
      there; MTK9618 is untested.
+   - **Remaining hardware edges:** Ethernet switch / Bluetooth unpair (skipped
+     on 55A7KAU), non-Australian broadcast tuning profiles, and non-empty
+     channel-attribute writes on a TV with tuned channels (see [TODO.md](../../TODO.md)).
 
 ## Where collaboration would help most
 

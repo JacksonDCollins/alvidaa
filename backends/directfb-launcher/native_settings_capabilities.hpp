@@ -189,6 +189,8 @@ inline std::vector<ChoiceRule> scalarChoiceRules(Contract id, int variantFlag = 
     case Contract::BassBoost:
     case Contract::TruVolume:
     case Contract::HdmiEarc:
+    case Contract::Wb20ptEnable:
+    case Contract::Wb10ptEnable:
     case Contract::CecControl:
     case Contract::CecAutoPowerOff:
     case Contract::CecAutoPowerOn:
@@ -201,6 +203,26 @@ inline std::vector<ChoiceRule> scalarChoiceRules(Contract id, int variantFlag = 
     case Contract::AudioOnly:
     case Contract::BlockUnrated:
         return {{0,"Off",nullptr,true,false},{1,"On",nullptr,true,false}};
+    case Contract::Wb20ptLevel:
+        return {
+            {0,"5%",nullptr,true,false},{1,"10%",nullptr,true,false},{2,"15%",nullptr,true,false},{3,"20%",nullptr,true,false},
+            {4,"25%",nullptr,true,false},{5,"30%",nullptr,true,false},{6,"35%",nullptr,true,false},{7,"40%",nullptr,true,false},
+            {8,"45%",nullptr,true,false},{9,"50%",nullptr,true,false},{10,"55%",nullptr,true,false},{11,"60%",nullptr,true,false},
+            {12,"65%",nullptr,true,false},{13,"70%",nullptr,true,false},{14,"75%",nullptr,true,false},{15,"80%",nullptr,true,false},
+            {16,"85%",nullptr,true,false},{17,"90%",nullptr,true,false},{18,"95%",nullptr,true,false},{19,"100%",nullptr,true,false},
+        };
+    case Contract::Wb10ptLevel:
+        return {
+            {0,"10%",nullptr,true,false},{1,"20%",nullptr,true,false},{2,"30%",nullptr,true,false},{3,"40%",nullptr,true,false},
+            {4,"50%",nullptr,true,false},{5,"60%",nullptr,true,false},{6,"70%",nullptr,true,false},{7,"80%",nullptr,true,false},
+            {8,"90%",nullptr,true,false},{9,"100%",nullptr,true,false},
+        };
+    case Contract::ColorTunerColor:
+        return {
+            {0,"Magenta",nullptr,true,false},{1,"Red",nullptr,true,false},{2,"Yellow",nullptr,true,false},
+            {3,"Green",nullptr,true,false},{4,"Cyan",nullptr,true,false},{5,"Blue",nullptr,true,false},
+            {6,"Flesh Tone",nullptr,true,false},
+        };
     case Contract::DigitalAudioOut:
         return {
             {3, "Auto", nullptr, true, false},
@@ -241,6 +263,21 @@ inline std::vector<ChoiceRule> scalarChoiceRules(Contract id, int variantFlag = 
     default:
         return {};
     }
+}
+
+inline bool isEq5BandContract(Contract id) {
+    return id == Contract::Eq5Band120Hz || id == Contract::Eq5Band500Hz ||
+           id == Contract::Eq5Band1k5Hz || id == Contract::Eq5Band5kHz || id == Contract::Eq5Band10kHz;
+}
+inline bool isEq7BandContract(Contract id) {
+    return id == Contract::Eq7Band100Hz || id == Contract::Eq7Band250Hz || id == Contract::Eq7Band600Hz ||
+           id == Contract::Eq7Band1kHz || id == Contract::Eq7Band2k5Hz || id == Contract::Eq7Band6kHz ||
+           id == Contract::Eq7Band10kHz;
+}
+inline bool isWb10ptContract(Contract id) {
+    return id == Contract::Wb10ptEnable || id == Contract::Wb10ptLevel ||
+           id == Contract::Wb10ptRed || id == Contract::Wb10ptGreen || id == Contract::Wb10ptBlue ||
+           id == Contract::ResetWhiteBalance10pt;
 }
 
 // VIDAA SDK language table (sdk.js `dr`), filtered at runtime by each model's [min, max].

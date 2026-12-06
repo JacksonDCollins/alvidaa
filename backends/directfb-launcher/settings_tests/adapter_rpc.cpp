@@ -22,8 +22,10 @@ struct FakeModel {
     std::recursive_mutex gate;std::map<std::string,Object> objects;std::set<std::string> missingKeys;std::vector<std::string> reads,writes;std::vector<lomodelapi::Argument> args;
     RpcPause attachment,setter;bool throwSetter=false;int sendStatus=0,actionError=0;
     bool allowed=true,apply=false,applyPictureMode=false,applyWorkflow=false;unsigned source=1;int lastValue=-1;lomodelapi::ObserverAction* observer=nullptr;
+    std::vector<std::vector<std::string>> tableRows;bool tableInvalid=false;int tableCreated=0,tableDestroyed=0;
+    struct FakeIter {FakeModel* owner;lomodelapi::ObserverTableIterator* obs;size_t pos;};
     Object& object(const std::string& key){Object& o=objects[key];o.owner=this;o.key=key;return o;}
-    static int type(void* root,const std::string& key){auto& m=*static_cast<FakeModel*>(root);if(m.missingKeys.count(key))return 0;if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".vint32.")!=std::string::npos)return 3;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
+    static int type(void* root,const std::string& key){auto& m=*static_cast<FakeModel*>(root);if(m.missingKeys.count(key))return 0;if(key.find(".table.")!=std::string::npos)return 6;if(key.find(".action.")!=std::string::npos)return 5;if(key.find(".vstr.")!=std::string::npos)return 4;if(key.find(".vint32.")!=std::string::npos)return 3;if(key.find(".str.")!=std::string::npos)return 2;return 1;}
     static int connect(void* root,const std::string& key,lomodelapi::Observer* observer,void*& access){auto& m=*static_cast<FakeModel*>(root);if(m.missingKeys.count(key))return -1;m.attachment.hit();Object& o=m.object(key);o.observer=observer;access=&o;m.reads.push_back(key);return 0;}
     static void disconnect(void*,const std::string&,lomodelapi::Observer*,void* access){static_cast<Object*>(access)->observer=nullptr;}
     static int integer(void* p){return static_cast<Object*>(p)->value;}
@@ -36,6 +38,23 @@ struct FakeModel {
     static void intVector(void* p,std::vector<int>& v){v=static_cast<Object*>(p)->ivector;}
     static int setInteger(void* p,int n){auto& o=*static_cast<Object*>(p);o.owner->setter.hit();o.owner->writes.push_back(o.key);o.owner->lastValue=n;if(o.owner->throwSetter)throw std::runtime_error("uncertain setter");if(o.owner->sendStatus)return o.owner->sendStatus;if(o.owner->apply)o.value=n;return 0;}
     static void setString(void* p,const std::string& s){auto& o=*static_cast<Object*>(p);o.owner->writes.push_back(o.key);o.text=s;}
+    static void* createTableLo(void* p,const lomodelapi::IteratorType&,lomodelapi::ObserverTableIterator* obs,const std::vector<lomodelapi::TableSelection>&,const std::vector<int>&,const std::vector<lomodelapi::TableOrder>&){
+        auto& o=*static_cast<Object*>(p);++o.owner->tableCreated;
+        auto* it=new FakeIter{o.owner,obs,0};return it;
+    }
+    static void destroyTableLo(void* p,void* iter){auto& o=*static_cast<Object*>(p);++o.owner->tableDestroyed;delete static_cast<FakeIter*>(iter);}
+    static void tableTotalCount(void* iter){
+        auto* it=static_cast<FakeIter*>(iter);
+        if(it->owner->tableInvalid){it->obs->invalidated();return;}
+        it->obs->notifyTotalCount(int(it->owner->tableRows.size()));
+    }
+    static void tableReadNextRows(void* iter,int count){
+        auto* it=static_cast<FakeIter*>(iter);
+        if(it->owner->tableInvalid){it->obs->invalidated();return;}
+        std::vector<const std::vector<std::string>*> chunk;
+        for(int i=0;i<count&&it->pos<it->owner->tableRows.size();++i,++it->pos)chunk.push_back(&it->owner->tableRows[it->pos]);
+        it->obs->notifyReadRowChunk(chunk);
+    }
     static void invoke(void* p,unsigned& request,const std::vector<lomodelapi::Argument>& args){
         auto& o=*static_cast<Object*>(p);o.owner->args=args;o.owner->writes.push_back(o.key);request=71;
         auto* observer=dynamic_cast<lomodelapi::ObserverAction*>(o.observer);assert(observer);o.owner->observer=observer;
@@ -61,11 +80,28 @@ struct FakeModel {
                 o.owner->object("kilby.sl2.i32.channel.search.running").value=1;
             }else if(o.key=="kilby.sl2.action.channel.search.stop"){
                 o.owner->object("kilby.sl2.i32.channel.search.running").value=0;
+            }else if(o.key=="kilby.sl2.action.source.input.rename"&&args.size()>=2){
+                auto& names=o.owner->object("kilby.sl2.vstr.source.input.name").vector;
+                for(size_t i=0;i+3<names.size();i+=4)if(names[i]==args[0].value)names[i+2]=args[1].value;
+            }else if(o.key=="kilby.sl2.action.servicelist.set.service.attribute"&&args.size()>=3){
+                const int code=std::stoi(args[1].value);const bool enable=args[2].value=="1";
+                const int dtv=o.owner->object("kilby.sl2.i32.system.current.dtv.standard").value;
+                int bit=0;
+                if(dtv==3){if(code==16)bit=16;}
+                else if(dtv==2){if(code==1)bit=1;else if(code==2)bit=2;else if(code==4)bit=4;}
+                else if(dtv==1){if(code==1)bit=32;else if(code==2)bit=64;else if(code==0)bit=128;}
+                for(auto& row:o.owner->tableRows){
+                    if(row.size()>=7&&row[6]==args[0].value){
+                        int attr=std::stoi(row[3]);
+                        if(enable)attr|=bit;else attr&=~bit;
+                        row[3]=std::to_string(attr);
+                    }
+                }
             }
         }
         observer->result(71,{}); // synchronous and stale callbacks
     }
-    NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.intSize=intSize;a.intVector=intVector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;return a;}
+    NativeSettingsRpc::Abi abi(){NativeSettingsRpc::Abi a;a.root=this;a.type=type;a.connect=connect;a.disconnect=disconnect;a.integer=integer;a.minimum=minimum;a.maximum=maximum;a.string=text;a.size=size;a.vector=vector;a.intSize=intSize;a.intVector=intVector;a.setInteger=setInteger;a.setString=setString;a.invoke=invoke;a.createTableLo=createTableLo;a.destroyTableLo=destroyTableLo;a.tableTotalCount=tableTotalCount;a.tableReadNextRows=tableReadNextRows;return a;}
     void value(int n){std::lock_guard<std::recursive_mutex> l(gate);object(controls[0].key).value=n;}
     size_t count(){std::lock_guard<std::recursive_mutex> l(gate);return writes.size();}
 };
@@ -587,6 +623,9 @@ static void workflowAdapterTests(){
     ui.enter(settingsMonotonicMs());
     ui.activate(unsigned(Category::Sound));
     awaitRead(service,Contract::Bluetooth);
+    rows=ui.rows();btRow=rows.size();
+    for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Bluetooth audio devices"){btRow=i;break;}
+    assert(btRow<rows.size());
     ui.activate(btRow);assert(ui.screen()==Controller::Screen::ManagedList);
     ui.activate(0);assert(ui.screen()==Controller::Screen::Confirm);
     ui.activate(0);assert(ui.pending());
@@ -1104,6 +1143,162 @@ static void stepInPlaceAndBluetoothWarmTests(){
     assert(!ui.pending()&&ui.screen()==Controller::Screen::ManagedList);
     assert(ui.suspend());
 }
+static void lane4ExtendedFeaturesTests(){
+    // 1. Table iterator ChannelEdit + ChannelAttributeSet (DVB & ATSC), empty table, and invalidated fail-closed.
+    {
+        FakeModel model;model.apply=true;model.applyWorkflow=true;
+        model.object("kilby.sl2.i32.system.current.dtv.standard").value=3; // DVB
+        model.tableRows={{"7","7HD","1","0","100","1","uid-7"},{"9","9HD","1","16","101","2","uid-9"}};
+        Transport rpc(model);
+        Snapshot cs;
+        assert(rpc.supported(Contract::ChannelEdit)&&rpc.read(Contract::ChannelEdit,cs));
+        assert(cs.channels.size()==2&&cs.channels[0].uid=="uid-7"&&!cs.channels[0].locked&&cs.channels[1].locked);
+        assert(model.tableCreated==model.tableDestroyed&&model.tableCreated>=1);
+
+        // Empty table returns cleanly with 0 channels.
+        model.tableRows.clear();
+        assert(rpc.read(Contract::ChannelEdit,cs)&&cs.channels.empty());
+        assert(model.tableCreated==model.tableDestroyed);
+
+        // Invalidated iterator fails closed without leaking iterator.
+        model.tableInvalid=true;
+        assert(!rpc.read(Contract::ChannelEdit,cs));
+        assert(model.tableCreated==model.tableDestroyed);
+        model.tableInvalid=false;
+
+        // End-to-end ChannelAttributeSet through Adapter + Controller (ATSC supports Lock, Skip, Favourite).
+        model.object("kilby.sl2.i32.system.current.dtv.standard").value=1; // ATSC
+        model.tableRows={{"2","CBS","1","0","200","1","atsc-2"}};
+        RpcQualification q;q.serializedWorkerReads=true;q.channelEditWorkflows=true;
+        Service service(rpc,q);
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        awaitRead(service,Contract::ChannelEdit);
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Channels));
+        auto rows=ui.rows();size_t chRow=rows.size();
+        for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Channel list / favourites"){chRow=i;break;}
+        assert(chRow<rows.size());
+        ui.activate(chRow);assert(ui.screen()==Controller::Screen::ManagedList&&ui.rows().size()==1);
+        ui.activate(0);assert(ui.screen()==Controller::Screen::ManagedActions&&ui.rows().size()==3);
+        ui.activate(2); // Add favourite -> Confirm
+        assert(ui.screen()==Controller::Screen::Confirm);
+        ui.activate(0);assert(ui.pending());
+        for(int i=0;i<150&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::ManagedList&&ui.rows()[0].value=="Favourite");
+        assert(model.writes.back()=="kilby.sl2.action.servicelist.set.service.attribute");
+        assert(model.args.size()==3&&model.args[0].value=="atsc-2"&&model.args[1].value=="0"&&model.args[2].value=="1");
+        assert(ui.suspend());
+    }
+
+    // 2. InputRename end-to-end through Adapter + Controller (readback verified + 18-char cap).
+    {
+        FakeModel model;model.apply=true;model.applyWorkflow=true;
+        model.object("kilby.sl2.vstr.source.input.name").vector={"HDMI1","1","Console","5","HDMI2","0","","5"};
+        Transport rpc(model);
+        RpcQualification q;q.serializedWorkerReads=true;q.inputRenameWorkflows=true;
+        Service service(rpc,q);
+        Controller ui(service.callbacks([](void*,Contract){return true;},nullptr));
+        awaitRead(service,Contract::InputRename);
+        ui.enter(settingsMonotonicMs());
+        ui.activate(unsigned(Category::Inputs));
+        auto rows=ui.rows();size_t renRow=rows.size();
+        for(size_t i=0;i<rows.size();++i)if(rows[i].label=="Rename inputs"){renRow=i;break;}
+        assert(renRow<rows.size());
+        ui.activate(renRow);assert(ui.screen()==Controller::Screen::ManagedList&&ui.rows().size()==2);
+        assert(ui.rows()[0].label=="HDMI1"&&ui.rows()[0].value=="Console"&&ui.rows()[1].value=="(default)");
+        ui.activate(1); // Edit HDMI2
+        assert(ui.screen()==Controller::Screen::Editor);
+        for(char c:std::string("AppleTV")){auto pos=ui.keyboard().find(c);assert(pos!=std::string::npos);ui.activate(pos);}
+        ui.activate(ui.keyboardSize()-1); // DONE -> Confirm
+        assert(ui.screen()==Controller::Screen::Confirm&&ui.rows()[0].value=="AppleTV");
+        ui.activate(0);assert(ui.pending());
+        for(int i=0;i<150&&ui.pending();++i){service.ownership(true,1);ui.tick(settingsMonotonicMs());std::this_thread::sleep_for(std::chrono::milliseconds(5));}
+        assert(!ui.pending()&&ui.screen()==Controller::Screen::ManagedList&&ui.rows()[1].value=="AppleTV");
+        assert(model.writes.back()=="kilby.sl2.action.source.input.rename"&&model.args.size()==2&&model.args[0].value=="HDMI2"&&model.args[1].value=="AppleTV");
+        assert(ui.suspend());
+    }
+
+    // 3. Pro/niche sub-menus: 5-band vs 7-band EQ, 20pt vs 10pt WB, Color Tuner, and resets.
+    {
+        FakeModel model;model.apply=true;model.applyWorkflow=true;
+        model.object("kilby.sl2.i32.sound.equalizer.band.sum").value=7;
+        model.object("kilby.sl2.i32.sound.equalizer.freq.100hz").min=-10;model.object("kilby.sl2.i32.sound.equalizer.freq.100hz").max=10;model.object("kilby.sl2.i32.sound.equalizer.freq.100hz").value=2;
+        model.object("kilby.sl2.i32.video.20point.wb.enable").min=0;model.object("kilby.sl2.i32.video.20point.wb.enable").max=1;model.object("kilby.sl2.i32.video.20point.wb.enable").value=1;
+        model.object("kilby.sl2.i32.video.20point.wb.level").min=0;model.object("kilby.sl2.i32.video.20point.wb.level").max=19;model.object("kilby.sl2.i32.video.20point.wb.level").value=5;
+        model.object("kilby.sl2.i32.video.tuner.color").min=0;model.object("kilby.sl2.i32.video.tuner.color").max=6;model.object("kilby.sl2.i32.video.tuner.color").value=0;
+        Transport rpc(model);
+        Snapshot s;
+        // 7-band active -> 5-band hidden.
+        assert(rpc.supported(Contract::Eq7Band100Hz)&&!rpc.supported(Contract::Eq5Band120Hz));
+        assert(rpc.read(Contract::Eq7Band100Hz,s)&&s.value==2);
+        // Switch band.sum=5 -> 5-band active, 7-band hidden.
+        model.object("kilby.sl2.i32.sound.equalizer.band.sum").value=5;
+        assert(rpc.supported(Contract::Eq5Band120Hz)&&!rpc.supported(Contract::Eq7Band100Hz));
+        // 20-point WB present -> 10-point WB hidden.
+        assert(rpc.supported(Contract::Wb20ptEnable)&&rpc.supported(Contract::ResetWhiteBalance20pt));
+        assert(!rpc.supported(Contract::Wb10ptEnable)&&!rpc.supported(Contract::ResetWhiteBalance10pt));
+        assert(rpc.read(Contract::Wb20ptLevel,s)&&s.choices.size()==20&&s.choices[0].label=="5%"&&s.choices[19].label=="100%");
+        assert(rpc.read(Contract::ColorTunerColor,s)&&s.choices.size()==7&&s.choices[6].label=="Flesh Tone");
+        // Hide 20-point WB key -> 10-point WB exposed.
+        model.missingKeys.insert("kilby.sl2.i32.video.20point.wb.enable");
+        assert(!rpc.supported(Contract::Wb20ptEnable)&&rpc.supported(Contract::Wb10ptEnable)&&rpc.supported(Contract::ResetWhiteBalance10pt));
+        // ResetEqualizer & ResetColorTuner execute cleanly.
+        RpcQualification q;q.serializedWorkerReads=true;q.resetWorkflows=true;
+        Service service(rpc,q);
+        Snapshot eqR=awaitRead(service,Contract::ResetEqualizer);
+        Request rEq=request(Contract::ResetEqualizer,1);rEq.generation=7;rEq.revision=eqR.revision;
+        assert(service.submit(rEq,true));
+        Completion cEq=awaitCompletion(service,rEq);
+        assert(cEq.result==Result::Succeeded&&model.writes.back()=="kilby.sl2.action.sound.reset.equalizer");
+        Snapshot ctR=awaitRead(service,Contract::ResetColorTuner);
+        Request rCt=request(Contract::ResetColorTuner,2);rCt.generation=7;rCt.revision=ctR.revision;
+        assert(service.submit(rCt,true));
+        Completion cCt=awaitCompletion(service,rCt);
+        assert(cCt.result==Result::Succeeded&&model.writes.back()=="kilby.sl2.action.video.reset.colour.tuner");
+        // Parental PIN remains strictly refused even with all other qualifications enabled.
+        q.inputRenameWorkflows=q.channelEditWorkflows=q.tuningWorkflows=q.bluetoothWorkflows=q.networkWorkflows=true;
+        Service serviceAll(rpc,q);
+        Request pinReq=request(Contract::PinConfirm,1);pinReq.generation=9;pinReq.secret="1234";pinReq.secretSize=4;
+        assert(!serviceAll.submit(pinReq,true));
+        Request chgPin=request(Contract::ChangePin,2);chgPin.generation=9;chgPin.secret="5678";chgPin.secretSize=4;
+        assert(!serviceAll.submit(chgPin,true));
+    }
+
+    // 4. Non-Australian tuning profiles: DVB-T, DVB-C, DVB-S, ATSC Antenna/Cable, ISDB-T.
+    {
+        FakeModel model;
+        model.object("kilby.sl2.i32.channel.search.tuner.support").value=1;
+        model.object("kilby.sl2.i32.basic.settings.tvset.location").value=99; // non-AUS
+        model.object("kilby.sl2.vstr.get.dvbt.channel.number").vector={"21","22"};
+        model.object("kilby.sl2.vint32.get.sbtvd.channel.number").ivector={14,15,16};
+        Transport rpc(model);
+        Snapshot ms,as;
+        // Generic DVB-T (source 11, non-AUS)
+        model.object("kilby.sl2.i32.channel.search.source").value=11;
+        assert(rpc.supported(Contract::ManualTune)&&rpc.read(Contract::ManualTune,ms)&&ms.tunerProfile==TunerProfile::DvbTerrestrial&&ms.tuningChannels.size()==2);
+        // DVB-C (source 12) & DVB-S (source 13): AutoTune only, ManualTune unsupported.
+        model.object("kilby.sl2.i32.channel.search.source").value=12;
+        assert(!rpc.supported(Contract::ManualTune)&&rpc.supported(Contract::AutoTune)&&rpc.read(Contract::AutoTune,as)&&as.tunerProfile==TunerProfile::DvbCable);
+        model.object("kilby.sl2.i32.channel.search.source").value=13;
+        assert(!rpc.supported(Contract::ManualTune)&&rpc.supported(Contract::AutoTune)&&rpc.read(Contract::AutoTune,as)&&as.tunerProfile==TunerProfile::DvbSatellite);
+        // ATSC Antenna (source 15) -> channels 2..69 (68 channels)
+        model.object("kilby.sl2.i32.channel.search.source").value=15;
+        assert(rpc.supported(Contract::ManualTune)&&rpc.read(Contract::ManualTune,ms)&&ms.tunerProfile==TunerProfile::AtscAntenna&&ms.tuningChannels.size()==68&&ms.tuningChannels.front().id=="2"&&ms.tuningChannels.back().id=="69");
+        // ATSC Cable (source 16) -> channels 1..135 (135 channels)
+        model.object("kilby.sl2.i32.channel.search.source").value=16;
+        assert(rpc.supported(Contract::ManualTune)&&rpc.read(Contract::ManualTune,ms)&&ms.tunerProfile==TunerProfile::AtscCable&&ms.tuningChannels.size()==135&&ms.tuningChannels.front().id=="1"&&ms.tuningChannels.back().id=="135");
+        // ISDB-T (source 19) -> vint32 channel list
+        model.object("kilby.sl2.i32.channel.search.source").value=19;
+        assert(rpc.supported(Contract::ManualTune)&&rpc.read(Contract::ManualTune,ms)&&ms.tunerProfile==TunerProfile::IsdbTerrestrial&&ms.tuningChannels.size()==3&&ms.tuningChannels[0].id=="14");
+        // Verify ATSC ManualTune recipe uses frequency + start(["1"]).
+        Request rAtsc=request(Contract::ManualTune,1);rAtsc.tunerProfile=TunerProfile::AtscAntenna;rAtsc.target="25";
+        ms.tunerProfile=TunerProfile::AtscAntenna;ms.tunerSource=15;ms.tuningChannels={{"25","Ch 25"}};
+        std::vector<Step> plan;
+        assert(recipe(rAtsc,plan,&ms)&&plan.size()==5);
+        assert(std::string(plan[3].key)=="kilby.sl2.i32.search.frequency"&&plan[3].integer==25);
+        assert(std::string(plan[4].key)=="kilby.sl2.action.channel.search.start"&&plan[4].arguments==std::vector<std::string>({"1"}));
+    }
+}
 int main(){
     (void)&native_model_check; // Header-only vendor probe is linked, never executed by this host fixture.
     transportTests();adapterTests();
@@ -1117,5 +1312,6 @@ int main(){
     remainingSettingsAndTuningTests();
     waitFreshTests();
     stepInPlaceAndBluetoothWarmTests();
-    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows, capability discovery, resets, DVB-T tuning, waitFresh and pass2 regressions passed\n";
+    lane4ExtendedFeaturesTests();
+    std::cout<<"adapter RPC: final-boundary admission, nonblocking revocation, expiry/cancel, rollback scope, uncertain setter, scalars, native workflows, capability discovery, resets, tuning profiles, table channels, input rename, EQ/WB/CMS, waitFresh and pass2 regressions passed\n";
 }

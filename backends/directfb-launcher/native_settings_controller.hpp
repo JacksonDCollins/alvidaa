@@ -12,7 +12,7 @@ private:
  Adapter adapter_;Screen screen_=Screen::Categories,return_=Screen::Items,editReturn_=Screen::NetworkForm;
  Category category_=Category::Picture;Contract selected_=Contract::Volume;
  Snapshot snapshot_;Network network_;Secret password_,entry_;
- Contract management_=Contract::InputLocks;std::string target_,pairingCode_;bool enabled_=false,changePinFlow_=false;int expectedState_=-1,pinStage_=0;ChannelAttribute attribute_=ChannelAttribute::Lock;
+ Contract management_=Contract::InputLocks;std::string target_,pairingCode_,renameText_;bool enabled_=false,changePinFlow_=false;int expectedState_=-1,pinStage_=0;ChannelAttribute attribute_=ChannelAttribute::Lock;
  uint64_t authorization_=0,authorizedGeneration_=0,authorizedSequence_=0,bluetoothChallenge_=0;
  std::vector<AccessPoint> networks_;std::vector<Contract> items_;
  uint64_t generation_=1,sequence_=0,now_=0,deadline_=0;bool pending_=false,quarantined_=false,cancelTried_=false;
@@ -35,12 +35,12 @@ private:
  void listItems(){syncItems();screen_=Screen::Items;}
  bool writable(const Descriptor& d,const Snapshot& s)const{return d.kind!=Kind::Prohibited&&d.kind!=Kind::Unqualified&&validSnapshot(s,now_)&&adapter_.submit&&adapter_.poll&&adapter_.cancel&&(d.id!=Contract::ChangePin||adapter_.revoke)&&(d.id!=Contract::BluetoothSelect||adapter_.pairChoice);}
  void open(Contract id){
-  clearSecrets();changePinFlow_=false;pinStage_=0;selected_=id;const auto* d=descriptor(id);if(!d)return;
+  clearSecrets();renameText_.clear();changePinFlow_=false;pinStage_=0;selected_=id;const auto* d=descriptor(id);if(!d)return;
   if(d->kind==Kind::Prohibited){message("Prohibited: software update, reset and reboot are never available.");return;}
   if(id==Contract::WiredStatic||id==Contract::WifiConnect){network_=Network();read(id,snapshot_);screen_=Screen::NetworkForm;return;}
   if(id==Contract::ManualTune||id==Contract::AutoTune){read(id,snapshot_);target_=snapshot_.tuningChannels.empty()?"":snapshot_.tuningChannels.front().id;screen_=Screen::TuneForm;return;}
   if(id==Contract::ChangePin){changePinFlow_=true;selected_=Contract::PinConfirm;screen_=Screen::PinInfo;return;}
-  if(id==Contract::InputLocks||id==Contract::Bluetooth||id==Contract::ChannelEdit){management_=id;if(!read(id,snapshot_)){message("No current device list is available.");return;}screen_=Screen::ManagedList;return;}
+  if(id==Contract::InputLocks||id==Contract::InputRename||id==Contract::Bluetooth||id==Contract::ChannelEdit){management_=id;if(!read(id,snapshot_)){message("No current device list is available.");return;}screen_=Screen::ManagedList;return;}
   if(id==Contract::PinConfirm){clearSecrets();screen_=Screen::PinInfo;return;}
   if(d->kind==Kind::Unqualified){message(std::string("Not qualified: ")+d->evidence);return;}
   Snapshot s;if(!read(id,s)){message("Unavailable: no fresh native model snapshot.");return;}
@@ -59,6 +59,11 @@ private:
    else password_.assign(entry_);
    entry_.clear();return_=Screen::PinInfo;screen_=Screen::Confirm;return;
   }
+  if(selected_==Contract::InputRename){
+   std::string value(entry_.data(),entry_.size());entry_.clear();
+   if(value.empty()||value.size()>18){message("Input name must be 1 to 18 printable characters.",Screen::ManagedList);return;}
+   renameText_=value;beginConfirm(Screen::ManagedList);return;
+  }
   if(editField_==2&&selected_==Contract::WifiConnect)password_.assign(entry_);
   else {std::string value(entry_.data(),entry_.size());if(selected_==Contract::WifiConnect){if(editField_==0)network_.ssid=value;else network_.bssid=value;}else{std::string* fields[]={&network_.address,&network_.mask,&network_.gateway,&network_.dns1,&network_.dns2};if(editField_>=0&&editField_<5)*fields[editField_]=value;}}
   entry_.clear();screen_=editReturn_;
@@ -70,7 +75,7 @@ private:
   if(d->kind==Kind::Scalar&&!scalarDomain(selected_,fresh,candidate_)){clearSecrets();message("Requested value is no longer supported.");return;}
   if(selected_==Contract::PinConfirm&&(fresh.challenge!=challenge_||fresh.pinLength!=pinLength_)){clearSecrets();message("Parental challenge expired. Request a new challenge.");return;}
   if(sequence_==UINT64_MAX||generation_==UINT64_MAX||now_>UINT64_MAX-120000){clearSecrets();message("Settings session exhausted; no operation submitted.");return;}
-  Request request;request.id=selected_;request.generation=generation_;request.sequence=++sequence_;request.revision=fresh.revision;request.challenge=challenge_;request.value=candidate_;if(selected_==Contract::WifiConnect||selected_==Contract::WiredStatic)request.network=network_;request.target=target_;request.enabled=enabled_;request.expectedState=expectedState_;request.attribute=attribute_;request.tunerProfile=fresh.tunerProfile;request.authorization=authorization_;request.authorizedGeneration=authorizedGeneration_;request.authorizedSequence=authorizedSequence_;request.secret=password_.data();request.secretSize=password_.size();
+  Request request;request.id=selected_;request.generation=generation_;request.sequence=++sequence_;request.revision=fresh.revision;request.challenge=challenge_;request.value=candidate_;if(selected_==Contract::WifiConnect||selected_==Contract::WiredStatic)request.network=network_;request.target=target_;if(selected_==Contract::InputRename)request.text=renameText_;request.enabled=enabled_;request.expectedState=expectedState_;request.attribute=attribute_;request.tunerProfile=fresh.tunerProfile;request.authorization=authorization_;request.authorizedGeneration=authorizedGeneration_;request.authorizedSequence=authorizedSequence_;request.secret=password_.data();request.secretSize=password_.size();
   std::vector<Step> plan;if(!validateRequest(request,fresh,now_)||!recipe(request,plan,&fresh)){clearSecrets();message("Unsupported or invalid parameters. No change was submitted.",selected_==Contract::WifiConnect?Screen::NetworkForm:Screen::Items);return;}
   const bool accepted=adapter_.submit(adapter_.context,request);clearSecrets();
   if(!accepted){message("Operation rejected. No completion was confirmed.");return;}
@@ -81,13 +86,21 @@ private:
   if(!d||!read(selected_,s)||!writable(*d,s)){clearSecrets();message("This operation is not qualified or is policy blocked.",back);return;}
   snapshot_=s;return_=back;screen_=Screen::Confirm;
  }
- bool tuningReady()const{return snapshot_.tunerProfile==TunerProfile::AustralianDvbt&&snapshot_.country=="AUS"&&snapshot_.tunerSource==11&&validSnapshot(snapshot_,now_)&&snapshot_.tuningChannels.size()<=256;}
+ bool tuningReady()const{
+  if(snapshot_.tunerProfile==TunerProfile::Unqualified)return false;
+  const int expectedSource=tunerProfileSource(snapshot_.tunerProfile);
+  if(expectedSource<=0||snapshot_.tunerSource!=expectedSource)return false;
+  if(snapshot_.tunerProfile==TunerProfile::AustralianDvbt&&snapshot_.country!="AUS")return false;
+  if(selected_==Contract::ManualTune&&(snapshot_.tunerProfile==TunerProfile::DvbCable||snapshot_.tunerProfile==TunerProfile::DvbSatellite))return false;
+  return validSnapshot(snapshot_,now_)&&snapshot_.tuningChannels.size()<=256;
+ }
  std::vector<ViewRow> managedRows()const{
   std::vector<ViewRow> out;
   if(screen_==Screen::ManagedList){
    if(management_==Contract::InputLocks){if(snapshot_.inputSources.size()>128)return {{"Invalid input list","","Back to return"}};for(const auto& source:snapshot_.inputSources){bool locked=std::find(snapshot_.lockedSources.begin(),snapshot_.lockedSources.end(),source.id)!=snapshot_.lockedSources.end();out.push_back({source.label,locked?"Locked":"Unlocked",source.id});}}
+   else if(management_==Contract::InputRename){if(snapshot_.inputSources.size()>128)return {{"Invalid input list","","Back to return"}};for(const auto& source:snapshot_.inputSources)out.push_back({source.id,source.label.empty()?"(default)":source.label,"OK: rename input (max 18 chars)"});}
    else if(management_==Contract::Bluetooth){out.push_back({"Discover devices","","Owned discovery with observed stop/settlement"});out.push_back({"Enable Bluetooth","","Requires supported hardware and policy admission"});out.push_back({"Disable Bluetooth","","May disconnect devices; explicit confirmation required"});if(snapshot_.bluetoothDevices.size()>128)return {{"Invalid Bluetooth list","","Back to return"}};for(const auto& device:snapshot_.bluetoothDevices)out.push_back({device.label,device.state==2?"Connected":device.state==1?"Paired":device.state==0?"Available":"Busy",device.address});}
-   else {if(snapshot_.channels.size()>1024)return {{"Invalid channel list","","Back to return"}};for(const auto& channel:snapshot_.channels)out.push_back({channel.label,channel.locked?"Locked":"",channel.uid});}
+   else {if(snapshot_.channels.size()>1024)return {{"Invalid channel list","","Back to return"}};for(const auto& channel:snapshot_.channels)out.push_back({channel.label,channel.locked?"Locked":channel.skipped?"Skipped":channel.favourite?"Favourite":"",channel.uid});}
    if(out.empty())out.push_back({"No entries reported","","Back to return"});
    return out;
   }
@@ -98,6 +111,7 @@ private:
  void activateManaged(size_t index){
   if(screen_==Screen::ManagedList){
    if(management_==Contract::InputLocks){if(snapshot_.inputSources.size()>128||index>=snapshot_.inputSources.size())return;target_=snapshot_.inputSources[index].id;enabled_=std::find(snapshot_.lockedSources.begin(),snapshot_.lockedSources.end(),target_)==snapshot_.lockedSources.end();selected_=management_;beginConfirm(Screen::ManagedList);return;}
+   if(management_==Contract::InputRename){if(snapshot_.inputSources.size()>128||index>=snapshot_.inputSources.size())return;target_=snapshot_.inputSources[index].id;selected_=Contract::InputRename;edit(0);for(char c:snapshot_.inputSources[index].label)if(entry_.size()<18)entry_.append(c);return;}
    if(management_==Contract::Bluetooth){if(index<3){selected_=index==0?Contract::Bluetooth:index==1?Contract::BluetoothEnable:Contract::BluetoothDisable;beginConfirm(Screen::ManagedList);return;}index-=3;if(snapshot_.bluetoothDevices.size()>128||index>=snapshot_.bluetoothDevices.size())return;const auto& device=snapshot_.bluetoothDevices[index];if((device.profile!=4&&device.profile!=5)||device.state<0||device.state>2){message("This Bluetooth profile/state is not qualified.",Screen::ManagedList);return;}target_=device.address;}
    else {if(snapshot_.channels.size()>1024||index>=snapshot_.channels.size())return;target_=snapshot_.channels[index].uid;}
    screen_=Screen::ManagedActions;return;
@@ -124,7 +138,7 @@ public:
   if(screen_==Screen::Categories)return "TV settings";
   if(screen_==Screen::Items)return categoryName(category_);
   if(screen_==Screen::Networks)return "Wireless networks";
-  if(screen_==Screen::Editor)return pinEditing()?(pinStage_==1?"Enter new parental PIN":pinStage_==2?"Repeat new parental PIN":"Enter parental PIN"):editField_==2&&selected_==Contract::WifiConnect?"Wireless password":"Enter network value";
+  if(screen_==Screen::Editor)return pinEditing()?(pinStage_==1?"Enter new parental PIN":pinStage_==2?"Repeat new parental PIN":"Enter parental PIN"):selected_==Contract::InputRename?("Rename input: "+target_):editField_==2&&selected_==Contract::WifiConnect?"Wireless password":"Enter network value";
   const auto* d=descriptor(selected_);return d?d->label:"TV settings";
  }
  std::string editorDisplay()const{
@@ -188,12 +202,12 @@ public:
   else if(screen_==Screen::NetworkForm){if(selected_==Contract::WifiConnect){out.push_back({"Network name (SSID)",network_.ssid,"Select a discovered network or enter its exact SSID"});out.push_back({"Access point (BSSID)",network_.bssid,"Exact MAC address; not a display label"});out.push_back({"Password",password_.size()?"Entered":"Not entered","Never stored in home preferences or view checkpoints"});out.push_back({"Security",wirelessSecurityName(network_.security),"OK: cycle independently qualified security modes"});out.push_back({"Review connection","","Requires wireless mode, owned interface and rollback admission"});}
    else {const std::string values[]={network_.address,network_.mask,network_.gateway,network_.dns1,network_.dns2};const char* labels[]={"IP address","Subnet mask","Gateway","Primary DNS","Secondary DNS"};for(int i=0;i<5;++i)out.push_back({labels[i],values[i],"IPv4 dotted decimal; all five values required"});out.push_back({"Review manual IPv4","","Requires an owned Ethernet interface and rollback admission"});}out.push_back({"Cancel","","Discard network draft"});}
   else if(screen_==Screen::Networks){for(const auto& ap:networks_)out.push_back({ap.ssid,wirelessSecurityName(ap.security),ap.bssid});if(out.empty())out.push_back({"No access points reported","","Back to network settings"});}
-  else if(screen_==Screen::TuneForm&&tuningReady()){out.push_back({"Tuner","Australian DVB-T","Configured terrestrial tuner only; no satellite/cable/CLM inference"});if(selected_==Contract::ManualTune)out.push_back({"Channel",target_,"Left/right selects a firmware-reported channel"});out.push_back({"Review scan","","Requires owned source admission; channel list may change"});out.push_back({"Cancel","","No scan was submitted"});}
+  else if(screen_==Screen::TuneForm&&tuningReady()){out.push_back({"Tuner",tunerProfileName(snapshot_.tunerProfile),"Configured broadcast tuner profile from live model state"});if(selected_==Contract::ManualTune)out.push_back({"Channel",target_,"Left/right selects a firmware-reported channel"});out.push_back({"Review scan","","Requires owned source admission; channel list may change"});out.push_back({"Cancel","","No scan was submitted"});}
   else if(screen_==Screen::TuneForm){out.push_back({"Tuner / broadcast standard","Not qualified","Regional source enum and hotel lock require device evidence"});out.push_back({"Frequency / bandwidth / symbol rate","Not qualified","Units and supported domains must be established first"});out.push_back({"Recording / timeshift resources","Required","No recording or timeshift session will be stopped by this UI"});out.push_back({"Start tuning","Disabled","Search preparation, rollback and stop/finish semantics unqualified"});out.push_back({"Cancel","","No tuner changes were made"});}
   else if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions)return managedRows();
   else if(screen_==Screen::PairDialog){out.push_back({"Compare the code on both devices",pairingCode_,"Approve only if both devices show the same code"});out.push_back({"Codes match","","Allow this pairing challenge"});out.push_back({"Reject pairing","","Do not pair with this device"});}
   else if(screen_==Screen::PinInfo){out.push_back({"Enter PIN for current challenge","","Only an active vendor-verifiable challenge can be confirmed"});out.push_back({"Cancel","","No stored PIN is ever read or compared locally"});}
-  else if(screen_==Screen::Confirm){std::string summary="Physical OK submits once; device policy is checked again",value;const auto* d=descriptor(selected_);if(d&&d->kind==Kind::Scalar){value=valueText(selected_,snapshot_,snapshot_.value)+" -> "+valueText(selected_,snapshot_,candidate_);for(const auto& c:snapshot_.choices)if(c.value==candidate_)summary="New value: "+c.label;}else if(selected_==Contract::WifiConnect){value=wirelessSecurityName(network_.security);summary="Connect to "+network_.ssid+" ("+network_.bssid+")";}else if(selected_==Contract::WiredStatic){value=network_.address;summary="Apply manual IPv4; mask "+network_.mask+", gateway "+network_.gateway;}else if(selected_==Contract::InputLocks){value=enabled_?"Locked":"Unlocked";summary="Change input lock: "+target_;}else if(selected_==Contract::ChannelAttributeSet){value=enabled_?"On":"Off";summary="Change selected channel attribute: "+target_;}else if(selected_==Contract::BluetoothSelect||selected_==Contract::BluetoothDelete){summary=title()+": "+target_;}else if(selected_==Contract::ManualTune||selected_==Contract::AutoTune){summary="Scan Australian DVB-T; existing channel data may change";value=selected_==Contract::ManualTune?target_:"Automatic";}else if(selected_==Contract::ResetPicture){value="Defaults";summary="Reset picture settings for the current mode to defaults";}else if(selected_==Contract::ResetSound){value="Defaults";summary="Reset sound settings to defaults";}else if(selected_==Contract::ChangePin){value="New PIN masked";summary="Replace parental PIN using the single-use vendor-authorized grant";}else if(selected_==Contract::PinConfirm){value="PIN masked";summary="Send entered PIN to the current vendor challenge; no local unlock";}out.push_back({"Confirm",value,summary});out.push_back({"Cancel","","Discard draft; do not change device state"});}
+  else if(screen_==Screen::Confirm){std::string summary="Physical OK submits once; device policy is checked again",value;const auto* d=descriptor(selected_);if(d&&d->kind==Kind::Scalar){value=valueText(selected_,snapshot_,snapshot_.value)+" -> "+valueText(selected_,snapshot_,candidate_);for(const auto& c:snapshot_.choices)if(c.value==candidate_)summary="New value: "+c.label;}else if(selected_==Contract::WifiConnect){value=wirelessSecurityName(network_.security);summary="Connect to "+network_.ssid+" ("+network_.bssid+")";}else if(selected_==Contract::WiredStatic){value=network_.address;summary="Apply manual IPv4; mask "+network_.mask+", gateway "+network_.gateway;}else if(selected_==Contract::InputLocks){value=enabled_?"Locked":"Unlocked";summary="Change input lock: "+target_;}else if(selected_==Contract::InputRename){value=renameText_;summary="Rename input "+target_+" to "+renameText_;}else if(selected_==Contract::ChannelAttributeSet){value=enabled_?"On":"Off";summary="Change selected channel attribute: "+target_;}else if(selected_==Contract::BluetoothSelect||selected_==Contract::BluetoothDelete){summary=title()+": "+target_;}else if(selected_==Contract::ManualTune||selected_==Contract::AutoTune){summary=std::string("Scan ")+tunerProfileName(snapshot_.tunerProfile)+"; existing channel data may change";value=selected_==Contract::ManualTune?target_:"Automatic";}else if(selected_==Contract::ResetPicture){value="Defaults";summary="Reset picture settings for the current mode to defaults";}else if(selected_==Contract::ResetSound){value="Defaults";summary="Reset sound settings to defaults";}else if(selected_==Contract::ResetEqualizer){value="Defaults";summary="Reset equalizer bands to defaults";}else if(selected_==Contract::ResetWhiteBalance2pt){value="Defaults";summary="Reset 2-point white balance to defaults";}else if(selected_==Contract::ResetWhiteBalance20pt){value="Defaults";summary="Reset 20-point white balance to defaults";}else if(selected_==Contract::ResetWhiteBalance10pt){value="Defaults";summary="Reset 10-point white balance to defaults";}else if(selected_==Contract::ResetColorTuner){value="Defaults";summary="Reset color tuner to defaults";}else if(selected_==Contract::ChangePin){value="New PIN masked";summary="Replace parental PIN using the single-use vendor-authorized grant";}else if(selected_==Contract::PinConfirm){value="PIN masked";summary="Send entered PIN to the current vendor challenge; no local unlock";}out.push_back({"Confirm",value,summary});out.push_back({"Cancel","","Discard draft; do not change device state"});}
   else if(screen_==Screen::Pending){out.push_back({message_,quarantined_?"Blocked":"Pending","Success is not inferred from submission or elapsed time"});out.push_back({"Cancel operation","","Wait for acknowledged cleanup; no reboot fallback"});}
   else if(screen_==Screen::Message)out.push_back({message_,"","OK or Back returns"});
   return out;
@@ -211,7 +225,7 @@ public:
  }
  void activate(size_t index){
   if(pending_&&directKeepScreen_)return;
-  if(screen_==Screen::Editor){const auto keys=keyboard();if(index<keys.size()){if(!pinEditing()||entry_.size()<pinLength_)entry_.append(keys[index]);}else if(index==keys.size())entry_.erase();else if(index==keys.size()+1)entry_.clear();else if(index==keys.size()+2)finishEdit();return;}
+  if(screen_==Screen::Editor){const auto keys=keyboard();if(index<keys.size()){const bool capOk=pinEditing()?(entry_.size()<pinLength_):(selected_==Contract::InputRename?entry_.size()<18:true);if(capOk)entry_.append(keys[index]);}else if(index==keys.size())entry_.erase();else if(index==keys.size()+1)entry_.clear();else if(index==keys.size()+2)finishEdit();return;}
   if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions){activateManaged(index);return;}
   if(screen_==Screen::PairDialog){if(index==1||index==2){if(adapter_.pairChoice&&adapter_.pairChoice(adapter_.context,generation_,sequence_,bluetoothChallenge_,index==1)){pairingCode_.clear();screen_=Screen::Pending;message_="Waiting for pairing outcome";}}return;}
   if(screen_==Screen::Categories){if(index<9){category_=Category(index);listItems();}return;}
@@ -243,8 +257,23 @@ public:
   now_=now;
   if(!pending_){
    if(screen_==Screen::Items&&syncItems())return true;
-   if(screen_==Screen::Scalar||screen_==Screen::Confirm||screen_==Screen::NetworkForm||screen_==Screen::TuneForm){Snapshot probe;read(selected_,probe);}
-   else if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions){Snapshot probe;read(management_,probe);}
+   if(screen_==Screen::Scalar||screen_==Screen::Confirm||screen_==Screen::Editor){Snapshot probe;read(selected_,probe);}
+   else if(screen_==Screen::NetworkForm||screen_==Screen::TuneForm){
+    Snapshot probe;
+    if(read(selected_,probe)){
+     const bool changed=snapshot_.revision!=probe.revision||snapshot_.available!=probe.available;
+     snapshot_=probe;
+     if(screen_==Screen::TuneForm&&target_.empty()&&!snapshot_.tuningChannels.empty()){target_=snapshot_.tuningChannels.front().id;return true;}
+     if(changed)return true;
+    }
+   }else if(screen_==Screen::ManagedList||screen_==Screen::ManagedActions){
+    Snapshot probe;
+    if(read(management_,probe)&&screen_==Screen::ManagedList){
+     const bool changed=snapshot_.revision!=probe.revision||snapshot_.available!=probe.available;
+     snapshot_=probe;
+     if(changed)return true;
+    }
+   }
    return false;
   }
   const std::string previous=message_;Completion result;
@@ -265,7 +294,10 @@ public:
     }
     if(result.result==Result::Succeeded&&selected_==Contract::PinConfirm&&changePinFlow_){Snapshot grant;if(read(Contract::ChangePin,grant)&&writable(*descriptor(Contract::ChangePin),grant)&&grant.authorization&&grant.authorizedGeneration==generation_&&grant.authorizedSequence==sequence_&&grant.pinLength>=4&&grant.pinLength<=12){selected_=Contract::ChangePin;snapshot_=grant;authorization_=grant.authorization;authorizedGeneration_=generation_;authorizedSequence_=sequence_;++generation_;pinLength_=grant.pinLength;pinStage_=1;screen_=Screen::PinInfo;edit(0);return true;}changePinFlow_=false;++generation_;message("PIN confirmation did not provide a scoped PIN-change grant.");return true;}
     changePinFlow_=false;++generation_;
-    if(result.result==Result::Succeeded&&selected_==Contract::Bluetooth){management_=Contract::Bluetooth;read(management_,snapshot_);screen_=Screen::ManagedList;return true;}
+    if(result.result==Result::Succeeded&&(selected_==Contract::Bluetooth||selected_==Contract::InputRename||selected_==Contract::ChannelAttributeSet)){
+     management_=selected_==Contract::Bluetooth?Contract::Bluetooth:(selected_==Contract::InputRename?Contract::InputRename:Contract::ChannelEdit);
+     selected_=management_;read(management_,snapshot_);screen_=Screen::ManagedList;return true;
+    }
     if(result.result==Result::Succeeded&&selected_==Contract::NetworkScan){networks_.clear();if(result.networks.size()>128){message("Invalid network scan result.");return true;}for(const auto& ap:result.networks){if(ap.ssid.empty()||!safeText(ap.ssid,32)||!safeText(ap.bssid,17)||ap.bssid.size()!=17){networks_.clear();message("Invalid network scan result.");return true;}networks_.push_back(ap);}screen_=Screen::Networks;}
     else message(result.result==Result::Succeeded?"Device confirmed the operation.":result.result==Result::Cancelled?"Device confirmed cancellation and cleanup.":result.result==Result::Rejected?"Device rejected the operation.":"Operation failed; adapter confirmed settled cleanup.");
     return true;
