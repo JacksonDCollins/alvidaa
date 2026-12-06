@@ -57,6 +57,27 @@ def load_model_profile(models_path: Path, profile_id: str | None) -> dict:
     raise SystemExit(f'Unknown model profile {wanted!r}; available: {", ".join(available)}')
 
 
+def detect_model_profile(models_path: Path, backend) -> str:
+    """Pick the one registry profile whose stock UI binary, and pinned firmware where the
+    profile has pins, are on this TV. No match or several: refuse and let the owner choose."""
+    raw = json.loads(models_path.read_text(encoding='utf-8'))
+    matches, notes = [], []
+    for entry in raw.get('profiles', []):
+        exes = entry.get('stockUiExes') or []
+        if not exes or not backend.exists(exes[0]):
+            continue
+        if entry.get('pinSecureExec'):
+            path, pin = entry.get('secureExecPath'), entry.get('secureExecSha256')
+            if not path or not backend.exists(path) or sha256_bytes(backend.read_bytes(path)) != pin:
+                notes.append(f'{entry["id"]}: stock UI present but pinned firmware differs')
+                continue
+        matches.append(entry['id'])
+    if len(matches) == 1:
+        return matches[0]
+    detail = ('; '.join(notes) or 'no known stock UI found') if not matches else 'candidates: ' + ', '.join(matches)
+    raise SystemExit(f'Cannot detect the model profile ({detail}). Choose one with --model-profile.')
+
+
 def render_hook_fragment(install_dir: str) -> bytes:
     # The path is pasted unquoted into a root boot script.
     if not re.fullmatch(r'/[A-Za-z0-9._/-]+', install_dir):
@@ -1338,8 +1359,9 @@ def main(argv: list[str] | None = None) -> int:
     guard = NeverTouchGuard()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['plan', 'doctor', 'trial', 'install', 'disable', 'enable', 'uninstall', 'status'])
-    parser.add_argument('--model-profile', default=DEFAULT_MODEL_PROFILE,
-                        help='Model profile ID from models.json (default: mtk9602-hisenseui)')
+    parser.add_argument('--model-profile', default='auto',
+                        help='Model profile ID from models.json. Default "auto": detected from the TV on a live '
+                             '--host --execute run, otherwise the registry default')
     parser.add_argument('--models-json', type=Path, default=MODELS_JSON_PATH,
                         help='Path to models.json registry')
     parser.add_argument('--install-dir', default=None,
@@ -1376,6 +1398,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--execute', action='store_true', help='Required to execute live SSH changes on a TV')
     args = parser.parse_args(argv)
 
+    live = bool(args.host and args.execute and args.local_root is None)
+    backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
+    if args.model_profile == 'auto':
+        args.model_profile = detect_model_profile(args.models_json, backend) if backend else None
+        if backend:
+            print(f'Detected model profile: {args.model_profile}', file=sys.stderr)
     profile = load_model_profile(args.models_json, args.model_profile)
     install_dir = guard.assert_allowed(args.install_dir or profile['installDir'])
 
@@ -1395,7 +1423,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(printable, indent=2))
         return 0
 
-    backend = make_backend(args, guard)
+    backend = backend or make_backend(args, guard)
     if args.action == 'trial':
         trial_dir = args.trial_dir or default_trial_dir(profile)
         res = do_trial(

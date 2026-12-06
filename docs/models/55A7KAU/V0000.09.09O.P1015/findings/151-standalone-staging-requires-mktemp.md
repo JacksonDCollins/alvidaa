@@ -118,3 +118,11 @@ Verified on the TV from a boot start (boot `0a7ca705`): YouTube and physical Hom
 ### Disable no longer races the supervisor
 
 `disable` wrote the stop file and at once ran `--restore`, which kills a supervisor that is still alive. That supervisor was already restoring stock; killing it handed the job to the watchdog, which left a fallback marker and a stale `supervisor.pid`, and `--restore` then found the state lock busy. The installer now waits up to 45 s for the supervisor to finish (profiles that restore in place only). On the TV: `disable` returned success in 23 s, log `supervisor-exit` with `failure:false`, stock running, no override, no marker, no PID file. Re-enabled afterwards.
+
+### Restart in place, and profile detection
+
+- **Restart in place.** On in-place profiles a failed UI is now stopped and a new one started with stock still stopped (`launcher-restart`, `inPlace:true`), so the screen does not pass through stock Home. Three short-lived restarts in a row fall back to the stock restore path as before. Reboot-restore profiles (MTK9655) are excluded until tried on that hardware. This is also how standby is handled for now: the session still ends with `display-cleanup-failed`, and the launcher is restarted. Host lifecycle tests cover it; not yet exercised on the TV.
+- **Launch that never confirmed.** Cause still not established; it has not recurred after a fresh boot. The activation wait is logged, and a timeout now ends in a restart instead of stock.
+- **Profile detection.** `--model-profile` defaults to `auto`: on a live run the installer picks the one registry profile whose stock UI binary is on the TV and, where the profile pins firmware, whose pinned `secure_exec` matches. No match or several matches is a refusal. On this TV it reported `mtk9602-hisenseui`. The two SystemUI profiles (MTK9655, MTK9618) share a stock UI path and have no pins, so those TVs still need an explicit profile; nothing readable from the kernel on P1015 names the SoC.
+
+Reinstalled with this build (uninstall restored the original hook package byte for byte; reinstall matched the verified patched package).

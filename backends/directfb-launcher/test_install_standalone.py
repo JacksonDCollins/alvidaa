@@ -136,6 +136,34 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('--execute', r.stderr)
 
+    def test_model_profile_detected_from_tv_or_refused(self) -> None:
+        mod = load_installer()
+        secure = b'secure-exec-bytes'
+        models = self.root / 'models-detect.json'
+        models.write_text(json.dumps({'schema': 1, 'profiles': [
+            {'id': 'a', 'stockUiExes': ['/opt/ui/A'], 'pinSecureExec': True,
+             'secureExecPath': '/bin/secure', 'secureExecSha256': mod.sha256_bytes(secure)},
+            {'id': 'b', 'stockUiExes': ['/opt/ui/B'], 'pinSecureExec': False},
+            {'id': 'c', 'stockUiExes': ['/opt/ui/B', '/opt/ui/A'], 'pinSecureExec': False},
+        ]}), encoding='utf-8')
+
+        class Tv:
+            def __init__(self, files):
+                self.files = files
+
+            def exists(self, path):
+                return path in self.files
+
+            def read_bytes(self, path):
+                return self.files[path]
+
+        self.assertEqual(mod.detect_model_profile(models, Tv({'/opt/ui/A': b'', '/bin/secure': secure})), 'a')
+        for files, why in (({'/opt/ui/A': b'', '/bin/secure': b'other'}, 'pinned firmware differs'),
+                           ({'/opt/ui/B': b''}, 'candidates: b, c'), ({}, 'no known stock UI')):
+            with self.subTest(why=why), self.assertRaises(SystemExit) as ctx:
+                mod.detect_model_profile(models, Tv(files))
+            self.assertIn(why, str(ctx.exception))
+
     def test_restore_waits_for_supervisor_to_stop_itself(self) -> None:
         mod = load_installer()
         calls = []

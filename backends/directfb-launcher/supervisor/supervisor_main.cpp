@@ -1078,6 +1078,10 @@ int run_supervisor(const CliOptions& opt) {
             emit_json(ho);
         }
 
+        // One pass per UI process. A failed UI is replaced here with stock still stopped, so
+        // the screen goes from the launcher straight back to the launcher (finding 151).
+        for (;;) {
+        frame_ms = 0;
         // Open FD 7 (42_config.json), FD 9 (assets), FD 10 (state) + pipes 1,2,3,4,6,8.
         int p1[2] = {-1, -1}, p2[2] = {-1, -1}, p3[2] = {-1, -1};
         int p4[2] = {-1, -1}, p6[2] = {-1, -1}, p8[2] = {-1, -1};
@@ -1480,6 +1484,32 @@ int run_supervisor(const CliOptions& opt) {
                     fd8_r = -1;
                 }
             }
+        }
+        // shortcut: in-place restart is unverified on reboot-restore profiles (MTK9655); enable after a hardware trial.
+        if (!is_failure || !stop_cause.empty() || stock_settings_handoff || opt.guard.restore_reboot ||
+            failure_reason == "competing-stock-gui") break;
+        if (frame_ms && monotonic_ms() - frame_ms >= 60000) failed_starts = 0;
+        if (++failed_starts > 3) break;
+        if (ui_pid > 0) {
+            if (!stop_owned_process(opt.guard.proc_root, ui_id, 3000, 2000)) break;
+            int st = 0;
+            waitpid(ui_pid, &st, 0);
+            ui_pid = -1;
+        }
+        if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.path_aliases(opt.ui_binary)).empty()) break;
+        int* const ends[] = {&fd1_r, &fd2_r, &fd3_r, &fd4_w, &fd6_w, &fd8_r};
+        for (size_t i = 0; i < 6; ++i) {
+            if (*ends[i] >= 0) close(*ends[i]);
+            *ends[i] = -1;
+        }
+        picojson::object ev;
+        ev["stage"] = picojson::value(std::string("launcher-restart"));
+        ev["reason"] = picojson::value(failure_reason);
+        ev["failedStarts"] = picojson::value(double(failed_starts));
+        ev["inPlace"] = picojson::value(true);
+        emit_json(ev);
+        is_failure = false;
+        failure_reason.clear();
         }
     } while (false);
 
