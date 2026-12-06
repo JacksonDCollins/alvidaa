@@ -4,14 +4,12 @@
 
 **[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->40<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->37<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
-Every Hisense VIDAA TV boots to the same billboard: sponsored tiles, a store you never open, recommendations for services you don't pay for. **alvidaa gives you the screen back** — a clock, your inputs, your own apps, and nothing else — installed by the TV itself and reversible at any time.
+Every Hisense VIDAA TV boots to the same billboard: sponsored tiles, a store you never open, recommendations for services you don't pay for. **alvidaa gives you the screen back** — a clock, your HDMI inputs with live-signal badges, and your real apps, with nothing sponsored in between. The TV installs it itself, over your LAN, and every change is reversible.
 
-Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
+Two projects in one repo, both own-TV-only:
 
-1. **A clean home screen (no root required)** — a clock, your HDMI inputs with live signal badges, and your real apps. Nothing sponsored. Runs over a bridge without root, on-TV loopback, or natively inside the vendor home engine (`native-alvidaa` / `Free My TV`).
-2. **Root research for 2024+ VIDAA** — the first publicly documented root paths for modern VIDAA firmware across MediaTek and Novatek boards. No hardware mods, no flashed system partitions, verified boot stays locked and green.
-
-Built with — and designed for — AI coding sessions: point your agent at [AGENTS.md](AGENTS.md); the prompt ladder that worked is in [HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md).
+1. **A clean home screen — no root required.** The launcher above, served over a bridge without root (or, on rooted sets, natively inside the vendor home engine — `native-alvidaa` / `Free My TV`).
+2. **Root research for 2024+ VIDAA.** The first publicly documented root paths for modern VIDAA firmware across MediaTek and Novatek boards — no hardware mods, no flashed system partitions, verified boot stays locked and green.
 
 ---
 
@@ -28,24 +26,38 @@ Built with — and designed for — AI coding sessions: point your agent at [AGE
 
 ---
 
-## What works, and what it doesn't
+## What you get
 
-The launcher replaces the **home screen** — it does not touch the rest of the TV.
+The launcher replaces the **home screen** only — the rest of the TV stays exactly as it was.
 
-- **Your apps still work.** Netflix, YouTube, Prime and the rest open exactly as before; alvidaa just lists them as tiles and launches them over the TV's own channel.
-- **Live TV, HDMI inputs and Settings are untouched.** The remote works as usual; number keys `1`–`9` become tile shortcuts.
-- **Fully reversible.** Uninstall the Home app (or stop the bridge) and the stock launcher comes back.
+- **Your apps still work.** Netflix, YouTube, Prime and the rest open as before; alvidaa lists them as tiles and launches them over the TV's own channel.
+- **Live TV, HDMI inputs and Settings are untouched.** The remote behaves as usual; number keys `1`–`9` become tile shortcuts.
+- **Nothing is permanent.** Uninstall the Home app or stop the bridge and the stock launcher returns.
 
-What it is **not**:
+Two honest limits:
 
-- **Not a content filter or parental control.** alvidaa clears the sponsored tiles and recommendations *on the home screen* — the first thing on screen every time the TV wakes. It does **not** filter ads or content *inside* apps; use each app's own parental settings for that.
-- **Network-level ads and telemetry are a separate job** — pair it with DNS blocking on your router (see the quickstart note below).
+- **It is not a content filter or parental control.** alvidaa clears the sponsored tiles and recommendations *on the home screen* — the first thing you see every time the TV wakes — but it does **not** filter ads or content *inside* apps. Use each app's own parental settings for that.
+- **Network ads and telemetry are a separate job.** Pair it with DNS blocking on your router (see the [quickstart](#quickstart--the-launcher)) to stop the data leaving the TV.
+
+---
+
+## Requirements
+
+**Lane 1 — the launcher (no root):**
+
+- A Hisense VIDAA TV you own, on the same LAN as the server — plus its **IP address** and **Wi-Fi MAC** (pairing needs the MAC).
+- The official **VIDAA Smart TV mobile app** package — the client certificate is extracted from it (`res/raw/client_mobile_android.p12`).
+- `openssl` with `-legacy` support, to read that certificate.
+- **Python 3** and `paho-mqtt`, for the server.
+- A small **always-on host** — a Raspberry Pi, NAS, or spare PC — so the launcher outlives your laptop sleeping. Any machine works for a quick trial.
+
+**Root lanes (2–4):** an exact **model + firmware** match in [docs/models/](docs/models/); Lane 2 additionally needs a **Go toolchain** to build the on-TV bridge. Root is model-specific — confirm your firmware string before starting.
 
 ---
 
 ## Four ways to run the launcher
 
-Lanes 1 and 2 share the same canvas page, protocol, and `config.json`. Lane 3 replaces the `/Launcher` route directly inside the vendor home engine. Lane 4 (experimental) stops `hisenseUI` completely and runs a standalone C++/GLES3 UI on DirectFB.
+All four deliver the same launcher UX. Lanes 1–2 share the canvas page, protocol, and `config.json`; Lane 3 swaps the vendor `/Launcher` route directly; Lane 4 (experimental) replaces `hisenseUI` outright with a standalone C++/GLES3 UI on DirectFB.
 
 | Lane | Where it runs | Root | Notes |
 | --- | --- | --- | --- |
@@ -85,6 +97,7 @@ TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
 #    -> OK -> restart TV -> open "Home"
 ```
 
+- **Where the cert comes from:** `client_mobile_android.p12` lives in `res/raw/` of the official VIDAA/RemoteNow mobile app package — the same credential the phone remote uses to reach your TV. Full walkthrough: [findings 01](docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md).
 - **Live config:** Edit `server/config.json` to hide preset apps, rename tiles, toggle the watcher, or set `"autoSwitch": true` to jump straight to a single active HDMI input on boot. One server per TV (the paired MQTT identity is exclusive).
 - **`09.60`+ self-install gated?** If direct browser `fileWrite` returns `503 appconfig`, see [docs/launcher/ALVIDAA-HOME-INSTALL.md](docs/launcher/ALVIDAA-HOME-INSTALL.md) for the reversible external-server workflow.
 - **Always-on & native guides:** [DEPLOY.md](docs/launcher/DEPLOY.md) (Pi/systemd), [BRIDGE_DEPLOY.md](docs/launcher/BRIDGE_DEPLOY.md) (Lane 2), and [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md) (Lane 3 native Home).
