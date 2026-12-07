@@ -1121,6 +1121,18 @@ class SshBackend:
         )
         r = self._run(script, check=False, timeout=max(90, int(duration_s) + 60))
         raw = r.stdout.decode('utf-8', errors='replace')
+        if allow_reboot and r.returncode == 255:
+            # Reboot-restore cuts SSH before the post-trial tail runs; leave the stage for inspection.
+            return {
+                'supervisorRc': None,
+                'sshDisconnected': True,
+                'sshRc': r.returncode,
+                'firstFrame': False,
+                'events': [],
+                'rawLogLines': [],
+                'postRestoreStatus': None,
+                'stderr': r.stderr.decode('utf-8', errors='replace').strip(),
+            }
         r.check_returncode()  # SSH loss is not a supervisor exit receipt.
         sup_rc = None
         status_json = None
@@ -1787,7 +1799,7 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
 def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
              profile: dict, backend, guard: NeverTouchGuard,
              duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool,
-             allow_reboot: bool = False) -> dict:
+             allow_reboot: bool = False, replace_stage: bool = False) -> dict:
     trial_dir = guard.assert_allowed(trial_dir)
     reboot = restore_strategy(profile) == 'reboot'
     if reboot and not allow_reboot:
@@ -1820,7 +1832,24 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     for rel in ('bin/alvidaa-ui', 'bin/alvidaa-supervisor', 'model-profile.json', 'stop', 'run.log'):
         guard.assert_allowed(f'{trial_dir}/{rel}')
 
-    identity = backend.create_stage(trial_dir, trial=True)
+    if replace_stage and backend.exists(trial_dir):
+        backend.check_rollback_paths([trial_dir], sticky_leaf=posixpath.dirname(trial_dir))
+        if not backend.is_real_dir(trial_dir):
+            raise RuntimeError(f'Trial stage path is not a directory: {trial_dir}')
+        if backend.exists(f'{trial_dir}/manifest.json'):
+            raise SystemExit(f'Refusing --replace-stage on {trial_dir}: contains manifest.json (looks like an install directory)')
+        backend.remove_tree(trial_dir)
+
+    stage_exists_msg = f'Trial stage already exists at {trial_dir}; inspect/remove it or re-run with --replace-stage'
+    try:
+        identity = backend.create_stage(trial_dir, trial=True)
+    except FileExistsError as exc:
+        raise FileExistsError(stage_exists_msg) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode('utf-8', errors='replace') if isinstance(exc.stderr, bytes) else (exc.stderr or '')
+        if 'File exists' in stderr or backend.exists(trial_dir):
+            raise FileExistsError(stage_exists_msg) from exc
+        raise
     if not isinstance(identity, str) or not re.fullmatch(r'[0-9]+:[0-9]+', identity):
         raise RuntimeError('No trial directory identity; files retained')
     for p, mode, owner in dirs:
@@ -1916,6 +1945,8 @@ def main(argv: list[str] | None = None) -> int:
                         help='Startup first-frame deadline in ms for `trial` (default: 20000)')
     parser.add_argument('--keep-trial-dir', action='store_true',
                         help='Keep the ephemeral trial directory after `trial` completes (for debugging)')
+    parser.add_argument('--replace-stage', action='store_true',
+                        help='Remove an existing trusted trial stage directory before `trial` (useful after a kept reboot trial)')
     parser.add_argument('--allow-reboot', action='store_true',
                         help='Allow `trial`, `disable` and `uninstall` on a restoreStrategy "reboot" profile: '
                              'uninstall defers to a manual power cycle; trial/disable may reboot (trial exit code 3: inconclusive until the kept '
@@ -2006,14 +2037,18 @@ def main(argv: list[str] | None = None) -> int:
         backend = backend or make_backend(args, guard)
         if args.action == 'trial':
             trial_dir = args.trial_dir or default_trial_dir(profile)
-            res = do_trial(
-                trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
-                profile, backend, guard,
-                duration_s=max(3, args.trial_seconds),
-                first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
-                keep_trial_dir=args.keep_trial_dir,
-                allow_reboot=args.allow_reboot,
-            )
+            try:
+                res = do_trial(
+                    trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
+                    profile, backend, guard,
+                    duration_s=max(3, args.trial_seconds),
+                    first_frame_timeout_ms=max(1000, args.first_frame_timeout_ms),
+                    keep_trial_dir=args.keep_trial_dir,
+                    allow_reboot=args.allow_reboot,
+                    replace_stage=args.replace_stage,
+                )
+            except FileExistsError as exc:
+                raise SystemExit(str(exc)) from exc
             note_path_warnings(res, backend)
             print(json.dumps(res, indent=2))
             if res['ok'] is None:

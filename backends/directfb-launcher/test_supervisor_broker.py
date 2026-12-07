@@ -787,6 +787,10 @@ static void test_broker_mtk9655(const std::string& tmp) {
     assert(!qda_admits(p, "dmp", "QDA", "started", true));
     assert(!qda_admits(p, "dmp", "other", "paused", true));
     assert(!qda_admits(p, "dmp", "QDA", "paused", false));
+    // MTK9655 light standby wake leaves phoenix/started in the shared status record.
+    assert(qda_admits("mtk9655-systemui", "None", "phoenix", "started", true));
+    assert(!qda_admits("mtk9655-systemui", "None", "phoenix", "paused", true));
+    assert(!qda_admits("mtk9655-systemui", "None", "phoenix", "started", false));
     sent.clear(); logs.clear();
 
     // 1) Three-key current record admits a launch; ai_manager/registered is idle.
