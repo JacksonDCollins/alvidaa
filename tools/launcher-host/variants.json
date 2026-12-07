@@ -63,6 +63,17 @@
       "verified": [
         { "model": "50U7DSE", "firmware": "V0000.09.62N.Q0923" }
       ]
+    },
+    {
+      "id": "deskbox-home",
+      "name": "Deskbox native Home",
+      "author": "lhenr1que",
+      "summary": "Console-style Home for VIDAA operation-ui, with no model-specific strings: top bar with status, the TV model read from the SDK and a centered clock; wallpaper zone with six offline wallpapers plus local images; an 11-app favorites row and a 4-card dock (live inputs, All Apps, Inputs, TV Settings, Wallpaper, Remote Keys) on one 1768px stage; virtualized app library; remappable remote keys; the 3-line key opens the stock quick-settings bar over the Home. English and pt-BR, following the TV language. No SVG/canvas/blur; transitions only on transform/opacity.",
+      "build": "build-native-deskbox-home.cjs",
+      "parts": ["native-platform-75u8qtuk.js", "deskbox-home.js", "native-entry.js"],
+      "verified": [
+        { "model": "43Q60QUV", "firmware": "V0000.09.60L.Q0623" }
+      ]
     }
   ]
 }
