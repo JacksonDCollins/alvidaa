@@ -85,18 +85,21 @@ without a device observation stays labelled as a claim.
       such: audio played **in the TV browser** — odin declares
       `--alsa-output-device=default;hw:0,0;...`, so a web page might open
       a PCM a native app does not.
-- [ ] **Status app.** Replace the recon tile's everyday job with
-      `launcher/status.html`: bridge up, MQTT paired, Dropbear on 8008, hook
-      version, OTA blocked, DNS sinkhole, TV IP/model/firmware, launcher
-      version — one dot and one "what to do" per row. Keep `recon.html` as the
-      full-dump tab behind `?debug` (it is still step 1 of onboarding a new
-      model, and `TESTED-MODELS.md` points at it). Read-only: no writes from
-      the status page.
-- [ ] **`/api/status` on the server, `/health` on the bridge.** The page cannot
-      open a raw TCP connection, so "is Dropbear listening" has to be answered
-      server-side — the Go daemon can dial `127.0.0.1:8008`. The Pi endpoint
-      aggregates MQTT/pairing/hook state so the app still renders when the
-      bridge is down. No key material, and remember the Pi port is LAN-reachable.
+- [x] **Status app (`launcher/status.html`) & `/api/status` on `server/vidaa_server.py`.**
+      Read-only remote-navigable dashboard with bridge, MQTT pairing, root SSH
+      port probe, watcher/hook state, Homebrew count, TV identity, and a shortcut
+      to `recon.html?debug`. Falls back to `/api/debug` on the Go bridge.
+      *(Bridge `/health` endpoint remains optional follow-up.)*
+- [ ] **VIDAA Homebrew Channel (`tools/homebrew/` + `launcher/homebrew.html`).**
+      Scaffolded with hash-verified, `never-touch.json`-enforced CLI (`homebrew.py`),
+      declarative `catalog.json`, on-TV browser (`/homebrew.html`), and offline unit
+      tests (`test_homebrew.py`). Next hardware/community milestones:
+      - Live TV trial of `homebrew.py install` / `status` / `uninstall` on 50A51HUV
+        (tile + `doom-fb`) and an SELinux-enforcing `--selinux` unit.
+      - Prototype `alvidaa-ambilight` (`libcapture-screen` / `libHui` → downscaled
+        RGB → HyperHDR/Hyperion/WLED Flatbuffers/UDP; non-DRM sources only).
+      - Package hardware-verified Moonlight ARMv7 build recipe alongside existing
+        web tiles (`jellyfin-web`, `plex-web`, `kodi-web`, `retroarch-web`).
 - [x] **DirectFB launcher: live physical-remote hotkey verification on 55A7KAU.**
       Verified end-to-end on 55A7KAU (`V0000.09.09O.P1015`): Source cycling,
       Settings toggle, installed app launch/return (`YouTube`), uninstalled app

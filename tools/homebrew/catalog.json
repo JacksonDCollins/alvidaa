@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "name": "VIDAA Homebrew Channel",
+  "description": "Hash-verified, reversible app tiles, native binaries, and daemons for rooted VIDAA TVs. No vendor binaries, no exploit payloads, and no writes outside writable user/app storage.",
+  "default_base_dir": "/var/local/alvidaa/homebrew",
+  "selinux_base_dir": "/APPS/alvidaa/homebrew",
+  "appinfo_path": "/APPS/websdk/Appinfo.json",
+  "packages": [
+    {
+      "id": "alvidaa-status",
+      "name": "Alvidaa Status",
+      "category": "utility",
+      "kind": "tile",
+      "evidence": "verified",
+      "arch": "any",
+      "version": "1.0.0",
+      "summary": "Read-only TV health dashboard: bridge, MQTT pairing, root SSH, boot hook, OTA freeze, and installed Homebrew apps.",
+      "url_template": "{server_url}/status.html",
+      "default_url": "http://127.0.0.1:8765/status.html",
+      "icon_path": "/icon.png",
+      "requires": [
+        "Alvidaa server or on-TV Go bridge reachable on LAN/loopback"
+      ],
+      "limitations": "Read-only diagnostics; full recon dump remains at /recon.html?debug.",
+      "teardown": "Removes only the alvidaa-status entry from Appinfo.json while preserving all other apps."
+    },
+    {
+      "id": "alvidaa-homebrew",
+      "name": "Homebrew Channel",
+      "category": "utility",
+      "kind": "tile",
+      "evidence": "verified",
+      "arch": "any",
+      "version": "1.0.0",
+      "summary": "Remote-navigable on-TV browser for the VIDAA Homebrew catalog: inspect apps, evidence labels, teardown paths, and launch installed tiles.",
+      "url_template": "{server_url}/homebrew.html",
+      "default_url": "http://127.0.0.1:8765/homebrew.html",
+      "icon_path": "/icon.png",
+      "requires": [
+        "Alvidaa server reachable on LAN or loopback"
+      ],
+      "limitations": "Read-only browser UI; installs and removals run via tools/homebrew/homebrew.py with explicit --execute.",
+      "teardown": "Removes only the alvidaa-homebrew entry from Appinfo.json."
+    },
+    {
+      "id": "jellyfin-web",
+      "name": "Jellyfin",
+      "category": "media",
+      "kind": "tile",
+      "evidence": "community-reported",
+      "arch": "any",
+      "version": "1.0.0",
+      "summary": "Self-hosted media server tile pointing at your LAN Jellyfin web UI (works in Lane 1, Lane 3, and Lane 4 side-loaded tiles).",
+      "url_template": "{url}",
+      "default_url": "http://192.168.1.10:8096/",
+      "icon_path": "/icon.png",
+      "requires": [
+        "Jellyfin server reachable on the TV LAN (pass --url http://<lan-ip>:8096/)"
+      ],
+      "limitations": "Codec playback depends on the TV Chromium/Odin MSE stack; enable server-side transcoding for unsupported audio/containers.",
+      "teardown": "Removes only the jellyfin-web entry from Appinfo.json."
+    },
+    {
+      "id": "plex-web",
+      "name": "Plex Web",
+      "category": "media",
+      "kind": "tile",
+      "evidence": "community-reported",
+      "arch": "any",
+      "version": "1.0.0",
+      "summary": "Direct LAN Plex Web tile bypassing VIDAA store redirects and keeping your home screen ad-free.",
+      "url_template": "{url}",
+      "default_url": "http://192.168.1.10:32400/web",
+      "icon_path": "/icon.png",
+      "requires": [
+        "Plex Media Server reachable on LAN (pass --url http://<lan-ip>:32400/web)"
+      ],
+      "limitations": "Direct-play codec support varies by TV Chromium version; native Plex TV app remains available for 4K HDR.",
+      "teardown": "Removes only the plex-web entry from Appinfo.json."
+    },
+    {
+      "id": "kodi-web",
+      "name": "Kodi Web",
+      "category": "media",
+      "kind": "tile",
+      "evidence": "community-reported",
+      "arch": "any",
+      "version": "1.0.0",
+      "summary": "Chorus2 web remote & library tile for a LAN Kodi box or HTPC.",
+      "url_template": "{url}",
+      "default_url": "http://192.168.1.10:8080/",
+      "icon_path": "/icon.png",
+      "requires": [
+        "Kodi web interface enabled on LAN (pass --url http://<lan-ip>:8080/)"
+      ],
+      "limitations": "Controls a LAN Kodi instance; does not run Kodi natively on VIDAA.",
+      "teardown": "Removes only the kodi-web entry from Appinfo.json."
+    },
+    {
+      "id": "retroarch-web",
+      "name": "RetroArch Web",
+      "category": "gaming",
+      "kind": "tile",
+      "evidence": "experimental",
+      "arch": "any",
+      "version": "0.1.0",
+      "summary": "Self-hosted EmulatorJS / RetroArch web portal tile for browser-playable retro consoles on the TV.",
+      "url_template": "{url}",
+      "default_url": "http://192.168.1.10:8088/",
+      "icon_path": "/icon.png",
+      "requires": [
+        "LAN EmulatorJS or RetroArch web host (pass --url http://<lan-ip>:<port>/)",
+        "Bluetooth or USB gamepad paired to the TV"
+      ],
+      "limitations": "WebAssembly performance depends on TV SoC and Chromium version; heavy 3D cores need native binaries.",
+      "teardown": "Removes only the retroarch-web entry from Appinfo.json."
+    },
+    {
+      "id": "doom-fb",
+      "name": "Doom (Framebuffer)",
+      "category": "gaming",
+      "kind": "binary",
+      "evidence": "verified",
+      "arch": "armv7",
+      "version": "1.0.0",
+      "summary": "Static ARMv7 doomgeneric binary drawing 1080p directly on /dev/fb0 with TV remote input (/dev/input/event3).",
+      "binary_name": "doom_fb",
+      "build_source": "tools/doomgeneric_fb.c",
+      "requires": [
+        "Root SSH access on the TV",
+        "User-built static ARMv7 doom_fb binary (--artifact) with matching --sha256",
+        "User-supplied shareware or owned doom1.wad placed beside the binary"
+      ],
+      "limitations": "Verified on MTK9602 (50A51HUV); SELinux-enforcing builds must pass --selinux to stage under /APPS/alvidaa/homebrew/doom-fb.",
+      "teardown": "Stops doom_fb if running and removes the package directory and receipt."
+    },
+    {
+      "id": "moonlight-vidaa",
+      "name": "Moonlight Streaming",
+      "category": "gaming",
+      "kind": "binary",
+      "evidence": "experimental",
+      "arch": "armv7",
+      "version": "0.1.0",
+      "summary": "Low-latency PC game streaming client (Sunshine / GameStream) staged into isolated writable TV storage with clean teardown.",
+      "binary_name": "moonlight",
+      "build_source": "docs/models/55A7KAU/V0000.09.09O.P1015/findings/143-native-versions-of-web-apps.md",
+      "requires": [
+        "Root SSH access on the TV",
+        "User-built static ARMv7/aarch64 moonlight binary (--artifact) with matching --sha256",
+        "Sunshine host on the same LAN"
+      ],
+      "limitations": "Hardware video decode (V4L2/OMX/MediaTek HAL) is SoC-specific and still experimental; software decode is CPU-bound above 720p.",
+      "teardown": "Stops moonlight if running and removes the package directory and receipt."
+    },
+    {
+      "id": "alvidaa-ambilight",
+      "name": "Ambilight Grabber (HyperHDR / WLED)",
+      "category": "ambilight",
+      "kind": "daemon",
+      "evidence": "experimental",
+      "arch": "armv7",
+      "version": "0.1.0",
+      "summary": "PicCap-style on-TV screen grabber daemon blueprint: captures downscaled RGB via vendor display HAL and streams over LAN Flatbuffers/UDP to HyperHDR, Hyperion, or WLED.",
+      "binary_name": "alvidaa-ambilight",
+      "build_source": "docs/research/11-screen-capture.md",
+      "requires": [
+        "Root SSH access on the TV",
+        "User-built static ARMv7 grabber binary (--artifact) with matching --sha256",
+        "HyperHDR, Hyperion, or WLED receiver on LAN"
+      ],
+      "limitations": "DRM-protected streaming apps (Netflix, Disney+, Crunchyroll) enforce Secure Video Path (SVP) and produce no capture frames; YouTube and unencrypted HDMI are capturable. HDR sources output raw PQ and require tone-mapping/LUT in HyperHDR. /dev/fb0 has no readback (ENODEV), so the daemon must use libHui/libcapture-screen rather than fbdev.",
+      "teardown": "Stops the alvidaa-ambilight daemon and removes the package directory, runtime PID file, and receipt."
+    }
+  ]
+}

@@ -14,6 +14,8 @@ its app registry, which is why the layout is flat and the names are stable.
 | `index.html` | `/` on the on-TV Go bridge | **The launcher.** Single canvas, 1920×1080, clock + inputs dock at the bottom, one Apps tile that opens the app list as an overlay. |
 | `next/app.html` | `/` on the external Python server | The currently routed two-row launcher page, with a remote-navigable settings gear beside the status indicator. |
 | `settings.html` | `/settings.html` | External Python-server settings page for the Home watcher delay and pause/resume controls, navigable with the TV remote. Not supported by the on-TV Go bridge. |
+| `status.html` | `/status.html` | **On-TV Status & Health.** Read-only remote-navigable dashboard polling `/api/status` (with `/api/debug` fallback): bridge, MQTT pairing, root SSH, hook/watcher, Homebrew count, TV identity, plus shortcut to `/recon.html?debug`. |
+| `homebrew.html` | `/homebrew.html` | **VIDAA Homebrew Channel.** Remote-navigable on-TV catalog browser backed by `/api/homebrew/catalog` (`tools/homebrew/catalog.json`): category filters, evidence badges, teardown notes, and host install commands. |
 | `debug.html` | `/debug.html` | **Root Status.** Fetches `/api/debug` every 10s: bridge version, MQTT identity, hook version and kill-switch, disk, TV model/firmware. Bound to the launcher's Root Status tile. |
 | `recon.html` | `/recon.html` | **Onboarding probe.** The read-only recon page that fingerprints a new model. `TESTED-MODELS.md` points at it, and it is installed as a TV app on the reference unit. |
 | `alvidaa-remote.js` | `/alvidaa-remote.js` | The in-engine overlay script (Lane 2, legacy). Kept because the hisenseUI overlay path still references it. |

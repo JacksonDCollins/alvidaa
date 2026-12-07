@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<title>alvidaa · VIDAA Homebrew Channel</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: radial-gradient(circle at 15% 0%, #0f172a 0%, #06080d 70%);
+    color: #e2e8f0;
+    font: 500 19px/1.4 -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    overflow: hidden;
+  }
+  .shell {
+    max-width: 1640px; height: 100%; margin: 0 auto;
+    padding: 40px 56px 32px;
+    display: flex; flex-direction: column;
+  }
+  .top {
+    display: flex; justify-content: space-between; align-items: baseline;
+    margin-bottom: 20px;
+  }
+  .title { font-size: 38px; font-weight: 300; color: #f8fafc; margin: 0; }
+  .subtitle { font-size: 16px; color: #94a3b8; }
+  .tabs { display: flex; gap: 12px; margin-bottom: 22px; }
+  .tab {
+    padding: 9px 20px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: #94a3b8; font-size: 16px; font-weight: 600; text-transform: capitalize;
+  }
+  .tab.active { background: rgba(56, 189, 248, 0.16); color: #e0f2fe; border-color: rgba(56, 189, 248, 0.45); }
+  .tab.focused { border-color: #38bdf8; color: #ffffff; box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.35); }
+  .main { display: flex; gap: 28px; flex: 1; min-height: 0; }
+  .grid {
+    flex: 1.35; display: flex; flex-wrap: wrap; align-content: flex-start;
+    gap: 16px; overflow-y: auto; padding: 4px;
+  }
+  .card {
+    width: calc(50% - 8px);
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 18px; padding: 20px 22px;
+    transition: transform 110ms ease, border-color 110ms ease, background 110ms ease;
+  }
+  .card.focused {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.8);
+    transform: translateY(-2px);
+  }
+  .card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .card-name { font-size: 22px; font-weight: 600; color: #f8fafc; }
+  .pills { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .pill {
+    font-size: 13px; font-weight: 600; padding: 3px 10px; border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07); color: #cbd5e1;
+  }
+  .pill.verified { background: rgba(16, 185, 129, 0.16); color: #34d399; }
+  .pill.community-reported { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
+  .pill.experimental { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
+  .card-sum { font-size: 16px; color: #94a3b8; margin-top: 10px; }
+  .detail {
+    flex: 0.95;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 20px; padding: 24px 26px;
+    display: flex; flex-direction: column; gap: 14px;
+    overflow-y: auto;
+  }
+  .detail h2 { margin: 0; font-size: 28px; font-weight: 500; color: #f8fafc; }
+  .sec-title {
+    font-size: 13px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.1em; color: #64748b; margin-bottom: 4px;
+  }
+  .detail p, .detail ul { margin: 0; font-size: 16px; color: #cbd5e1; }
+  .detail ul { padding-left: 20px; }
+  .cmd {
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 14px; color: #bae6fd;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 10px; padding: 10px 12px;
+    word-break: break-all;
+  }
+  .footer {
+    margin-top: 18px; display: flex; justify-content: space-between;
+    font-size: 15px; color: #64748b;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="top">
+    <h1 class="title">VIDAA Homebrew Channel</h1>
+    <div class="subtitle" id="meta">hash-verified · reversible · read-only browser view</div>
+  </div>
+  <div class="tabs" id="tabs"></div>
+  <div class="main">
+    <div class="grid" id="grid"></div>
+    <div class="detail" id="detail"></div>
+  </div>
+  <div class="footer">
+    <div>▲ ▼ ◄ ► browse · OK open tile (if LAN tile) · BACK home</div>
+    <div>Install / remove safely via <code>tools/homebrew/homebrew.py</code></div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+  var CATEGORIES = ["all", "utility", "media", "gaming", "ambilight"];
+  var packages = [];
+  var filtered = [];
+  var zone = "grid";
+  var tabIdx = 0;
+  var activeCat = "all";
+  var cardIdx = 0;
+
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+
+  function applyFilter() {
+    filtered = [];
+    for (var i = 0; i < packages.length; i++) {
+      if (activeCat === "all" || packages[i].category === activeCat) {
+        filtered.push(packages[i]);
+      }
+    }
+    if (cardIdx >= filtered.length) cardIdx = Math.max(0, filtered.length - 1);
+  }
+
+  function renderTabs() {
+    var html = "";
+    for (var i = 0; i < CATEGORIES.length; i++) {
+      var c = CATEGORIES[i];
+      var cls = "tab" + (c === activeCat ? " active" : "") + (zone === "tabs" && i === tabIdx ? " focused" : "");
+      html += '<div class="' + cls + '">' + esc(c) + '</div>';
+    }
+    document.getElementById("tabs").innerHTML = html;
+  }
+
+  function renderGrid() {
+    var html = "";
+    for (var i = 0; i < filtered.length; i++) {
+      var p = filtered[i];
+      var cls = "card" + (zone === "grid" && i === cardIdx ? " focused" : "");
+      html += '<div class="' + cls + '">' +
+        '<div class="card-head">' +
+          '<div class="card-name">' + esc(p.name) + '</div>' +
+          '<span class="pill">' + esc(p.kind) + '</span>' +
+        '</div>' +
+        '<div class="pills">' +
+          '<span class="pill ' + esc(p.evidence) + '">' + esc(p.evidence) + '</span>' +
+          '<span class="pill">' + esc(p.arch) + '</span>' +
+          '<span class="pill">v' + esc(p.version) + '</span>' +
+        '</div>' +
+        '<div class="card-sum">' + esc(p.summary) + '</div>' +
+      '</div>';
+    }
+    if (!filtered.length) {
+      html = '<div style="color:#64748b;padding:24px;">No packages in this category.</div>';
+    }
+    document.getElementById("grid").innerHTML = html;
+  }
+
+  function installCmd(p) {
+    if (p.kind === "tile") {
+      return "python3 tools/homebrew/homebrew.py install " + p.id +
+        " --url " + (p.default_url || "http://<server>/") +
+        " --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
+    }
+    return "python3 tools/homebrew/homebrew.py install " + p.id +
+      " --artifact <binary> --sha256 <sha256> --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
+  }
+
+  function renderDetail() {
+    var p = filtered[cardIdx];
+    var el = document.getElementById("detail");
+    if (!p) { el.innerHTML = ""; return; }
+    var reqs = "";
+    var list = p.requires || [];
+    for (var i = 0; i < list.length; i++) reqs += "<li>" + esc(list[i]) + "</li>";
+
+    el.innerHTML =
+      '<h2>' + esc(p.name) + '</h2>' +
+      '<div class="pills">' +
+        '<span class="pill ' + esc(p.evidence) + '">' + esc(p.evidence) + '</span>' +
+        '<span class="pill">' + esc(p.kind) + '</span>' +
+        '<span class="pill">' + esc(p.category) + '</span>' +
+        '<span class="pill">arch: ' + esc(p.arch) + '</span>' +
+      '</div>' +
+      '<div><div class="sec-title">Overview</div><p>' + esc(p.summary) + '</p></div>' +
+      '<div><div class="sec-title">Requirements</div><ul>' + reqs + '</ul></div>' +
+      '<div><div class="sec-title">Limitations</div><p>' + esc(p.limitations || "None noted") + '</p></div>' +
+      '<div><div class="sec-title">Teardown (Reversibility)</div><p>' + esc(p.teardown) + '</p></div>' +
+      '<div><div class="sec-title">Host Install Command</div><div class="cmd">' + esc(installCmd(p)) + '</div></div>';
+  }
+
+  function render() {
+    renderTabs();
+    renderGrid();
+    renderDetail();
+  }
+
+  function load() {
+    fetch("/api/homebrew/catalog", { cache: "no-store" })
+      .then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(function (d) {
+        var cat = d.catalog || d;
+        packages = cat.packages || [];
+        document.getElementById("meta").textContent =
+          packages.length + " packages · hash-verified · never-touch enforced";
+        applyFilter();
+        render();
+      })
+      .catch(function (err) {
+        document.getElementById("meta").textContent = "catalog unavailable: " + err;
+        render();
+      });
+  }
+
+  document.addEventListener("keydown", function (e) {
+    var code = e.keyCode || e.which;
+    if (zone === "tabs") {
+      if (code === 37 && tabIdx > 0) tabIdx--;
+      else if (code === 39 && tabIdx + 1 < CATEGORIES.length) tabIdx++;
+      else if (code === 40) zone = "grid";
+      else if (code === 13) { activeCat = CATEGORIES[tabIdx]; cardIdx = 0; applyFilter(); }
+      else if (code === 8 || code === 27 || code === 461) { window.location.href = "/"; }
+      else return;
+      render();
+      e.preventDefault();
+      return;
+    }
+
+    if (code === 37) { if (cardIdx > 0) cardIdx--; }
+    else if (code === 39) { if (cardIdx + 1 < filtered.length) cardIdx++; }
+    else if (code === 38) {
+      if (cardIdx >= 2) cardIdx -= 2;
+      else zone = "tabs";
+    } else if (code === 40) {
+      if (cardIdx + 2 < filtered.length) cardIdx += 2;
+    } else if (code === 13) {
+      var cur = filtered[cardIdx];
+      if (cur && cur.id === "alvidaa-status") { window.location.href = "/status.html"; }
+      else if (cur && cur.kind === "tile" && cur.default_url && cur.id !== "alvidaa-homebrew") {
+        window.location.href = cur.default_url;
+      }
+    } else if (code === 8 || code === 27 || code === 461) {
+      window.location.href = "/";
+    } else {
+      return;
+    }
+    render();
+    e.preventDefault();
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>
