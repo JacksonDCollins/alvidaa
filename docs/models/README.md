@@ -68,6 +68,7 @@ in the TV's system information and compare it character by character.
 New guides start from [_TEMPLATE.md](_TEMPLATE.md), which carries the
 fingerprint, the evidence labels and the required *What this guide includes
 and leaves out* section.
+| `43Q60QUV` (retail `43Q6QV`) | `V0000.09.60L.Q0623` (VIDAA `U09.60`, BRA / AM) | MediaTek MTK9603, armv7l | root via app-context `fetcher` write → superwatch socket → IPK `postinst` (uid 0, `CapEff 000001ffffffffff`); key-only static ARMv7 Dropbear on 2222 and Node shell on 8008; lane-3 native Home (`deskbox-home`) renders in `SystemUI` | **boot-persistent** via a `resvc` service in `tv.vidaa.jsservice.basic/CHA/services` that re-arms uninstall/install every boot; observed across software reboots, mains cycle untested | [README](43Q60QUV/V0000.09.60L.Q0623/README.md) · [EVIDENCE](43Q60QUV/V0000.09.60L.Q0623/EVIDENCE.md) · [MODDING](43Q60QUV/V0000.09.60L.Q0623/MODDING.md) |
 
 This table is hand-maintained; the [tested-model matrix](../../README.md#tested-models)
 is generated from `inventory.json` and wins if the two disagree. `scripts/check.sh`

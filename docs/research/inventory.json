@@ -1220,6 +1220,42 @@
         "file_bridge_write": "HiUtils_createRequest fileWrite with writedata param (not data as on MTK builds); path traversal via ../ from /APPS/ chroot reaches system files.",
         "root": "FaaS module dropped via file bridge → knode loads it at localhost:9009/function/basic/fetch/<name> → net.createConnection to /var/run/superwatch_socket → commands 52/54/56/58 compose shell unquoted → $() evaluated as root. Persistence: kilby debug boot hook (/OAD/start-kilby.sh on writable /vddt partition), verified across 3 reboots."
       }
+    },
+    {
+      "id": "V0000.09.60L.Q0623 (43Q60QUV)",
+      "model": "43Q60QUV (retail 43Q6QV)",
+      "region": "BRA / AM",
+      "soc": "MediaTek MTK9603 (opkg arch mtk9603; device tree mt5896 / mt5873, armv7l)",
+      "vidaa_os": "U09.60",
+      "transport_protocol": "? (SSDP M-SEARCH gave no response)",
+      "browser": "Chromium 111.5563.5.1 \"Odin\" (armv7l, UA VIDAA/9.0)",
+      "build_date": "?",
+      "tested_by": [
+        "gh:lhenr1que"
+      ],
+      "capabilities": {
+        "pairing": "working",
+        "launcher": "working",
+        "native_home": "working",
+        "file_bridge_traversal": "open",
+        "file_bridge_write": "gated",
+        "identity_gate": "working",
+        "euladpp_untar": "untested",
+        "devtools_forge": "untested",
+        "root": "achieved",
+        "notes": "Same build string as the 55A60QUV (55A6NV) row; this is a different, 43-inch Brazilian unit. Read-only SDK page on 2026-12-07: model 43Q60QUV, firmware V0000.09.60L.Q0623, chipset MTK9603, OS U09.60, country BRA, region AM, API 3.0.1, serial type 43Q6QU, Chromium 111 Odin armv7l. Root: basic/fetcher write as uid 314 -> superwatch socket -> IPK postinst as uid 0 (CapEff 000001ffffffffff) -> key-only static ARMv7 Dropbear :2222 + Node shell :8008. Persistence: resvc in tv.vidaa.jsservice.basic/CHA/services re-arms uninstall/install at boot; software reboots verified, mains cycle not tested. Native Home deskbox-home renders in SystemUI. No IPK, key, or payload is published."
+      },
+      "capability_detail": {
+        "pairing": "RemoteNow MQTT pairing against the owner's server is owner-verified: connected and paired, state app; /api/open loads a page in the TV browser.",
+        "launcher": "External-server launcher lane verified by the owner; the native lane-3 Home is the native_home capability.",
+        "native_home": "deskbox-home installed over the operation-ui CHB bundle (stock app.js 323,476 bytes, sha256 5c9e0aea...); renders at 1920x1080 in SystemUI and survives a software reboot. Stock bundle and both JS caches are backed up; installer rollback restores them.",
+        "file_bridge_traversal": "A one-element array path (path: [\"../proc/uptime\"]) reads outside /APPS as uid 314 (phoenix, group 616). A string '../' path is rejected as invalid path. Read-only primitive.",
+        "file_bridge_write": "fileWrite on websdk/Appinfo.json returns 503 'client request permission check error, please check appconfig'. The browser self-install lane is closed; the fetcher write is a different surface.",
+        "identity_gate": "The per-app {appid,md5,permissions} gate is present on this 09.60 build and is what refuses the browser fileWrite above.",
+        "euladpp_untar": "Not tested on this unit.",
+        "devtools_forge": "Not tested on this unit.",
+        "root": "basic/fetcher fetchFile writes as uid 314; /var/run/superwatch_socket (group 616) accepts uninstall/install from uid 314 and refuses uid 0; the IPK postinst runs as uid 0 (CapEff 000001ffffffffff). Channels: static ARMv7 Dropbear on 2222 (key-only) and Node/phoenix TCP shell on 8008. Persistence: resvc service in tv.vidaa.jsservice.basic/CHA/services re-arms 83/82 at every boot; observed across software reboots, not a mains cycle. Package Architecture must be mtk9603."
+      }
     }
   ]
 }
