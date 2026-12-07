@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for install-standalone.py (never-touch.json enforcement, install/disable/enable/uninstall, IPK/shell hook rollback) and alvidaa-directfb-boot.sh."""
 
+import contextlib
 import gzip
 import hashlib
 import importlib.util
@@ -251,6 +252,89 @@ class InstallStandaloneTests(unittest.TestCase):
         pref.mkdir()
         (pref / 'build.json').write_text('{}', encoding='utf-8')
         self.assertEqual(mod.default_candidate_dir(pref, leg), pref)
+
+    def test_auto_probe_multiline_startgui_live_doctor_and_trial_apps_dir(self) -> None:
+        mod = load_installer()
+        guard = mod.NeverTouchGuard()
+
+        # 1) Multiline backslash-continued LD_LIBRARY_PATH, trailing slashes, and partial extraEnv.
+        sys_root = self.root / 'tv_sysui_multiline'
+        (sys_root / 'APPS').mkdir(parents=True)
+        for rel, data in (
+            ('opt/hisenseUI/bin/SystemUI', b'\x7fELF'),
+            ('usr/local/bin/systemserver', b'\x7fELF'),
+            ('basic/app_man', b'\x7fELF'),
+            ('usr/local/etc/apm/application-config.ini', b'[YouTube]\nkeycode=200\n'),
+            ('sys/fs/selinux/enforce', b'1\n'),
+            ('opt/hisenseUI/startgui.sh', (
+                b'#!/bin/sh\n'
+                b'export LD_LIBRARY_PATH="/usr/local/lib:\\\n'
+                b'  /opt/hisenseUI/lib:/vendor/lib/:/opt/libs:\\\n'
+                b'  /opt/cobalt/lib:$LD_LIBRARY_PATH"\n'
+                b'export UI_IGNORE_DFB_WAIT=true\n'
+            )),
+        ):
+            p = sys_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+        p_sys = mod.probe_tv_profile(mod.LocalRootBackend(sys_root, guard))
+        ld_parts = p_sys['ldLibraryPath'].split(':')
+        self.assertFalse(any('\\' in d for d in ld_parts), ld_parts)
+        self.assertIn('/opt/libs', ld_parts)
+        self.assertIn('/opt/cobalt/lib', ld_parts)
+        self.assertEqual(ld_parts.count('/vendor/lib'), 1, ld_parts)
+        self.assertNotIn('/vendor/lib/', ld_parts)
+        self.assertEqual(p_sys['extraEnv'], ['UI_IGNORE_DFB_WAIT=true', 'KMQR2_UDPHOST=127.0.0.1:12321'])
+
+        # 2) Live `doctor` with --host ... --execute probes the TV instead of falling back to mtk9602.
+        fake_key = self.root / 'id_ed25519'
+        fake_kh = self.root / 'known_hosts'
+        fake_key.write_text('key\n', encoding='utf-8')
+        fake_kh.write_text('kh\n', encoding='utf-8')
+        doc_assets = self.root / 'doc_assets'
+        doc_assets.mkdir()
+        (doc_assets / 'Inter.ttf').write_bytes(b'ttf')
+        (doc_assets / 'fonts.list').write_text('Inter.ttf\n', encoding='utf-8')
+        (doc_assets / 'wallpaper.rgba').write_bytes(b'\x00' * 16)
+        live_backend = mod.LocalRootBackend(sys_root, guard)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with patch.object(mod, 'make_backend', return_value=live_backend), \
+             contextlib.redirect_stdout(stdout_buf), \
+             contextlib.redirect_stderr(stderr_buf):
+            rc = mod.main([
+                'doctor',
+                '--host', '192.0.2.10',
+                '--key', str(fake_key),
+                '--known-hosts', str(fake_kh),
+                '--execute',
+                '--ui-dir', str(self.ui_dir),
+                '--supervisor-dir', str(self.sup_dir),
+                '--assets-dir', str(doc_assets),
+            ])
+        self.assertEqual(rc, 0, stderr_buf.getvalue() + stdout_buf.getvalue())
+        doc = json.loads(stdout_buf.getvalue())
+        checks = {c['check']: c for c in doc['checks']}
+        self.assertEqual(checks['modelProfile']['detail']['id'], 'auto-systemui')
+        self.assertEqual(checks['neverTouch']['detail']['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(checks['neverTouch']['detail']['defaultTrialDir'], '/APPS/alvidaa/directfb/runtime/alvidaa-trial')
+
+        # 3) `trial` preserves appsDir (/APPS/alvidaa/apps) in staged model-profile.json instead of
+        # letting supervisor derive <trial_parent>/apps (/APPS/alvidaa/directfb/runtime/apps).
+        trial_res = mod.do_trial(
+            '/APPS/alvidaa/directfb/runtime/alvidaa-trial',
+            self.ui_dir, self.sup_dir, doc_assets,
+            p_sys, live_backend, guard,
+            duration_s=10, first_frame_timeout_ms=5000, keep_trial_dir=True,
+            allow_reboot=True,
+        )
+        self.assertEqual(trial_res['modelProfile']['appsDir'], '/APPS/alvidaa/apps')
+        staged_prof = json.loads(
+            (sys_root / 'APPS/alvidaa/directfb/runtime/alvidaa-trial/model-profile.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(staged_prof['installDir'], '/APPS/alvidaa/directfb/runtime/alvidaa-trial')
+        self.assertEqual(staged_prof['appsDir'], '/APPS/alvidaa/apps')
 
     def test_restore_waits_for_supervisor_to_stop_itself(self) -> None:
         mod = load_installer()

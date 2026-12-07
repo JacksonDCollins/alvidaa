@@ -1487,6 +1487,8 @@ int run_supervisor(const CliOptions& opt) {
         // Last few UI reports, written to the log only when the UI fails: stage names and
         // small scalar fields, never model payloads. Says why a render loop returned.
         std::vector<std::string> ui_trail;
+        size_t ui_lifecycle_logs = 0;
+        static const size_t kMaxUiLifecycleLogs = 64;
         auto note_ui = [&](const picojson::object& obj) {
             std::string stage;
             if (!json_string(obj, "stage", stage) || stage.size() > 48 || stage.compare(0, 13, "native-model-") == 0) return;
@@ -1686,6 +1688,17 @@ int run_supervisor(const CliOptions& opt) {
                                 json_string(obj, "detail", det) && det != "drawing") {
                                 native_drawing = false;
                             }
+                        } else if ((stage == "focus-gained" || stage == "focus-lost" ||
+                                    stage.compare(0, 4, "str-") == 0) &&
+                                   stage.size() <= 48 && ui_lifecycle_logs < kMaxUiLifecycleLogs) {
+                            ++ui_lifecycle_logs;
+                            picojson::object ev_out;
+                            ev_out["stage"] = picojson::value(stage);
+                            int res_code = 0;
+                            if (json_int(obj, "result", res_code)) {
+                                ev_out["result"] = picojson::value(static_cast<double>(res_code));
+                            }
+                            emit_json(ev_out);
                         }
                         native_runner.handle(obj);
                         broker.handle(obj);

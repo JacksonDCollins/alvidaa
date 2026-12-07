@@ -123,7 +123,7 @@ def detect_model_profile(models_path: Path, backend) -> str:
 def _is_safe_abs_path(path: str, max_len: int = 256) -> bool:
     if not path or len(path) > max_len or not path.startswith('/'):
         return False
-    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in path):
+    if '\\' in path or any(ord(c) < 0x20 or ord(c) > 0x7E for c in path):
         return False
     return '/../' not in path and not path.endswith('/..')
 
@@ -132,7 +132,7 @@ def parse_startgui_env(raw: bytes) -> tuple[str, list[str]]:
     """Extract safe LD_LIBRARY_PATH and allowlisted runtime env vars from stock startgui.sh."""
     if b'Reversible alvidaa supervisor override' in raw:
         return '', []
-    text = raw.decode('utf-8', errors='replace')
+    text = re.sub(r'\\\r?\n[ \t]*', '', raw.decode('utf-8', errors='replace'))
     ld_dirs: list[str] = []
     seen_ld: set[str] = set()
     env_map: dict[str, str] = {}
@@ -149,8 +149,10 @@ def parse_startgui_env(raw: bytes) -> tuple[str, list[str]]:
                 val = val[1:-1]
             for part in val.split(':'):
                 part = part.strip()
-                if not part or '$' in part or any(ch in part for ch in (' ', '\t', '"', "'", ';')):
+                if not part or '$' in part or any(ch in part for ch in (' ', '\t', '"', "'", ';', '\\')):
                     continue
+                if len(part) > 1:
+                    part = part.rstrip('/') or '/'
                 if _is_safe_abs_path(part, 256) and part not in seen_ld:
                     seen_ld.add(part)
                     ld_dirs.append(part)
@@ -246,19 +248,24 @@ def probe_tv_profile(backend) -> dict:
         with contextlib.suppress(Exception):
             ld_library_path, extra_env = parse_startgui_env(backend.read_bytes('/opt/hisenseUI/startgui.sh'))
 
-    if is_sysui and (not ld_library_path or not extra_env):
-        prev_profile = f'{install_dir}/model-profile.json'
-        if backend.exists(prev_profile):
-            with contextlib.suppress(Exception):
-                prev = json.loads(backend.read_bytes(prev_profile).decode('utf-8'))
-                if not ld_library_path and isinstance(prev.get('ldLibraryPath'), str):
-                    ld_library_path = prev['ldLibraryPath']
-                if not extra_env and isinstance(prev.get('extraEnv'), list):
-                    extra_env = [str(e) for e in prev['extraEnv'] if isinstance(e, str)]
+    if is_sysui:
+        if not ld_library_path or not extra_env:
+            prev_profile = f'{install_dir}/model-profile.json'
+            if backend.exists(prev_profile):
+                with contextlib.suppress(Exception):
+                    prev = json.loads(backend.read_bytes(prev_profile).decode('utf-8'))
+                    if not ld_library_path and isinstance(prev.get('ldLibraryPath'), str):
+                        ld_library_path = prev['ldLibraryPath']
+                    if not extra_env and isinstance(prev.get('extraEnv'), list):
+                        extra_env = [str(e) for e in prev['extraEnv'] if isinstance(e, str)]
         if not ld_library_path:
             ld_library_path = DEFAULT_SYSTEMUI_LD_LIBRARY_PATH
-        if not extra_env:
-            extra_env = list(DEFAULT_SYSTEMUI_EXTRA_ENV)
+        seen_env = {e.split('=', 1)[0] for e in extra_env if '=' in e}
+        for default_entry in DEFAULT_SYSTEMUI_EXTRA_ENV:
+            key = default_entry.split('=', 1)[0]
+            if key not in seen_env:
+                extra_env.append(default_entry)
+                seen_env.add(key)
 
     profile = {
         'id': profile_id,
@@ -1049,7 +1056,7 @@ class SshBackend:
 
     def mkdir(self, tv_path: str, mode: int, owner: str | None = None) -> None:
         norm = self.guard.assert_allowed(tv_path)
-        cmd = f'mkdir -p {shlex.quote(norm)} && chmod {oct(mode)[2:]} {shlex.quote(norm)}'
+        cmd = f'umask 022; mkdir -p {shlex.quote(norm)} && chmod {oct(mode)[2:]} {shlex.quote(norm)}'
         if owner:
             cmd += f' && chown {shlex.quote(owner)} {shlex.quote(norm)}'
         self._run(cmd)
@@ -1897,7 +1904,8 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
 def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
              profile: dict, backend, guard: NeverTouchGuard,
              duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool,
-             allow_reboot: bool = False, replace_stage: bool = False) -> dict:
+             allow_reboot: bool = False, replace_stage: bool = False,
+             apps_dir: str | None = None) -> dict:
     trial_dir = guard.assert_allowed(trial_dir)
     reboot = restore_strategy(profile) == 'reboot'
     if reboot and not allow_reboot:
@@ -1910,8 +1918,12 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     assets = collect_assets(assets_dir)
 
     ui_uid = int(profile.get('uiUid', 311))
+    effective_apps_dir = guard.assert_allowed(
+        apps_dir or default_apps_dir(profile.get('installDir') or DEFAULT_INSTALL_DIR, profile)
+    )
     staged_profile = dict(profile)
     staged_profile['installDir'] = trial_dir
+    staged_profile['appsDir'] = effective_apps_dir
     if staged_profile.get('runtimeDir') and staged_profile['runtimeDir'] != '/dev/shm':  # noqa: S108
         staged_profile['runtimeDir'] = guard.assert_allowed(f'{trial_dir}/runtime')
     profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
@@ -1989,6 +2001,7 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
             'id': staged_profile.get('id'),
             'soc': staged_profile.get('soc'),
             'runtimeDir': staged_profile.get('runtimeDir', '/dev/shm'),  # noqa: S108
+            'appsDir': effective_apps_dir,
         },
         'uiSha256': ui['sha256'],
         'supervisorSha256': sup['sha256'],
@@ -2417,7 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         live = bool(args.host and args.execute and args.local_root is None)
-        backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
+        backend = make_backend(args, guard) if live else None
         if args.model_profile == 'auto':
             if backend is not None:
                 profile = probe_tv_profile(backend)
@@ -2453,6 +2466,7 @@ def main(argv: list[str] | None = None) -> int:
         backend = backend or make_backend(args, guard)
         if args.action == 'trial':
             trial_dir = args.trial_dir or default_trial_dir(profile)
+            apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
             try:
                 res = do_trial(
                     trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
@@ -2462,6 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
                     keep_trial_dir=args.keep_trial_dir,
                     allow_reboot=args.allow_reboot,
                     replace_stage=args.replace_stage,
+                    apps_dir=apps_dir,
                 )
             except FileExistsError as exc:
                 raise SystemExit(str(exc)) from exc

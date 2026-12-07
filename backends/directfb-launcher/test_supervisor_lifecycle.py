@@ -203,6 +203,31 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (strcmp(mode, "str_events") == 0) {
+        write_str(3, "{\"stage\":\"str-suspending\",\"result\":0}\n");
+        write_str(3, "{\"stage\":\"str-suspend\",\"result\":0}\n");
+        write_str(3, "{\"stage\":\"str-focus-lost\"}\n");
+        write_str(3, "{\"stage\":\"str-resume\",\"result\":0}\n");
+        write_str(3, "{\"stage\":\"focus-gained\"}\n");
+        for (int i = 0; i < 70; ++i) {
+            write_str(3, "{\"stage\":\"focus-lost\"}\n");
+        }
+        int okf = openat(10, "str_events_ok", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (okf >= 0) {
+            write_str(okf, "OK\n");
+            close(okf);
+        }
+        while (!stop) {
+            struct pollfd pf = {4, POLLIN, 0};
+            int pr = poll(&pf, 1, 100);
+            if (pr > 0) {
+                char b[64];
+                if (read(4, b, sizeof(b)) <= 0) break;
+            }
+        }
+        return 0;
+    }
+
     // In happy mode, exercise FD 3 -> broker -> FD 6 round trip once.
     write_str(3, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"42\"}\n");
     char line[256] = {0};
@@ -1505,6 +1530,50 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertIn('"stage":"native-app-exit"', out)
             self.assertIn('"stage":"native-app-returned"', out)
             self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
+        finally:
+            if sup is not None and sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=5)
+            stock.poll()
+            self._kill_all_stock()
+
+    def test_13_str_and_focus_lifecycle_events_forwarded_and_capped(self) -> None:
+        env = self._make_env('t13')
+        (env['state'] / 'mock_mode').write_text('str_events\n', encoding='utf-8')
+        stock = self._spawn_stock()
+        sup = None
+        try:
+            sup = subprocess.Popen(
+                self._base_args(env) + ['--run', '--first-frame-timeout-ms', '5000'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ok_marker = env['state'] / 'str_events_ok'
+            for _ in range(100):
+                if ok_marker.exists() or sup.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ok_marker.exists(), f'str_events mock_ui did not finish (sup.poll={sup.poll()})')
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'out={out} err={err}')
+            events = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith('{')]
+            by_stage = [e for e in events if e.get('stage') in (
+                'str-suspending', 'str-suspend', 'str-focus-lost', 'str-resume', 'focus-gained', 'focus-lost'
+            )]
+            self.assertEqual(len(by_stage), 64, f'expected 64 capped lifecycle logs, got {len(by_stage)}')
+            self.assertEqual(
+                [(e['stage'], e.get('result')) for e in by_stage[:5]],
+                [
+                    ('str-suspending', 0),
+                    ('str-suspend', 0),
+                    ('str-focus-lost', None),
+                    ('str-resume', 0),
+                    ('focus-gained', None),
+                ],
+            )
+            self.assertTrue(all(isinstance(e.get('tMs'), (int, float)) for e in by_stage))
         finally:
             if sup is not None and sup.poll() is None:
                 sup.kill()
