@@ -79,7 +79,7 @@ Related research included in this PR:
 
 The cross-build and TV runner scripts live in `backends/directfb-launcher/tv-runner/`.
 No local firmware dump or `models.json` entry is required: `build-fmtv.py` falls
-back to an ARMv7 VIDAA ABI version-ceiling check (`GLIBCXX <= 3.4.21`,
+back to an ARMv7 VIDAA ABI version-ceiling check (`GLIBCXX <= 3.4.22`,
 `CXXABI <= 1.3.9`) whenever a local TV `libstdc++.so.6` dump is not present,
 and `install-standalone.py` auto-probes the TV over SSH (stock `hisenseUI` vs
 `SystemUI`, SELinux enforcing state, UIDs/GIDs, regional `/usr/local/etc/apm/application-config*.ini`,

@@ -97,7 +97,8 @@ def _check_snapshot(candidate, library, expected_sha256):
             'requiredSymbols': sorted(required), 'requiredVersions': sorted(required_versions)}
 
 
-MAX_GLIBCXX_VERSION = (3, 4, 21)
+# GCC 6.1+ std::thread (needed by alvidaa-ui) imports GLIBCXX_3.4.22; VIDAA ARMv7 ships >= 3.4.25/3.4.28.
+MAX_GLIBCXX_VERSION = (3, 4, 22)
 MAX_CXXABI_VERSION = (1, 3, 9)
 MAX_CXXABI_ARM_VERSION = (1, 3, 3)
 
