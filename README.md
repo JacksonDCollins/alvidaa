@@ -165,6 +165,14 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 
 ---
 
+## Maintainers
+
+| Maintainer | Focus |
+| --- | --- |
+| [@carteakey](https://github.com/carteakey) | Project creator, core launcher, bridge, releases |
+| [@JacksonDCollins](https://github.com/JacksonDCollins) | Lane 4 (DirectFB C++/GLES3 launcher & supervisor), Lane 3 scaffold |
+| [@MaxonT](https://github.com/MaxonT) | Native Home (Lane 3) |
+
 ## Contributors
 
 <p class="contrib">
