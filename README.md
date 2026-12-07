@@ -4,12 +4,14 @@
 
 **[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.3`)](https://github.com/carteakey/alvidaa/releases/tag/v3.3)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
-Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
+Every Hisense **VIDAA** TV boots to sponsored tiles and recommendations — **alvidaa gives you the screen back** with a clock, live HDMI inputs, and your real apps. LAN-local, own-TV-only, and reversible (for VIDAA sets, not Android/Google TV).
 
-1. **A clean home screen (no root required)** — a clock, your HDMI inputs with live signal badges, and your real apps. Nothing sponsored. Runs over a bridge without root, on-TV loopback, or natively inside the vendor home engine (`native-alvidaa` / `Free My TV`).
+Two projects in one repo:
+
+1. **A clean home screen (no root required)** — replaces the home screen only over a LAN bridge (or natively inside the vendor home engine on rooted sets). Netflix, YouTube, 4K/HDR, Live TV, and Settings keep using the TV's licensed Widevine/PlayReady stack untouched. *(Does not filter in-app ads; network telemetry blocking is a separate router/DNS step.)*
 2. **Root research for 2024+ VIDAA** — the first publicly documented root paths for modern VIDAA firmware across MediaTek and Novatek boards. No hardware mods, no flashed system partitions, verified boot stays locked and green.
 
-Built with — and designed for — AI coding sessions: point your agent at [AGENTS.md](AGENTS.md); the prompt ladder that worked is in [HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md).
+Built with — and designed for — AI coding sessions (no AI agent is needed to *use* it): point your agent at [AGENTS.md](AGENTS.md); the prompt ladder that worked is in [HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md).
 
 ---
 
@@ -37,13 +39,13 @@ Lanes 1 and 2 share the same canvas page, protocol, and `config.json`. Lane 3 re
 | **3. Native Home** | Vue/DOM component inside the vendor `operation-ui` engine | Yes | **Default for rooted TVs** — zero browser bounce, zero stock flash, preserves stock Settings (`native-alvidaa` & `Free My TV`) |
 | **4. DirectFB C++** | Standalone C++/GLES3 UI + C++ supervisor (`backends/directfb-launcher/`) | Yes | **Experimental (55A7KAU / MTK9602)** — stops `hisenseUI` completely, ~17 ms Mali GLES3 frames, offline software-TV emulator |
 
-```text
-LANE 1 (no root)  TV browser ─► Pi / NAS / PC bridge ──► MQTT/TLS 36669 ─► TV
-LANE 2 (root)     TV browser ─► on-TV bridge (127.0.0.1) ─► MQTT 36669 ─► TV
-LANE 3 (root)     vendor home engine ─► /Launcher route ─► native-alvidaa / Free My TV
-LANE 4 (root*)    alvidaa-supervisor ─► stops hisenseUI ─► C++ GLES3 DirectFB UI
-                                                           (*experimental, 55A7KAU)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/lanes-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/img/lanes.svg">
+  <img alt="Four ways to run the alvidaa launcher: Lane 1 external bridge (no root), Lane 2 on-TV bridge (root), Lane 3 native Home (root), Lane 4 DirectFB C++ (root, experimental)." src="docs/img/lanes.svg" width="100%">
+</picture>
+
+**Trade-off at a glance:** **Lane 1** touches no firmware and keeps OTA updates and warranty intact (the stock home still appears briefly on boot/wake, and your host box stays awake). **Lanes 2–4** run on the TV itself, require an exact model + firmware root match, and mean declining Hisense OTAs ([SECURITY.md](SECURITY.md)).
 
 Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](launcher/README.md), [tools/launcher-host/IMPLEMENTATIONS.md](tools/launcher-host/IMPLEMENTATIONS.md), and [docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md](docs/launcher/DIRECTFB-NATIVE-LAUNCHER.md).
 
@@ -51,7 +53,12 @@ Details: [docs/launcher/LANES.md](docs/launcher/LANES.md), [launcher/README.md](
 
 ## Quickstart — the launcher
 
+Run steps 0–3 in a terminal **on a Pi, NAS, or PC on the same LAN** (not on the TV); step 4 runs in the TV browser.
+
 ```sh
+# 0. Clone this repo on your host
+git clone https://github.com/carteakey/alvidaa && cd alvidaa
+
 # 1. Extract the 2024 client cert (details: docs/models/50A51HUV/09.01O.P0813/findings/01-mqtt-bridge.md)
 #    Unzip res/raw/client_mobile_android.p12 from the official VIDAA Smart TV APK, then:
 openssl pkcs12 -legacy -in client_mobile_android.p12 \
@@ -68,8 +75,8 @@ TV_MAC=<tv-wifi-mac> ./venv/bin/python pair.py <tv-ip>
 # 3. Serve
 ./venv/bin/python vidaa_server.py <tv-ip> 8765
 
-# 4. On the TV browser: open http://<server-ip>:8765/ -> "+ INSTALL AS APP"
-#    -> OK -> restart TV -> open "Home"
+# 4. On the TV browser (with the remote): open http://<server-ip>:8765/
+#    -> "+ INSTALL AS APP" -> OK -> restart TV -> open "Home"
 ```
 
 - **Live config:** Edit `server/config.json` to hide preset apps, rename tiles, toggle the watcher, or set `"autoSwitch": true` to jump straight to a single active HDMI input on boot. One server per TV (the paired MQTT identity is exclusive).
@@ -218,6 +225,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 <a href="https://github.com/lobobg8-hub" title="lobobg8-hub — 50C350LS / V0000.09.09M.P1124"><img src="https://github.com/lobobg8-hub.png?size=96" width="48" height="48" alt="lobobg8-hub"></a>
 <a href="https://github.com/mattiacolombomc" title="mattiacolombomc — 43Q60SEVS (ITA) array-path read, boot root & native Home"><img src="https://github.com/mattiacolombomc.png?size=96" width="48" height="48" alt="mattiacolombomc"></a>
 <a href="https://github.com/am1re" title="am1re — 55U8KQ / V0000.09.62C.Q0924 & OTA/DoH findings"><img src="https://github.com/am1re.png?size=96" width="48" height="48" alt="am1re"></a>
+<a href="https://github.com/msyahidin" title="msyahidin — README readability improvements & lanes SVG diagram"><img src="https://github.com/msyahidin.png?size=96" width="48" height="48" alt="msyahidin"></a>
 </p>
 
 Special thanks to **[@JacksonDCollins](https://github.com/JacksonDCollins)** for designing the Lane 3 Native Home scaffold (`Free My TV`), building the standalone DirectFB C++/GLES3 launcher and C++ supervisor (Lane 4) with full native TV settings and multi-model ABI support, and backporting App Groups into Lane 3.
