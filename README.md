@@ -2,7 +2,7 @@
 
 ![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
 
-**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.1`)](https://github.com/carteakey/alvidaa/releases/tag/v3.1)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
+**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.3`)](https://github.com/carteakey/alvidaa/releases/tag/v3.3)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
 Two projects in one repo — both LAN-local, own-TV-only, and designed to be undone:
 
@@ -101,6 +101,7 @@ Newer `09.09` / `09.60` / `09.62` builds use different paths (such as `basic/fet
 | --- | --- |
 | `launcher/`, `server/`, `bridge/` | No-root web launcher, Python MQTT server, and Go loopback bridge |
 | `tools/launcher-host/` | Lane 3 native Home scaffold (`native-alvidaa`, `Free My TV`, rollback & verification) |
+| `tools/homebrew/` | [VIDAA Homebrew Channel](tools/homebrew/README.md) — hash-verified, reversible app tiles, native binaries & daemons (`homebrew.py` + `catalog.json`) |
 | `backends/directfb-launcher/` | Lane 4 (experimental) standalone C++/GLES3 DirectFB launcher, C++ supervisor, and offline software-TV emulator |
 | `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->39<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
 | `docs/research/` | `inventory.json`, `exploits.json`, [TESTED-MODELS.md](docs/research/TESTED-MODELS.md), [EXPLOITS.md](docs/research/EXPLOITS.md), and the patched-firmware playbook |
@@ -173,7 +174,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 <a href="https://github.com/ryjr2ddznn-lab" title="ryjr2ddznn-lab — 43E7DS / 43Q60SEVS, MTK9603"><img src="https://github.com/ryjr2ddznn-lab.png?size=96" width="48" height="48" alt="ryjr2ddznn-lab"></a>
 <a href="https://github.com/MewX" title="MewX — 65U8HAU / V0000.06.29X.P0813, MTK9900 (VIDAA U6)"><img src="https://github.com/MewX.png?size=96" width="48" height="48" alt="MewX"></a>
 <a href="https://github.com/damiennnnn" title="damiennnnn — 55E7QTUK / V0000.09.09D.P1001, MTK9603"><img src="https://github.com/damiennnnn.png?size=96" width="48" height="48" alt="damiennnnn"></a>
-<a href="https://github.com/JacksonDCollins" title="JacksonDCollins — Lane 3 scaffold, Free My TV native Home, and Lane 4 DirectFB C++ launcher (55A7KAU)"><img src="https://github.com/JacksonDCollins.png?size=96" width="48" height="48" alt="JacksonDCollins"></a>
+<a href="https://github.com/JacksonDCollins" title="JacksonDCollins — Lane 3 scaffold, Free My TV native Home, Lane 4 DirectFB C++/GLES3 launcher, native TV settings & App Groups (55A7KAU)"><img src="https://github.com/JacksonDCollins.png?size=96" width="48" height="48" alt="JacksonDCollins"></a>
 <a href="https://github.com/Kingpandacc" title="Kingpandacc — 75U8QTUK native DOM Home"><img src="https://github.com/Kingpandacc.png?size=96" width="48" height="48" alt="Kingpandacc"></a>
 <a href="https://github.com/EmoFa" title="EmoFa — 32A35HUV / V0000.09.01O.P0814"><img src="https://github.com/EmoFa.png?size=96" width="48" height="48" alt="EmoFa"></a>
 <a href="https://github.com/antmagl" title="antmagl — 43A5LE / V0000.09.60A.Q0707"><img src="https://github.com/antmagl.png?size=96" width="48" height="48" alt="antmagl"></a>
@@ -207,7 +208,11 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 <a href="https://github.com/phaltmea" title="phaltmea — 65U6KE / V0000.09.62C.Q0924"><img src="https://github.com/phaltmea.png?size=96" width="48" height="48" alt="phaltmea"></a>
 <a href="https://github.com/Malifer1" title="Malifer1 — 55U77SL / V0000.09.60B.Q0516"><img src="https://github.com/Malifer1.png?size=96" width="48" height="48" alt="Malifer1"></a>
 <a href="https://github.com/lobobg8-hub" title="lobobg8-hub — 50C350LS / V0000.09.09M.P1124"><img src="https://github.com/lobobg8-hub.png?size=96" width="48" height="48" alt="lobobg8-hub"></a>
+<a href="https://github.com/mattiacolombomc" title="mattiacolombomc — 43Q60SEVS (ITA) array-path read, boot root & native Home"><img src="https://github.com/mattiacolombomc.png?size=96" width="48" height="48" alt="mattiacolombomc"></a>
+<a href="https://github.com/am1re" title="am1re — 55U8KQ / V0000.09.62C.Q0924 & OTA/DoH findings"><img src="https://github.com/am1re.png?size=96" width="48" height="48" alt="am1re"></a>
 </p>
+
+Special thanks to **[@JacksonDCollins](https://github.com/JacksonDCollins)** for designing the Lane 3 Native Home scaffold (`Free My TV`), building the standalone DirectFB C++/GLES3 launcher and C++ supervisor (Lane 4) with full native TV settings and multi-model ABI support, and backporting App Groups into Lane 3.
 
 See the full live list on [GitHub Contributors](https://github.com/carteakey/alvidaa/graphs/contributors). Native Home architecture is thanks to **JacksonDCollins** and **Kingpandacc**; community reports from [u/pavanjadhaw](https://reddit.com/user/pavanjadhaw), [u/possibly_matt](https://reddit.com/user/possibly_matt), [u/LulzTigre](https://reddit.com/user/LulzTigre), [u/sl3yr84](https://reddit.com/user/sl3yr84), u/Affectionate-End-601, u/Wing-Tsit-Chong, u/____dls, u/uzueta, and anonymous contributor [@gitgost-sa2](https://github.com/gitgost-sa2).
 

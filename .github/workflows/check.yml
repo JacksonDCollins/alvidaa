@@ -57,10 +57,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends libfreetype-dev libharfbuzz-dev pkg-config librsvg2-bin
           python3 -m pip install --disable-pip-version-check paho-mqtt
 
-      - name: Server and launcher-host Python tests
+      - name: Server, homebrew, and launcher-host Python tests
         run: |
           python3 -m unittest server.test_watcher_settings
           python3 -m unittest discover -s tools/launcher-host -p 'test_*.py'
+          python3 -m unittest discover -s tools/homebrew -p 'test_*.py'
+          python3 tools/homebrew/homebrew.py validate
 
       - name: Launcher and launcher-host Node tests
         run: |
@@ -95,15 +97,6 @@ jobs:
             backends/directfb-launcher/test_native_settings_workflows.py
           python3 -m unittest discover -s backends/directfb-launcher/tv-runner -p 'test_*.py'
           node --test \
-            backends/directfb-launcher/native_app_message.test.cjs \
-            backends/directfb-launcher/native_app_profile.test.cjs \
-            backends/directfb-launcher/native_artwork.test.cjs \
-            backends/directfb-launcher/native_catalog.test.cjs \
-            backends/directfb-launcher/native_exit_keys.test.cjs \
-            backends/directfb-launcher/native_idle.test.cjs \
-            backends/directfb-launcher/native_plex_profile.test.cjs \
-            backends/directfb-launcher/native_repeat.test.cjs \
-            backends/directfb-launcher/native_service.test.cjs \
-            backends/directfb-launcher/native_service_embed.test.cjs \
             backends/directfb-launcher/fmtv_upload.test.cjs \
-            backends/directfb-launcher/tv-runner/*.test.cjs
+            backends/directfb-launcher/alvidaa/catalog.test.cjs \
+            backends/directfb-launcher/emulator/emulator.test.cjs

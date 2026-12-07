@@ -43,10 +43,11 @@ TOKENS_FILE = os.path.join(KEYS, "tokens.json")
 LAUNCHER_FILE = os.path.join(KEYS, "launcher.json")
 CONFIG_FILE = os.path.join(HERE, "config.json")
 RECON_FILE = os.path.join(HERE, "recon-report.json")
+HOMEBREW_CATALOG_FILE = os.path.join(HERE, "..", "tools", "homebrew", "catalog.json")
 CONFIG_WRITE_LOCK = threading.Lock()
 WATCHER_DELAY_MAX = 60
-HOST = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HISENSE_HOST", "")
-PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
+HOST = sys.argv[1] if (__name__ == "__main__" and len(sys.argv) > 1) else os.environ.get("HISENSE_HOST", "")
+PORT = int(sys.argv[2]) if (__name__ == "__main__" and len(sys.argv) > 2) else 8765
 MQTT_PORT = 36669
 LEGACY_DEVICE = "VIDAALAUNCHER$normal"
 
@@ -60,6 +61,65 @@ CONNACK_MEANING = {
     137: "server busy",
     138: "banned",
 }
+
+def load_homebrew_catalog():
+    try:
+        with open(HOMEBREW_CATALOG_FILE, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def probe_tcp(host, port, timeout=0.4):
+    if not host:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def build_status_payload(bridge=None):
+    cfg = load_config()
+    watcher = cfg.get("watcher") if isinstance(cfg.get("watcher"), dict) else {}
+    tv_host = getattr(bridge, "host", None) or HOST or ""
+    ssh_port = None
+    if tv_host:
+        for port in (2222, 8008):
+            if probe_tcp(tv_host, port):
+                ssh_port = port
+                break
+    cat = load_homebrew_catalog()
+    packages = (cat or {}).get("packages") or []
+    mqtt_state = (getattr(bridge, "state", None) or {}).get("statetype")
+    paired = os.path.isfile(TOKENS_FILE)
+    connected = bool(getattr(bridge, "connected", False))
+    return {
+        "ok": True,
+        "mode": "python-server",
+        "mqtt": {
+            "connected": connected,
+            "paired": paired,
+            "state": mqtt_state,
+        },
+        "ssh": {
+            "reachable": ssh_port is not None,
+            "port": ssh_port,
+        },
+        "watcher": {
+            "enabled": bool(watcher.get("enabled", True)),
+            "paused": bool(watcher.get("paused", False)),
+            "homeDelay": int(watcher.get("homeDelay", 0) or 0),
+        },
+        "homebrew": {
+            "catalogCount": len(packages),
+        },
+        "tv": {
+            "host": tv_host,
+        },
+    }
+
 
 # ---- doom: the game tile (spawned over SSH from this host, drawn on fb0)
 
@@ -949,6 +1009,13 @@ class Handler(SimpleHTTPRequestHandler):
 
         if u.path == "/api/state":
             return self._json({"ok": True, "state": (self.bridge.state or {}).get("statetype")})
+        if u.path == "/api/status":
+            return self._json(build_status_payload(getattr(self, "bridge", None)))
+        if u.path == "/api/homebrew/catalog":
+            cat = load_homebrew_catalog()
+            if cat is None:
+                return self._json({"ok": False, "error": "homebrew catalog unavailable"}, 503)
+            return self._json({"ok": True, "catalog": cat})
         if u.path == "/api/launch":
             return self._json(self.bridge.launch(q.get("name", "")))
         if u.path == "/api/source":
