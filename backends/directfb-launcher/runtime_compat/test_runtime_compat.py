@@ -186,11 +186,11 @@ class CxxAbiCeilingTests(unittest.TestCase):
             '-L' + str(self.directory), '-l:libstdc++.so.6', '-o', candidate)
         return candidate
 
-    def test_accepts_up_to_gcc5_ceiling_and_cli_flag(self):
+    def test_accepts_up_to_gcc6_ceiling_and_cli_flag(self):
         for sym, ver in (
             ('__cxa_begin_catch', 'CXXABI_1.3'),
             ('__cxa_thread_atexit', 'CXXABI_1.3.9'),
-            ('_ZSt9terminatev', 'GLIBCXX_3.4.21'),
+            ('_ZSt9terminatev', 'GLIBCXX_3.4.22'),
         ):
             with self.subTest(sym=sym, ver=ver):
                 cand = self.candidate(sym, ver)
@@ -208,7 +208,7 @@ class CxxAbiCeilingTests(unittest.TestCase):
     def test_rejects_above_ceiling_or_unknown_version_namespace(self):
         for sym, ver in (
             ('__cxa_call_terminate', 'CXXABI_1.3.15'),
-            ('_ZSt_new_sym', 'GLIBCXX_3.4.22'),
+            ('_ZSt_new_sym', 'GLIBCXX_3.4.23'),
             ('__task150_other', 'OTHER_1'),
         ):
             with self.subTest(sym=sym, ver=ver), self.assertRaisesRegex(ValueError, ver):
