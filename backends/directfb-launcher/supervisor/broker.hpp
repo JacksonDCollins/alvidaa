@@ -895,6 +895,8 @@ private:
                               // launcher and was seen as the last status app (rtype-cpu).
                               (st_id == "ai_manager" && st_st == "registered") ||
                               (st_id == "AirPlayDaemon" && st_st == "started") ||
+                              // MTK9655 light standby wake: background phoenix service writes started (rtype-cpu).
+                              (st_id == "phoenix" && st_st == "started") ||
                               // P1015 boot Home: the shared status retains paused QDA while dmp is current.
                               (qda_idle_profile_ && cur_map["sourceName"] == "dmp" &&
                                st_id == "QDA" && st_st == "paused") ||

@@ -478,6 +478,46 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(res['rebootExpected'])
         self.assertFalse(res['cleanedUp'], 'the stage is kept for reading after the reboot')
 
+        # Re-running without --replace-stage fails cleanly with a clear message (and SystemExit via CLI).
+        with self.assertRaisesRegex(FileExistsError, '--replace-stage'):
+            self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                              duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False, allow_reboot=True)
+        with self.assertRaisesRegex(SystemExit, '--replace-stage'):
+            self.mod.main([
+                'trial', '--local-root', str(self.local_tv), '--model-profile', 'mtk9655-systemui',
+                '--ui-dir', str(self.ui_dir), '--supervisor-dir', str(self.sup_dir), '--assets-dir', str(self.assets_dir),
+                '--allow-reboot',
+            ])
+
+        # --replace-stage refuses install dirs (manifest.json), symlinks, and regular files.
+        stage_host = self.local_tv / trial_dir.lstrip('/')
+        (stage_host / 'manifest.json').write_text('{}', encoding='utf-8')
+        with self.assertRaisesRegex(SystemExit, 'manifest.json'):
+            self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                              duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False,
+                              allow_reboot=True, replace_stage=True)
+        (stage_host / 'manifest.json').unlink()
+
+        # Trusted kept stage is cleanly replaced when --replace-stage is passed.
+        (stage_host / 'run.log').write_text('old-log\n', encoding='utf-8')
+        res2 = self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                                 duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False,
+                                 allow_reboot=True, replace_stage=True)
+        self.assertTrue(res2['rebootExpected'])
+        self.assertFalse((stage_host / 'run.log').exists())
+
+        # Symlink target must never be deleted or followed by --replace-stage.
+        target = self.local_tv / 'keep-me'
+        target.mkdir()
+        (target / 'sentinel').write_text('stay', encoding='utf-8')
+        backend.remove_tree(trial_dir)
+        stage_host.symlink_to(target)
+        with self.assertRaisesRegex(RuntimeError, 'Untrusted'):
+            self.mod.do_trial(trial_dir, self.ui_dir, self.sup_dir, self.assets_dir, profile, backend, guard,
+                              duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False,
+                              allow_reboot=True, replace_stage=True)
+        self.assertEqual((target / 'sentinel').read_text(encoding='utf-8'), 'stay')
+
     def test_trial_removes_only_after_positive_restore_and_status(self):
         guard = self.mod.NeverTouchGuard()
         backend = self.mod.LocalRootBackend(self.local_tv, guard)
@@ -995,9 +1035,33 @@ if [ "$1" = --run ]; then printf '%s\\n' "$@" > "$TV_ROOT/args"; else echo '{"st
             self.assertEqual(args[args.index('--trial-seconds') + 1], '3')
             self.assertGreater(int(args[args.index('--trial-wrapper-pid') + 1]), 1)
             self.assertEqual('--allow-reboot' in args, consent)
-        lost = subprocess.CompletedProcess([], 255, b'__ALVIDAA_RC__=0\n', b'transport lost')
+        lost = subprocess.CompletedProcess([], 255, b'__ALVIDAA_RC__=0\n', b'Connection closed by remote host')
         with patch.object(self.backend, '_run', return_value=lost), self.assertRaises(subprocess.CalledProcessError):
             self.backend.run_ephemeral_trial(str(self.root), 3, 1000)
+        # Reboot-restore cuts SSH with rc 255: return inconclusive disconnect without faking a receipt.
+        with patch.object(self.backend, '_run', return_value=lost):
+            reboot_res = self.backend.run_ephemeral_trial(str(self.root), 3, 1000, allow_reboot=True)
+        self.assertIsNone(reboot_res['supervisorRc'])
+        self.assertTrue(reboot_res['sshDisconnected'])
+        self.assertEqual(reboot_res['sshRc'], 255)
+        self.assertEqual(reboot_res['stderr'], 'Connection closed by remote host')
+        # Non-255 remote errors still raise even when allow_reboot=True.
+        remote_err = subprocess.CompletedProcess([], 1, b'', b'status failed')
+        with patch.object(self.backend, '_run', return_value=remote_err), self.assertRaises(subprocess.CalledProcessError):
+            self.backend.run_ephemeral_trial(str(self.root), 3, 1000, allow_reboot=True)
+
+        # Remote existing trial stage converts SSH mkdir File exists into a clear FileExistsError.
+        existing = self.root / 'existing-stage'
+        existing.mkdir()
+        err = subprocess.CalledProcessError(1, ['ssh'], output=b'', stderr=b"mkdir: can't create directory: File exists\n")
+        profile = self.mod.load_model_profile(HERE / 'models.json', 'mtk9655-systemui')
+        guard = self.mod.NeverTouchGuard()
+        with (patch.object(self.backend, 'create_stage', side_effect=err),
+              patch.object(self.mod, 'verify_build_candidate', return_value={'binary': script, 'sha256': '0' * 64}),
+              patch.object(self.mod, 'collect_assets', return_value=[]),
+              self.assertRaisesRegex(FileExistsError, '--replace-stage')):
+            self.mod.do_trial(str(existing), self.root, self.root, self.root, profile, self.backend, guard,
+                              duration_s=3, first_frame_timeout_ms=1000, keep_trial_dir=False, allow_reboot=True)
 
     def test_short_input_cannot_publish_partial_replacement(self):
         dest = self.root / 'dest'
