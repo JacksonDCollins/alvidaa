@@ -115,6 +115,16 @@ static const char* resolve_process_name(const char* preferred) {
     if(preferred&&!strcmp(preferred,"SystemUI"))return "SystemUI";
     return "hisenseUI";
 }
+static bool is_native_app_route(const std::string& route) {
+    if(route.size()<=7||route.size()>55||route.compare(0,7,"native_")!=0)return false;
+    const char c0=route[7];
+    if(!((c0>='a'&&c0<='z')||(c0>='0'&&c0<='9')))return false;
+    for(size_t i=8;i<route.size();++i){
+        const char c=route[i];
+        if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'))return false;
+    }
+    return true;
+}
 static volatile sig_atomic_t stopping;
 static bool navigation_only=false;
 #ifdef ALVIDAA_FMTV
@@ -285,7 +295,11 @@ class TrialApplication final : public AppInterface {
     bool duplicate_press(enum launcher_key key,bool down,KeyPath path,uint64_t now) {
         PressPath& p=press_[key];const int from=int(path);const unsigned bit=1u<<unsigned(from);
         if(!down){
-            if(p.suppressed&bit){p.suppressed&=~bit;return true;}
+            if(p.suppressed&bit){
+                p.suppressed&=~bit;
+                if(p.holder>=0&&p.holder!=from){p.holder=-1;return false;}
+                return true;
+            }
             p.holder=-1;return false;
         }
         const bool other_holds=p.holder>=0&&p.holder!=from;
@@ -710,11 +724,14 @@ static int native_action(void*,int kind,const char* id,int physical) {
     if(kind==2&&strcmp(id,"stock-settings")==0)return native_stock_settings_handoff(owned)?1:0;
     // Scalar writes must use the qualified settings adapter, never send-status-only legacy calls.
     if(kind!=0||!native_gesture||strnlen(id,81)>80)return 0;
-    const std::string route=model_service?model_service->ui_route(id):(strcmp(id,"42")==0?"42":"");
+    const bool native_app=is_native_app_route(id);
+    const std::string route=native_app?std::string(id):(model_service?model_service->ui_route(id):(strcmp(id,"42")==0?"42":""));
     if(route.empty()||(plex_trial&&route!=trial_app)||(journey_trial&&route!=journey_state.target))return 0;
     if(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui))return 0;
     if(!ui_gate.select(session->generation(),native_gesture,now_ms(),owned)){alvidaa_ui_resume(native_ui);return 0;}
-    if(model_service&&(plex_trial||route!="42"||!model_service->callback_identity().empty())){
+    if(native_app){
+        session->select(route,now_ms());
+    }else if(model_service&&(plex_trial||route!="42"||!model_service->callback_identity().empty())){
         if(!model_service->select_owned(*session,route,session->generation(),native_gesture,owned,now_ms())){alvidaa_ui_resume(native_ui);return 0;}
     }else session->select("42",now_ms());
     return 1;
@@ -1271,7 +1288,19 @@ static void service_messages() {
                 if(!ui_command(line))session->fail("invalid-ui-command");
             }else
 #endif
-            if(model_service&&line.compare(0,6,"model-")==0){
+            if(line.compare(0,18,"native-app-return ")==0){
+                std::istringstream in(line.substr(18));
+                std::string gs,route,extra;
+                uint64_t g=0;
+                bool ok=bool(in>>gs>>route)&&!(in>>extra)&&!gs.empty()&&is_native_app_route(route);
+                for(char c:gs){if(c<'0'||c>'9'||g>(UINT64_MAX-unsigned(c-'0'))/10){ok=false;break;}g=g*10+unsigned(c-'0');}
+                if(!ok||g>UINT_MAX||session->state()!=NativeSession::Native||
+                   session->generation()!=unsigned(g)||session->selection()!=route){
+                    session->fail("invalid-native-app-return");
+                }else{
+                    session->returned(unsigned(g),route,session->return_sequence()+1,true);
+                }
+            }else if(model_service&&line.compare(0,6,"model-")==0){
                 // At the actual invocation boundary, selection/admission is not ownership.
                 if(plex_trial&&line.compare(0,12,"model-launch")==0&&
                    (session->generation()!=1||session->selection()!=trial_app||!application->focused()||application->cancelled())){
@@ -1373,6 +1402,7 @@ static int wait_ms(unsigned ms) {
     source_tick();
     {
         const bool in_native_app=session&&session->state()==NativeSession::Native&&
+            !is_native_app_route(session->selection())&&
             !source_home_armed.load()&&(!source_supervisor||!source_supervisor->active())&&
             !navigation_only&&!plex_trial&&!settings_trial&&!source_trial&&!journey_trial;
         if(in_native_app){
@@ -1639,7 +1669,7 @@ int main(int argc,char** argv) {
         // Source routes exist only with the installed source supervisor.
         if(source_supervisor&&!native_source::source_id(route).empty())return true;
 #endif
-        return browser_profiles.allows(route)||native_browser::launch_app_id(route);
+        return is_native_app_route(route)||browser_profiles.allows(route)||native_browser::launch_app_id(route);
     });
     std::unique_ptr<NativeModelService> service_owner;
     if(firmware_mode){

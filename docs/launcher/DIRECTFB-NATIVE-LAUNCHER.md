@@ -112,6 +112,60 @@ python3 backends/directfb-launcher/tv-runner/install-standalone.py upgrade \
   --known-hosts ~/.ssh/known_hosts
 ```
 
+### Sideloading native ARMv7 apps (experimental, `lane4-dev`)
+
+Native ARMv7 binaries (or `#!` wrapper scripts) packaged with an `app.json`
+manifest can be installed into `<parent-of-install-dir>/apps/<id>/` (e.g.
+`/var/local/alvidaa/apps/<id>/` on MTK9602 or `/APPS/alvidaa/apps/<id>/` on
+SELinux-enforcing MTK9655) and launched directly from Lane 4 as `native_<id>`
+tiles. When selected, `alvidaa-ui` releases DirectFB/EGL completely, the
+supervisor `execve`s the binary directly, captures stdout/stderr to
+`<runtimeDir>/app-<id>.log`, and resumes Lane 4 when the process exits.
+
+Minimal `app.json` (`schema: 1`):
+
+```json
+{
+  "schema": 1,
+  "id": "demo",
+  "name": "Demo App",
+  "exec": "bin/demo",
+  "args": [],
+  "libraryPaths": ["lib"],
+  "env": {},
+  "runAs": "ui",
+  "homeKey": "sigterm"
+}
+```
+
+- **`runAs`:** `"ui"` (default — drops to `uiUid`, e.g. `311`, with supplemental
+  groups dynamically probed from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`,
+  `/dev/iommu_mtkd`, `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in).
+  *(Note for app authors: let `libdirectfb` open `/dev/fusion0` — a bare
+  `open("/dev/fusion0")` + `close()` without `FUSION_ENTER` triggers an MTK
+  `fusion_mtk` kernel Oops in `fusion_skirmish_return_all_from` and wedges
+  DirectFB until reboot.)*
+- **`homeKey`:** `"sigterm"` (default — only the remote `Home` key acts as a
+  kill-switch, sending `SIGTERM` → `SIGKILL` after 2.5 s to the app's process
+  group; `Back`/`Exit` and app hotkeys stay unhijacked) or `"ignore"`.
+- **CLI:** install from a directory or `.tar.gz`, list, or remove (automatically
+  handles `+i` immutability on the parent anchor when creating `apps/` for the
+  first time):
+
+```sh
+python3 backends/directfb-launcher/tv-runner/install-standalone.py install-app ./my-app \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
+
+python3 backends/directfb-launcher/tv-runner/install-standalone.py list-apps \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
+
+python3 backends/directfb-launcher/tv-runner/install-standalone.py remove-app demo \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
+```
+
 ### Building from source
 
 ```sh

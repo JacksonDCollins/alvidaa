@@ -140,6 +140,69 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (strcmp(mode, "native_app") == 0) {
+        char buf[512];
+        struct pollfd p6 = {6, POLLIN, 0};
+        // Helper macro to read one line from FD 6 containing expected substr.
+        #define EXPECT_FD6(sub, code) do { \
+            memset(buf, 0, sizeof(buf)); \
+            if (poll(&p6, 1, 5000) <= 0) return (code); \
+            ssize_t rn = read(6, buf, sizeof(buf) - 1); \
+            if (rn <= 0 || strstr(buf, (sub)) == NULL) return (code); \
+        } while (0)
+
+        // 1) Launch native_quick (self-exits).
+        write_str(3, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"native_quick\"}\n");
+        EXPECT_FD6("admit 1 1", 120);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":1,\"detail\":\"native_quick\"}\n");
+        EXPECT_FD6("state 1 none", 121);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":1,\"detail\":\"native_quick\"}\n");
+        EXPECT_FD6("launch 1 1", 122);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":1,\"detail\":\"native_quick\"}\n");
+        EXPECT_FD6("state 1 native_quick", 123);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":1,\"detail\":\"native_quick\"}\n");
+        EXPECT_FD6("native-app-return 1 native_quick", 124);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":2,\"detail\":\"launcher\"}\n");
+
+        // 2) Launch native_sleeper (killed via Home key on FD 8).
+        write_str(3, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":2,\"detail\":\"native_sleeper\"}\n");
+        EXPECT_FD6("admit 2 1", 125);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":2,\"detail\":\"native_sleeper\"}\n");
+        EXPECT_FD6("state 2 none", 126);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":2,\"detail\":\"native_sleeper\"}\n");
+        EXPECT_FD6("launch 2 1", 127);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":2,\"detail\":\"native_sleeper\"}\n");
+        EXPECT_FD6("state 2 native_sleeper", 128);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":2,\"detail\":\"native_sleeper\"}\n");
+
+        // Wait briefly so sleeper traps SIGTERM, send Exit (ignored), then Home press+release.
+        usleep(150000);
+        // Exit key: a="1"/"2", b="61538", c="174,62976,761"
+        write_str(8, "{\"callback\":\"key\",\"a\":\"31\",\"b\":\"3631353338\",\"c\":\"3137342c36323937362c373631\"}\n");
+        write_str(8, "{\"callback\":\"key\",\"a\":\"32\",\"b\":\"3631353338\",\"c\":\"3137342c36323937362c373631\"}\n");
+        // Home key: a="1"/"2", b="61445", c="102,63051,761"
+        write_str(8, "{\"callback\":\"key\",\"a\":\"31\",\"b\":\"3631343435\",\"c\":\"3130322c36333035312c373631\"}\n");
+        write_str(8, "{\"callback\":\"key\",\"a\":\"32\",\"b\":\"3631343435\",\"c\":\"3130322c36333035312c373631\"}\n");
+        EXPECT_FD6("native-app-return 2 native_sleeper", 129);
+        write_str(3, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":3,\"detail\":\"launcher\"}\n");
+        #undef EXPECT_FD6
+
+        int okf = openat(10, "native_apps_ok", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (okf >= 0) {
+            write_str(okf, "OK\n");
+            close(okf);
+        }
+        while (!stop) {
+            struct pollfd pf = {4, POLLIN, 0};
+            int pr = poll(&pf, 1, 100);
+            if (pr > 0) {
+                char b[64];
+                if (read(4, b, sizeof(b)) <= 0) break;
+            }
+        }
+        return 0;
+    }
+
     // In happy mode, exercise FD 3 -> broker -> FD 6 round trip once.
     write_str(3, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"42\"}\n");
     char line[256] = {0};
@@ -1350,6 +1413,104 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(rb.returncode, 2, f'expected rc=2 for {bad}, got {rb.returncode}: {rb.stdout}')
+
+    def test_12_native_sideloaded_apps_end_to_end(self) -> None:
+        env = self._make_env('t12')
+        (env['state'] / 'mock_mode').write_text('native_app\n', encoding='utf-8')
+        apps_dir = env['dir'] / 'apps'
+        apps_dir.mkdir(mode=0o755)
+
+        # 1) quick app: prints env, args, cwd, and exits 0.
+        quick = apps_dir / 'quick'
+        quick.mkdir(mode=0o755)
+        quick_bin = quick / 'run.sh'
+        quick_bin.write_text(
+            '#!/bin/sh\n'
+            'echo "APP=$ALVIDAA_APP_ID FOO=$FOO ARG1=$1 PWD=$(pwd) LD=$LD_LIBRARY_PATH"\n'
+            'exit 0\n',
+            encoding='utf-8',
+        )
+        quick_bin.chmod(0o755)
+        (quick / 'app.json').write_text(json.dumps({
+            'schema': 1,
+            'id': 'quick',
+            'name': 'Quick Test',
+            'exec': 'run.sh',
+            'args': ['--flag'],
+            'env': {'FOO': 'hello'},
+        }), encoding='utf-8')
+
+        # 2) sleeper app: traps SIGTERM, logs receipt, and exits cleanly.
+        sleeper = apps_dir / 'sleeper'
+        sleeper.mkdir(mode=0o755)
+        sleeper_bin = sleeper / 'sleep.sh'
+        sleeper_bin.write_text(
+            '#!/bin/sh\n'
+            'trap "echo got-sigterm; exit 0" TERM\n'
+            'echo "sleeper-ready"\n'
+            'while true; do sleep 1; done\n',
+            encoding='utf-8',
+        )
+        sleeper_bin.chmod(0o755)
+        (sleeper / 'app.json').write_text(json.dumps({
+            'schema': 1,
+            'id': 'sleeper',
+            'name': 'Sleeper Test',
+            'exec': 'sleep.sh',
+            'homeKey': 'sigterm',
+        }), encoding='utf-8')
+
+        stock = self._spawn_stock()
+        sup = None
+        try:
+            sup = subprocess.Popen(
+                self._base_args(env) + [
+                    '--run',
+                    '--apps-dir', str(apps_dir),
+                    '--first-frame-timeout-ms', '5000',
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ok_marker = env['state'] / 'native_apps_ok'
+            for _ in range(120):
+                if ok_marker.exists() or sup.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ok_marker.exists(), f'native_app mock_ui did not finish (sup.poll={sup.poll()})')
+
+            # Verify catalog.json contains both native_* tiles.
+            cat = json.loads((env['state'] / 'catalog.json').read_text(encoding='utf-8'))
+            ids = {a['id']: a for a in cat.get('apps', [])}
+            self.assertIn('native_quick', ids)
+            self.assertIn('native_sleeper', ids)
+            self.assertTrue(ids['native_quick']['launchable'])
+            self.assertEqual(ids['native_quick']['name'], 'Quick Test')
+
+            # Verify per-app stdout logs captured in runtime dir.
+            quick_log = (env['runtime'] / 'app-quick.log').read_text(encoding='utf-8')
+            self.assertIn('APP=quick FOO=hello ARG1=--flag', quick_log)
+            self.assertIn(f'PWD={quick.resolve()}', quick_log)
+            self.assertIn('/vendor/lib/directfb', quick_log)
+            sleeper_log = (env['runtime'] / 'app-sleeper.log').read_text(encoding='utf-8')
+            self.assertIn('got-sigterm', sleeper_log)
+
+            # Trigger clean stop.
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'out={out} err={err}')
+            self.assertIn('"stage":"native-app-launched"', out)
+            self.assertIn('"stage":"native-app-home-kill"', out)
+            self.assertIn('"stage":"native-app-exit"', out)
+            self.assertIn('"stage":"native-app-returned"', out)
+            self.assertEqual(len(find_pids_for_exe(self.fake_stock)), 1)
+        finally:
+            if sup is not None and sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=5)
+            stock.poll()
+            self._kill_all_stock()
 
 
 if __name__ == '__main__':

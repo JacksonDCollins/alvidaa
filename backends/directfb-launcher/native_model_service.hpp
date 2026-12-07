@@ -622,7 +622,9 @@ public:
                 std::lock_guard<std::mutex> lock(mutex_);
                 if(revision_!=snapshot_revision_||!browser_state(true,current,status))return false;
             }
-            returned_=true;return_snapshot_=false;session.returned(unsigned(generation),browser_?browser_->route():app,timestamp,true);return true;
+            returned_=true;return_snapshot_=false;
+            const uint64_t ret_seq=timestamp>session.return_sequence()?timestamp:session.return_sequence()+1;
+            session.returned(unsigned(generation),browser_?browser_->route():app,ret_seq,true);return true;
         }
         if(op=="model-self-return-snapshot"&&session.state()==Session::Native&&!browser_&&!exit_submitted_&&!returned_&&generation==submitted_generation_&&!(input>>extra)){
             if(!healthy())return false;
@@ -643,7 +645,8 @@ public:
                 return dprintf(3,"{\"stage\":\"native-self-return-retry\",\"generation\":%u}\n",unsigned(generation))>=0;
             }
             returned_=true;self_return_snapshot_=false;exit_timestamp_=launch_timestamp_;
-            session.returned(unsigned(generation),app,timestamp,true);return true;
+            const uint64_t ret_seq=timestamp>session.return_sequence()?timestamp:session.return_sequence()+1;
+            session.returned(unsigned(generation),app,ret_seq,true);return true;
         }
         return deny("state");
     }

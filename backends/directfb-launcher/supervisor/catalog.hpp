@@ -6,6 +6,7 @@
 
 #include "app_profile.hpp"
 #include "hex_json.hpp"
+#include "native_apps.hpp"
 #include "process_guard.hpp"
 
 #include <cerrno>
@@ -73,7 +74,8 @@ inline bool build_catalog_snapshot(const picojson::value& cloud,
                                    const std::set<std::string>& launchable,
                                    std::string& out_json,
                                    const std::vector<SideLoadedTile>& side_loaded = std::vector<SideLoadedTile>(),
-                                   size_t* skipped_rows = nullptr) {
+                                   size_t* skipped_rows = nullptr,
+                                   const std::vector<NativeAppManifest>& native_apps = std::vector<NativeAppManifest>()) {
     size_t skipped = 0;
     if (!cloud.is<picojson::object>() || !installed.is<picojson::object>() ||
         !backup.is<picojson::object>() || !locked.is<picojson::object>() ||
@@ -232,6 +234,21 @@ inline bool build_catalog_snapshot(const picojson::value& cloud,
         apps_map[tile.id] = row;
     }
 
+    for (size_t i = 0; i < native_apps.size() && i < kMaxNativeApps && apps_map.size() < 128; ++i) {
+        const NativeAppManifest& app = native_apps[i];
+        if (!app.valid || !is_native_app_route(app.tile_id) ||
+            apps_map.find(app.tile_id) != apps_map.end()) {
+            continue;
+        }
+        picojson::object row;
+        row["id"] = picojson::value(app.tile_id);
+        row["name"] = picojson::value(app.name);
+        row["locked"] = picojson::value(false);
+        row["launchable"] = picojson::value(true);
+        order.push_back(app.tile_id);
+        apps_map[app.tile_id] = row;
+    }
+
     if (skipped_rows) *skipped_rows = skipped;
     if (apps_map.size() > 128) return false;
 
@@ -271,12 +288,15 @@ public:
           seed_(seed),
           paths_(paths),
           browser_apps_(browser_apps),
+          native_apps_uid_(0),
           dir_dev_(0),
           dir_ino_(0),
           valid_(false),
           skipped_rows_(0),
           side_loaded_tiles_(0),
-          side_loaded_tiles_refused_(0) {
+          side_loaded_tiles_refused_(0),
+          native_apps_(0),
+          native_apps_refused_(0) {
         struct stat st = {};
         const size_t slash = state_dir_.rfind('/');
         std::string err, parent;
@@ -300,6 +320,13 @@ public:
     size_t skipped_rows() const { return skipped_rows_; }
     size_t side_loaded_tiles() const { return side_loaded_tiles_; }
     size_t side_loaded_tiles_refused() const { return side_loaded_tiles_refused_; }
+    size_t native_apps() const { return native_apps_; }
+    size_t native_apps_refused() const { return native_apps_refused_; }
+
+    void set_native_apps_dir(const std::string& dir, uid_t trusted_uid = 0) {
+        native_apps_dir_ = dir;
+        native_apps_uid_ = trusted_uid;
+    }
 
     bool set_artwork(const std::map<std::string, std::string>& icons) {
         if (icons.size() > 128) return false;
@@ -343,15 +370,24 @@ public:
             tiles_refused = parse_side_loaded_tiles(installed, browser_apps_->paths().side_loaded_tiles, tiles);
         }
 
+        std::vector<NativeAppManifest> native_list;
+        size_t native_refused = 0;
+        if (!native_apps_dir_.empty()) {
+            scan_native_apps(native_apps_dir_, native_apps_uid_, paths_.enforce_ownership,
+                             native_list, &native_refused);
+        }
+
         std::string json;
         size_t skipped = 0;
         if (!build_catalog_snapshot(cloud, installed, backup, locked, hotel, seed_, artwork_, launch, json,
-                                    tiles, &skipped)) {
+                                    tiles, &skipped, native_list)) {
             return false;
         }
         skipped_rows_ = skipped;
         side_loaded_tiles_ = tiles.size();
         side_loaded_tiles_refused_ = tiles_refused;
+        native_apps_ = native_list.size();
+        native_apps_refused_ = native_refused;
         if (json == previous_) return true;
 
         if (!publish(json)) return false;
@@ -389,6 +425,8 @@ private:
     picojson::value seed_;
     CatalogPaths paths_;
     const BrowserApps* browser_apps_;
+    std::string native_apps_dir_;
+    uid_t native_apps_uid_;
     dev_t dir_dev_;
     ino_t dir_ino_;
     bool valid_;
@@ -396,6 +434,8 @@ private:
     size_t skipped_rows_;
     size_t side_loaded_tiles_;
     size_t side_loaded_tiles_refused_;
+    size_t native_apps_;
+    size_t native_apps_refused_;
     std::string previous_;
     std::map<std::string, std::string> artwork_;
 };

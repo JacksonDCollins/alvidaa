@@ -929,6 +929,306 @@ static void test_broker_mtk9655(const std::string& tmp) {
     }
 }
 
+static void test_native_apps_and_runner(const std::string& tmp) {
+    // 1) ID / route / path / env validators.
+    assert(is_valid_native_app_id("demo"));
+    assert(is_valid_native_app_id("retro_arch-2"));
+    assert(!is_valid_native_app_id(""));
+    assert(!is_valid_native_app_id("_bad"));
+    assert(!is_valid_native_app_id("-bad"));
+    assert(!is_valid_native_app_id("Upper"));
+    assert(!is_valid_native_app_id("bad/id"));
+    assert(is_native_app_route("native_demo"));
+    assert(native_app_id_from_route("native_demo") == "demo");
+    assert(!is_native_app_route("native_"));
+    assert(!is_native_app_route("tile_demo"));
+    assert(!is_native_app_route("100"));
+    assert(is_safe_native_rel_path("bin/app"));
+    assert(!is_safe_native_rel_path("/bin/app"));
+    assert(!is_safe_native_rel_path("../bin/app"));
+    assert(!is_safe_native_rel_path("a//b"));
+    assert(is_safe_native_env_kv("SDL_VIDEODRIVER", "directfb"));
+    assert(!is_safe_native_env_kv("LD_PRELOAD", "/tmp/x.so"));
+    assert(!is_safe_native_env_kv("ALVIDAA_IPC_QUEUE", "lmq"));
+    assert(!is_safe_native_env_kv("PATH", "/tmp"));
+    assert(!is_safe_native_env_kv("lower", "1"));
+
+    // 2) Manifest loading & scanning.
+    const std::string apps_dir = tmp + "/native_apps";
+    std::vector<NativeAppManifest> scanned;
+    size_t refused = 99;
+    assert(scan_native_apps(apps_dir, getuid(), false, scanned, &refused) == 0 && refused == 0);
+
+    assert(mkdir(apps_dir.c_str(), 0755) == 0);
+    // Valid app "alpha" with libraryPaths, args, env, root, ignore.
+    assert(mkdir((apps_dir + "/alpha").c_str(), 0755) == 0);
+    assert(mkdir((apps_dir + "/alpha/bin").c_str(), 0755) == 0);
+    assert(mkdir((apps_dir + "/alpha/lib").c_str(), 0755) == 0);
+    write_file(apps_dir + "/alpha/bin/run", "#!/bin/sh\nexit 0\n", 0755);
+    write_file(apps_dir + "/alpha/app.json",
+               R"({"schema":1,"id":"alpha","name":"Alpha App","exec":"bin/run","args":["--fast"],"libraryPaths":["lib"],"env":{"FOO":"bar"},"runAs":"root","homeKey":"ignore","icon":"icon.png"})",
+               0644);
+    // Valid app "beta" with defaults (runAs=ui, homeKey=sigterm).
+    assert(mkdir((apps_dir + "/beta").c_str(), 0755) == 0);
+    write_file(apps_dir + "/beta/demo", "#!/bin/sh\nexit 0\n", 0755);
+    write_file(apps_dir + "/beta/app.json",
+               R"({"schema":1,"id":"beta","name":"Beta App","exec":"demo"})", 0644);
+
+    // Invalid apps that must be refused:
+    // - bad schema
+    assert(mkdir((apps_dir + "/bad_schema").c_str(), 0755) == 0);
+    write_file(apps_dir + "/bad_schema/run", "#!/bin/sh\n", 0755);
+    write_file(apps_dir + "/bad_schema/app.json",
+               R"({"schema":2,"id":"bad_schema","name":"Bad","exec":"run"})", 0644);
+    // - non-executable binary
+    assert(mkdir((apps_dir + "/no_exec").c_str(), 0755) == 0);
+    write_file(apps_dir + "/no_exec/run", "#!/bin/sh\n", 0644);
+    write_file(apps_dir + "/no_exec/app.json",
+               R"({"schema":1,"id":"no_exec","name":"NoExec","exec":"run"})", 0644);
+    // - symlink escape
+    write_file(tmp + "/outside_bin", "#!/bin/sh\n", 0755);
+    assert(mkdir((apps_dir + "/sym_escape").c_str(), 0755) == 0);
+    assert(symlink((tmp + "/outside_bin").c_str(), (apps_dir + "/sym_escape/run").c_str()) == 0);
+    write_file(apps_dir + "/sym_escape/app.json",
+               R"({"schema":1,"id":"sym_escape","name":"Escape","exec":"run"})", 0644);
+    // - disallowed env
+    assert(mkdir((apps_dir + "/bad_env").c_str(), 0755) == 0);
+    write_file(apps_dir + "/bad_env/run", "#!/bin/sh\n", 0755);
+    write_file(apps_dir + "/bad_env/app.json",
+               R"({"schema":1,"id":"bad_env","name":"BadEnv","exec":"run","env":{"LD_PRELOAD":"/tmp/x.so"}})", 0644);
+    // - world-writable exec
+    assert(mkdir((apps_dir + "/ww_exec").c_str(), 0755) == 0);
+    write_file(apps_dir + "/ww_exec/run", "#!/bin/sh\n", 0777);
+    write_file(apps_dir + "/ww_exec/app.json",
+               R"({"schema":1,"id":"ww_exec","name":"WW","exec":"run"})", 0644);
+
+    assert(scan_native_apps(apps_dir, getuid(), false, scanned, &refused) == 2);
+    assert(refused == 5);
+    assert(scanned[0].id == "alpha" && scanned[0].tile_id == "native_alpha" &&
+           scanned[0].run_as == "root" && scanned[0].home_key == "ignore" &&
+           scanned[0].args.size() == 1 && scanned[0].library_paths.size() == 1 &&
+           scanned[0].env.at("FOO") == "bar");
+    assert(scanned[1].id == "beta" && scanned[1].tile_id == "native_beta" &&
+           scanned[1].run_as == "ui" && scanned[1].home_key == "sigterm");
+
+    // 3) NativeCatalog includes native_<id> tiles as launchable and unlocked.
+    const std::string cat_state = tmp + "/native_cat_state";
+    assert(mkdir(cat_state.c_str(), 0700) == 0);
+    CatalogPaths cp;
+    cp.cloud_path = tmp + "/AllAppsData";
+    cp.installed_path = tmp + "/Appinfo.json";
+    cp.backup_path = tmp + "/brugerInfo.json";
+    cp.locked_path = tmp + "/lockedAppsData";
+    cp.hotel_path = tmp + "/hotelLockedApp.txt";
+    cp.enforce_ownership = false;
+    picojson::value seed;
+    assert(parse_json("{\"apps\":[{\"id\":\"42\"}],\"inputs\":[]}", seed));
+    NativeCatalog cat(cat_state, seed, cp, nullptr);
+    cat.set_native_apps_dir(apps_dir, getuid());
+    assert(cat.refresh());
+    assert(cat.native_apps() == 2 && cat.native_apps_refused() == 5);
+    picojson::value pub;
+    assert(parse_json(read_file(cat_state + "/catalog.json"), pub) && pub.is<picojson::object>());
+    const picojson::array& apps = pub.get<picojson::object>().at("apps").get<picojson::array>();
+    bool saw_alpha = false, saw_beta = false;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        const picojson::object& a = apps[i].get<picojson::object>();
+        const std::string id = a.at("id").get<std::string>();
+        if (id == "native_alpha") {
+            assert(a.at("name").get<std::string>() == "Alpha App");
+            assert(a.at("launchable").get<bool>() && !a.at("locked").get<bool>());
+            saw_alpha = true;
+        } else if (id == "native_beta") {
+            assert(a.at("name").get<std::string>() == "Beta App");
+            assert(a.at("launchable").get<bool>() && !a.at("locked").get<bool>());
+            saw_beta = true;
+        }
+    }
+    assert(saw_alpha && saw_beta);
+
+    // 4) NativeAppRunner lifecycle tests (mocked spawn/kill/waitpid).
+    std::vector<std::string> sent;
+    std::vector<std::string> logs;
+    std::vector<std::pair<pid_t, int> > signals_sent;
+    uint64_t now = 10000;
+    bool child_exited = false;
+    int child_status = 0;
+    pid_t next_pid = 4242;
+    int forced_spawn_err = 0;
+
+    NativeAppRunner::Callbacks rcb;
+    rcb.send = [&](const std::string& l) { sent.push_back(l); };
+    rcb.qualify = []() { return true; };
+    rcb.now_ms = [&]() { return now; };
+    rcb.log_json = [&](const std::string& l) { logs.push_back(l); };
+    rcb.spawn = [&](const NativeAppManifest&, const std::string&, int& err_out) -> pid_t {
+        if (forced_spawn_err != 0) {
+            err_out = forced_spawn_err;
+            return -1;
+        }
+        return next_pid++;
+    };
+    rcb.kill_pgid = [&](pid_t pid, int sig) -> int {
+        signals_sent.push_back(std::make_pair(pid, sig));
+        return 0;
+    };
+    rcb.wait_pid = [&](pid_t pid, int* st, int) -> pid_t {
+        if (child_exited) {
+            if (st) *st = child_status;
+            return pid;
+        }
+        return 0;
+    };
+
+    NativeAppRunnerConfig rcfg;
+    rcfg.apps_dir = apps_dir;
+    rcfg.runtime_dir = tmp;
+    rcfg.trusted_uid = getuid();
+    rcfg.enforce_ownership = false;
+    rcfg.kill_grace_ms = 2500;
+
+    auto send_session = [](NativeAppRunner& r, const std::string& json) {
+        picojson::value v;
+        assert(parse_json(json, v) && v.is<picojson::object>());
+        return r.handle(v.get<picojson::object>());
+    };
+
+    NativeAppRunner runner(rcb, rcfg);
+
+    // 4a) Unknown/refused app is denied cleanly.
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"native_bad_env\"}"));
+    assert(sent.back() == "admit 1 0\n" && !runner.is_active());
+
+    // 4b) Happy launch of beta (homeKey=sigterm), Exit ignored, Home triggers SIGTERM -> SIGKILL escalation.
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":2,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "admit 2 1\n" && runner.is_active());
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":2,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "state 2 none 1 1\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":2,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "launch 2 1\n" && runner.child_pid() == 4242);
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":2,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "state 2 native_beta 2 1\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":2,\"detail\":\"native_beta\"}"));
+    assert(runner.phase() == NativeAppRunner::Running);
+
+    // Exit key must NOT kill sideloaded app (Home-only kill-switch).
+    assert(runner.on_route_line(key_route("1", "61538", "174,62976,761")));
+    assert(runner.on_route_line(key_route("2", "61538", "174,62976,761")));
+    assert(signals_sent.empty());
+
+    // Home press + release (MTK9602) sends SIGTERM to pgid 4242.
+    assert(runner.on_route_line(key_route("1", "61445", "102,63051,761")));
+    assert(signals_sent.empty());
+    assert(runner.on_route_line(key_route("2", "61445", "102,63051,761")));
+    assert(signals_sent.size() == 1 && signals_sent[0].first == 4242 && signals_sent[0].second == SIGTERM);
+
+    // Before grace period expires, no SIGKILL yet.
+    now += 2000;
+    runner.tick(now);
+    assert(signals_sent.size() == 1);
+    // After grace period expires, escalates to SIGKILL.
+    now += 600;
+    runner.tick(now);
+    assert(signals_sent.size() == 2 && signals_sent[1].first == 4242 && signals_sent[1].second == SIGKILL);
+
+    // Reap child -> emits native-app-return -> phase: launcher resets to Idle.
+    child_exited = true;
+    child_status = SIGKILL;
+    runner.tick(now + 10);
+    assert(sent.back() == "native-app-return 2 native_beta\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":3,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 4c) homeKey="ignore" (alpha): Home press/release and double-press do NOT signal; self-exit returns cleanly.
+    signals_sent.clear();
+    child_exited = false;
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":3,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":3,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":3,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":3,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":3,\"detail\":\"native_alpha\"}"));
+    assert(runner.on_route_line(key_route("1", "61445", "102,63051,249")));
+    assert(runner.on_route_line(key_route("1", "61445", "102,63051,249")));
+    assert(signals_sent.empty());
+    child_exited = true;
+    child_status = 0;
+    runner.tick(now + 20);
+    assert(sent.back() == "native-app-return 3 native_alpha\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":4,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 4d) MTK9655 double-press Home (flags 249) kills beta cleanly.
+    signals_sent.clear();
+    child_exited = false;
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":4,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":4,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":4,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":4,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":4,\"detail\":\"native_beta\"}"));
+    assert(runner.on_route_line(key_route("1", "61445", "102,63051,249")));
+    assert(signals_sent.empty());
+    assert(runner.on_route_line(key_route("1", "61445", "102,63051,249")));
+    assert(signals_sent.size() == 1 && signals_sent[0].second == SIGTERM);
+    child_exited = true;
+    runner.tick(now + 30);
+    assert(sent.back() == "native-app-return 4 native_beta\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":5,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 4d2) IR/mstarloopback Home (key_code 65535 or -1, DIKI_HOME 63051) also kills cleanly,
+    // while unknown key codes and DIEF_REPEAT flags are ignored.
+    {
+        picojson::value kv;
+        bool km = false;
+        assert(parse_json(key_route("1", "61445", "65535,63051,761"), kv) &&
+               NativeAppRunner::parse_native_home_key(kv.get<picojson::object>(), km) == 1 && !km);
+        assert(parse_json(key_route("2", "61445", "-1,63051,761"), kv) &&
+               NativeAppRunner::parse_native_home_key(kv.get<picojson::object>(), km) == 2 && !km);
+        assert(parse_json(key_route("1", "61445", "999,63051,761"), kv) &&
+               NativeAppRunner::parse_native_home_key(kv.get<picojson::object>(), km) == 0 && !km);
+        assert(parse_json(key_route("1", "61445", "102,63051,1785"), kv) &&
+               NativeAppRunner::parse_native_home_key(kv.get<picojson::object>(), km) == 0 && !km);
+    }
+
+    // 4e) Spawn failure still returns cleanly to launcher without wedging.
+    forced_spawn_err = ENOENT;
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":5,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":5,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":5,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "launch 5 1\n" && runner.child_pid() == -1);
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":5,\"detail\":\"native_beta\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":5,\"detail\":\"native_beta\"}"));
+    assert(sent.back() == "native-app-return 5 native_beta\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":6,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 5) NativeBroker ignores native_* generations cleanly and still launches stock apps afterwards.
+    AppPaths ap;
+    ap.catalog_path = tmp + "/AllAppsData";
+    ap.config_index_path = tmp + "/appconfig_index.json";
+    ap.packages_path = tmp + "/appinfo.json";
+    ap.webengine_config_dir = tmp + "/configs";
+    ap.shadow_dir_1 = tmp + "/shadow1";
+    ap.shadow_dir_2 = tmp + "/shadow2";
+    ap.ads_cache_path = tmp + "/vidaaAdsClientID";
+    ap.enforce_ownership = false;
+    ap.skip_firmware_pins = true;
+    BrowserApps ba(ap);
+    std::vector<std::string> bsent;
+    NativeBroker::Callbacks bcb;
+    bcb.send = [&](const std::string& l) { bsent.push_back(l); };
+    bcb.qualify = [](const std::string&) { return true; };
+    bcb.now_ms = [&]() { return now; };
+    bcb.log_json = [&](const std::string&) {};
+    NativeBroker broker(bcb, &ba, true);
+    assert(broker.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"native_beta\"}"));
+    assert(bsent.empty() && !broker.failed());
+    assert(broker.handle_line("{\"stage\":\"session\",\"action\":\"phase\",\"generation\":2,\"detail\":\"launcher\"}"));
+    assert(!broker.failed());
+    assert(broker.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":2,\"detail\":\"100\"}"));
+    assert(bsent.back() == "model-snapshot 2\n");
+}
+
 int main(int argc, char** argv) {
     assert(argc == 2);
     std::string tmp = argv[1];
@@ -951,6 +1251,7 @@ int main(int argc, char** argv) {
     test_trusted_paths(tmp);
     test_reboot_marker_gate(tmp);
     test_broker_mtk9655(tmp);
+    test_native_apps_and_runner(tmp);
     std::cout << "ALL_BROKER_TESTS_PASSED\n";
     return 0;
 }

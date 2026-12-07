@@ -259,6 +259,31 @@ int main() {
         assert(strstr(buf, "\"a\":\"37\"") != nullptr);
         assert(strstr(buf, "\"b\":\"31\"") != nullptr);
     }
+
+    // 5) P1015 DIKS_OK: APM sends KEYPRESS without KEYRELEASE; DirectFB's KEYRELEASE must
+    // clear the hold so subsequent OK presses are not wedged in shell.held.
+    {
+        TrialApplication app;
+        assert(app.accept_launcher_focus(0));
+        assert(app.begin());
+        DFBInputEvent ok_down(DIET_KEYPRESS, DIKS_OK, 761);
+        DFBInputEvent ok_up(DIET_KEYRELEASE, DIKS_OK, 761);
+        enum launcher_key k = LAUNCH_UP;
+        int down = -1;
+        assert(app.onKeyEvent(&ok_down) == 0);
+        assert(app.input(&ok_down, KeyPath::DirectFB) == 1);  // duplicate down suppressed
+        assert(app.input(&ok_up, KeyPath::DirectFB) == 1);    // release clears APM hold
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 0);
+        assert(app.next(&k, &down) == 0);
+        // Second press must also deliver both down and up.
+        assert(app.onKeyEvent(&ok_down) == 0);
+        assert(app.input(&ok_down, KeyPath::DirectFB) == 1);
+        assert(app.input(&ok_up, KeyPath::DirectFB) == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 0);
+        assert(app.next(&k, &down) == 0);
+    }
     return 0;
 }
 '''

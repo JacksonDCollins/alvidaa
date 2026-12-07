@@ -9,6 +9,7 @@
 #include "catalog.hpp"
 #include "hex_json.hpp"
 #include "model_profile.hpp"
+#include "native_apps.hpp"
 #include "process_guard.hpp"
 #include "sha256.hpp"
 
@@ -115,6 +116,7 @@ struct CliOptions {
     std::string ui_binary;
     std::string assets_dir;
     std::string state_dir;
+    std::string apps_dir;
     std::string return_file;
     std::string test_input_event;
     std::string gpu_swap_interval;
@@ -302,6 +304,7 @@ void print_usage() {
         "  --ui <path>                  UID-311 launcher binary\n"
         "  --assets <dir>               Read-only root-owned assets directory\n"
         "  --state <dir>                UID-311 state directory (catalog.json, alvidaa-prefs.json)\n"
+        "  --apps-dir <dir>             Sideloaded native apps directory (default <parent-of-installDir>/apps)\n"
         "  --boot-state <dir>           Persistent boot/fallback state directory\n"
         "  --runtime-dir <dir>          Ephemeral tmpfs staging directory (default /dev/shm)\n"
         "  --stop-file <path>           Kill-switch / stop request flag file\n"
@@ -347,6 +350,14 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         opt.extra_env = prof.extra_env;
         opt.apm_arrow_keys = prof.apm_arrow_keys;
         opt.resident_idle_status = prof.resident_idle_status;
+        if (!prof.apps_dir.empty()) {
+            opt.apps_dir = prof.apps_dir;
+        } else if (!prof.install_dir.empty()) {
+            size_t slash = prof.install_dir.rfind('/');
+            if (slash != std::string::npos && slash > 0) {
+                opt.apps_dir = prof.install_dir.substr(0, slash) + "/apps";
+            }
+        }
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -374,6 +385,7 @@ bool parse_args(int argc, char** argv, CliOptions& opt) {
         else if (a == "--ui") { if (!need_val(opt.ui_binary)) return false; }
         else if (a == "--assets") { if (!need_val(opt.assets_dir)) return false; }
         else if (a == "--state") { if (!need_val(opt.state_dir)) return false; }
+        else if (a == "--apps-dir") { if (!need_val(opt.apps_dir)) return false; }
         else if (a == "--boot-state") { if (!need_val(opt.guard.boot_state_dir)) return false; }
         else if (a == "--runtime-dir") { if (!need_val(opt.guard.runtime_dir)) return false; }
         else if (a == "--hotkey-config") { if (!need_val(opt.hotkey_config_path)) return false; }
@@ -1030,6 +1042,9 @@ int run_supervisor(const CliOptions& opt) {
         raw_seed = "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\"}],\"inputs\":[]}";
     }
     NativeCatalog catalog(opt.state_dir, seed_val, opt.catalog_paths, &browser_apps);
+    if (!opt.apps_dir.empty()) {
+        catalog.set_native_apps_dir(opt.apps_dir, opt.guard.trusted_path_uid);
+    }
     if (!catalog.valid() || !catalog.publish(raw_seed)) {
         unlink(override_path.c_str());
         rmdir(stage_dir.c_str());
@@ -1181,6 +1196,8 @@ int run_supervisor(const CliOptions& opt) {
             co["skippedRows"] = picojson::value(double(catalog.skipped_rows()));
             co["sideLoadedTiles"] = picojson::value(double(catalog.side_loaded_tiles()));
             co["sideLoadedTilesRefused"] = picojson::value(double(catalog.side_loaded_tiles_refused()));
+            co["nativeApps"] = picojson::value(double(catalog.native_apps()));
+            co["nativeAppsRefused"] = picojson::value(double(catalog.native_apps_refused()));
             emit_json(co);
         }
 
@@ -1436,6 +1453,35 @@ int run_supervisor(const CliOptions& opt) {
         };
         NativeBroker broker(bcb, &browser_apps, true, opt.profile_id);
 
+        NativeAppRunnerConfig ncfg;
+        ncfg.apps_dir = opt.apps_dir;
+        ncfg.runtime_dir = opt.guard.runtime_dir;
+        ncfg.ui_uid = opt.guard.ui_uid;
+        ncfg.ui_gid = static_cast<gid_t>(opt.guard.ui_uid);
+        ncfg.trusted_uid = opt.guard.trusted_path_uid;
+        ncfg.enforce_ownership = opt.catalog_paths.enforce_ownership;
+        ncfg.ld_library_path = opt.ld_library_path.empty()
+            ? std::string("/lib:/usr/local/lib:/basic/lib:/vendor/lib/directfb:/mslib:/vendor/lib")
+            : opt.ld_library_path;
+        ncfg.extra_env = opt.extra_env;
+        NativeAppRunner::Callbacks ncb;
+        ncb.send = bcb.send;
+        ncb.qualify = [&]() -> bool {
+            if (!ready || !registered || !first_frame || child_exited) return false;
+            if (opt.guard.check_memory_floor &&
+                read_mem_available_kib(opt.guard.meminfo_path) < opt.guard.runtime_mem_kib) {
+                return false;
+            }
+            if (!scan_processes_by_exes(opt.guard.proc_root, opt.guard.effective_stock_ui_exes()).empty()) {
+                return false;
+            }
+            ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
+            return same_identity(cur, ui_id);
+        };
+        ncb.now_ms = []() -> uint64_t { return monotonic_ms(); };
+        ncb.log_json = bcb.log_json;
+        NativeAppRunner native_runner(ncb, ncfg);
+
         std::string pending3, pending8;
         char drain_buf[4096];
         // Last few UI reports, written to the log only when the UI fails: stage names and
@@ -1549,8 +1595,10 @@ int run_supervisor(const CliOptions& opt) {
             }
 
             broker.tick(wall_ms());
+            native_runner.tick(now);
 
-            if (first_frame && native_drawing && !broker.is_native() && now >= next_catalog_ms) {
+            if (first_frame && native_drawing && !broker.is_native() && !native_runner.is_active() &&
+                now >= next_catalog_ms) {
                 catalog.refresh();
                 next_catalog_ms = now + opt.guard.catalog_refresh_ms;
             }
@@ -1639,6 +1687,7 @@ int run_supervisor(const CliOptions& opt) {
                                 native_drawing = false;
                             }
                         }
+                        native_runner.handle(obj);
                         broker.handle(obj);
                     }
                     if (is_failure || stock_settings_handoff) break;
@@ -1659,7 +1708,11 @@ int run_supervisor(const CliOptions& opt) {
                             broker.fail();
                             break;
                         }
-                        broker.app_event_line(line);
+                        if (native_runner.is_active()) {
+                            native_runner.on_route_line(line);
+                        } else {
+                            broker.app_event_line(line);
+                        }
                     }
                     if (pending8.size() > 4096) broker.fail();
                 } else if (n == 0) {
@@ -1668,6 +1721,7 @@ int run_supervisor(const CliOptions& opt) {
                 }
             }
         }
+        native_runner.stop_active();
         if (is_failure && !ui_trail.empty()) {
             picojson::array trail;
             for (size_t i = 0; i < ui_trail.size(); ++i) trail.push_back(picojson::value(ui_trail[i]));
