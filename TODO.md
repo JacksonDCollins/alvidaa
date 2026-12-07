@@ -57,9 +57,12 @@ without a device observation stays labelled as a claim.
       `… (EU_A) (EU_A (DEU))` in `EXPLOITS.md` because the id already carries
       the region. Rename the id to `09.60W.Q0612` and update the one
       `firmware_ref` that points at it. (Better: see *Keys, not labels* below.)
-- [ ] **`install.html` success check.** `sw2ok = r.indexOf("true") !== -1`
-      matches "true" anywhere, including inside a failure string. Have
-      `writeFile` resolve `{ok: r.ret, text: …}` and test `ok`.
+- [x] **`install.html` success check.** `sw2ok = r.indexOf("true") !== -1`
+      matched "true" anywhere, including inside a failure string. Fixed
+      2026-12-07 (issue #137): `writeFile` now resolves `{ok, text}` (`ok`
+      strictly true only for `ret` `true`/`"true"`), callers test `.ok`;
+      same fix in `install-u909.html`, pinned by
+      `tools/u7q/web/writefile.test.cjs`.
 - [ ] **Name the two write primitives.** `TESTED-MODELS.md` describes
       `file_bridge_traversal` / `file_bridge_write` as *the* browser bridge.
       The FaaS fetcher (`basic/fetcher` `fetchFile`) is a different surface

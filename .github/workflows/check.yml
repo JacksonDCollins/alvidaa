@@ -68,6 +68,7 @@ jobs:
         run: |
           node --test launcher/*.test.cjs
           node --test tools/launcher-host/*.test.cjs
+          node --test tools/u7q/web/*.test.cjs
 
       - name: Go bridge and image helper tests
         run: |
