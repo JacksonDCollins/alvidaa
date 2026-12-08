@@ -134,10 +134,19 @@ Minimal `app.json` (`schema: 1`):
   "libraryPaths": ["lib"],
   "env": {},
   "runAs": "ui",
-  "homeKey": "sigterm"
+  "homeKey": "sigterm",
+  "icon": "icon.png"
 }
 ```
 
+- **`icon` (optional):** relative path inside the package to a PNG, JPEG, SVG,
+  or pre-converted `FRA1`/`FRA2` `.rgba` file (≤ 4 MiB). During `install-app`,
+  non-`FRA` icons are converted on the host (max 160×160, aspect-preserving;
+  SVGs rasterized via `rsvg-convert`, PNG/JPEG via Pillow or `fmtv/image`) and
+  staged as `icon.rgba`. The supervisor validates the `FRA1`/`FRA2` header,
+  publishes it into `state/photo_<sha256>.rgba`, and sets `iconKey` on the
+  `native_<id>` tile (falling back to a monogram tile when omitted, and
+  cleaning up stale staged icons automatically on removal).
 - **`runAs`:** `"ui"` (default — drops to `uiUid`, e.g. `311`, with supplemental
   groups dynamically probed from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`,
   `/dev/iommu_mtkd`, `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in).
@@ -147,7 +156,19 @@ Minimal `app.json` (`schema: 1`):
   DirectFB until reboot.)*
 - **`homeKey`:** `"sigterm"` (default — only the remote `Home` key acts as a
   kill-switch, sending `SIGTERM` → `SIGKILL` after 2.5 s to the app's process
-  group; `Back`/`Exit` and app hotkeys stay unhijacked) or `"ignore"`.
+  group; `Back`/`Exit` and app hotkeys stay unhijacked; press `Home` twice on
+  MTK9655 where `SystemUI` omits `KEYRELEASE` for `Home`) or `"ignore"`.
+- **Error toasts on return:** if the app fails to spawn, exits non-zero, or
+  dies to an unexpected signal (not `Home`-killed), `alvidaa-supervisor` passes
+  a status token (`spawn-failed[:errno]`, `exit:<code>`, `signal:<sig>`) on
+  `native-app-return` and `alvidaa-ui` shows an actionable toast pointing to
+  `app-<id>.log`.
+- **DirectFB slave tips (verified with Freedoom on 55A7KAU under `runAs: "ui"`):**
+  `dlopen` `libdirectfb-1.4.so.0` (already on `LD_LIBRARY_PATH` via
+  `/vendor/lib/directfb`), call `DirectFBInit`, set options `session=0`,
+  `force-slave`, `no-init-layer`, and `no-sighandler`, call `DirectFBCreate`,
+  and create a 1920×1080 `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`).
+  Clean-room headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
 - **CLI:** install from a directory or `.tar.gz`, list, or remove (automatically
   handles `+i` immutability on the parent anchor when creating `apps/` for the
   first time):
