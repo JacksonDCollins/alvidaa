@@ -46,6 +46,17 @@ test('every model profile points at a real switch script and a private stock pat
   }
 });
 
+test('55A60QUV switch status is handled before the mutating switch path', () => {
+  const source = fs.readFileSync(path.join(HERE, 'switch-home-55a60quv.sh'), 'utf8');
+  const status = source.indexOf('if [ "$MODE" = status ]; then');
+  const clearDone = source.indexOf('/bin/rm -f "$DONE"');
+  assert.ok(status >= 0, 'missing read-only status mode');
+  assert.ok(clearDone > status, 'status must exit before clearing switch.done');
+  assert.match(source.slice(status, clearDone), /app\.js md5/);
+  assert.match(source.slice(status, clearDone), /engine pid/);
+  assert.match(source.slice(status, clearDone), /exit 0/);
+});
+
 test('verification is per model, not per variant', () => {
   const fmtv = variant('free-my-tv');
   assert.equal(verified(fmtv, model('50a51huv')), true);
