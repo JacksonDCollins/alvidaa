@@ -1705,12 +1705,42 @@ int run_supervisor(const CliOptions& opt) {
                                 if (!rm_err.empty()) ev_out["reason"] = picojson::value(rm_err);
                                 emit_json(ev_out);
                                 if (ok) {
+                                    catalog.remove_native_log();
                                     catalog.refresh();
                                     next_catalog_ms = monotonic_ms() + opt.guard.catalog_refresh_ms;
                                 }
                                 if (fd6_w >= 0) {
                                     write_all_best_effort(
                                         fd6_w, "native-app-removed " + app_id + (ok ? " ok\n" : " failed\n"));
+                                }
+                            }
+                        } else if (stage == "native-app-log") {
+                            std::string app_id;
+                            if (ready && native_drawing && json_string(obj, "id", app_id) &&
+                                is_valid_native_app_id(app_id)) {
+                                std::vector<std::string> log_lines;
+                                bool log_exists = false;
+                                std::string log_err;
+                                std::string status = "failed";
+                                if (read_native_app_log_tail(opt.guard.runtime_dir, app_id, log_lines,
+                                                             log_exists, log_err)) {
+                                    const std::string body =
+                                        serialize_native_app_log_json(app_id, log_lines, log_exists);
+                                    if (catalog.publish_native_log(body)) {
+                                        status = log_exists ? "ok" : "empty";
+                                    } else {
+                                        log_err = "publish-failed";
+                                    }
+                                }
+                                picojson::object ev_out;
+                                ev_out["stage"] = picojson::value(std::string("native-app-log"));
+                                ev_out["id"] = picojson::value(app_id);
+                                ev_out["status"] = picojson::value(status);
+                                ev_out["lines"] = picojson::value(static_cast<double>(log_lines.size()));
+                                if (!log_err.empty()) ev_out["reason"] = picojson::value(log_err);
+                                emit_json(ev_out);
+                                if (fd6_w >= 0) {
+                                    write_all_best_effort(fd6_w, "native-app-log " + app_id + " " + status + "\n");
                                 }
                             }
                         } else if (stage == "session") {

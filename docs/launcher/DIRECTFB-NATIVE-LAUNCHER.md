@@ -67,7 +67,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Standalone C++ supervisor & reversible boot-time install | Verified on 55A7KAU (RAM trial, watchdog recovery, cold boot, app launch/return, short & deep STR standby, uninstall — see [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
 | Native TV settings parity, pro sub-menus, channel list, tuning profiles & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, flicker-free scalar edits, Bluetooth discovery/confirm, Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`, `Australian DVB-T` `ManualTune`, 7-band EQ, 20pt WB + Color Tuner, `InputRename` round-trip, live channel-table iterator read, and stock Settings handoff + Home return; non-AU tuning profiles and non-empty channel attribute edits host-tested; Ethernet switch / BT unpair skipped on this unit; Parental PIN stays strictly gated/refused) |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, favorites reorder, Apps ambient brand tinting, smooth scroll & focus animations, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
-| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
+| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Verified on 55A7KAU (`mtk9602-hisenseui`) and 100U7SAU `V02.09.50U.Q0311` (`auto-systemui` / MTK9655 — live contributor sweep confirmed `trial` takeover, GPU, remote, catalog, Netflix/YouTube launch + Home return, STR/focus logging, and reboot restore; persistent boot hook and native sideloading under enforcing SELinux remain pending there, and MTK9618 is untested; see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
 Related research included in this PR:
 
@@ -169,16 +169,25 @@ Minimal `app.json` (`schema: 1`):
   `native-app-return` and `alvidaa-ui` shows an actionable toast pointing to
   `app-<id>.log`.
 - **In-UI management:** when one or more sideloaded apps are installed,
-  **Home settings → Sideloaded apps** lists them and lets you remove any
-  sideloaded app directly from the TV (confirmed with a prompt; removes the
-  package directory via the root supervisor, immediately refreshes the catalog,
-  and cleans up staged tile icons).
-- **DirectFB slave tips (verified with Freedoom on 55A7KAU under `runAs: "ui"`):**
-  `dlopen` `libdirectfb-1.4.so.0` (already on `LD_LIBRARY_PATH` via
-  `/vendor/lib/directfb`), call `DirectFBInit`, set options `session=0`,
-  `force-slave`, `no-init-layer`, and `no-sighandler`, call `DirectFBCreate`,
-  and create a 1920×1080 `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`).
-  Clean-room headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
+  **Home settings → Sideloaded apps** lists them; selecting an app opens its
+  management screen showing `id`, `runAs`, and `homeKey` metadata, **View last
+  log** (scrollable read-only tail of `<runtimeDir>/app-<id>.log` published
+  atomically by the supervisor), and **Remove `<name>`** (confirmed with a
+  prompt; removes the package directory via the root supervisor, immediately
+  refreshes the catalog, and cleans up staged tile icons). The same launch,
+  log-viewer, and removal flow works offline in the host software TV emulator
+  (`node backends/directfb-launcher/emulator/cli.cjs`).
+- **Starter SDK & DirectFB slave tips (verified with Freedoom and
+  `native-app-starter` on 55A7KAU under `runAs: "ui"`):** start from the
+  clean-room C11 example in
+  [`backends/directfb-launcher/examples/native-app-starter/`](../../backends/directfb-launcher/examples/native-app-starter/README.md)
+  (with `build.py` cross-builder and SVG icon packaging). It demonstrates
+  `dlopen("libdirectfb-1.4.so.0")` (already on `LD_LIBRARY_PATH` via
+  `/vendor/lib/directfb`), `DirectFBInit`, options `session=0`, `force-slave`,
+  `no-init-layer`, and `no-sighandler`, `DirectFBCreate`, a 1920×1080
+  `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`), remote keys, and
+  optional ALSA chime playback via `dlopen("libasound.so.2")`. Clean-room
+  headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
 - **CLI:** install from a directory or `.tar.gz`, list, or remove (automatically
   handles `+i` immutability on the parent anchor when creating `apps/` for the
   first time):
@@ -285,10 +294,11 @@ hardware-only validation:
    `install-standalone.py --model-profile` remove 55A7KAU hardcoding.
 5. **Remaining (hardware-only):**
    - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** a
-     contributor ran Lane 4 on 100U7SAU `V02.09.50U.Q0311` with a field patch
-     (takeover, GPU, remote, catalogue, Netflix/YouTube launch and Home return).
-     The integrated form, the reboot restore and the boot hook still need a run
-     there; MTK9618 is untested.
+     contributor live-verified the integrated `auto-systemui` profile on
+     100U7SAU `V02.09.50U.Q0311` (`trial` takeover, GPU, remote, catalogue,
+     Netflix/YouTube launch + Home return, STR/focus logging, and reboot
+     restore). Persistent boot hook installation and native sideloading under
+     enforcing SELinux still need a live run on 100U7SAU; MTK9618 is untested.
    - **Remaining hardware edges:** Ethernet switch / Bluetooth unpair (skipped
      on 55A7KAU), non-Australian broadcast tuning profiles, and non-empty
      channel-attribute writes on a TV with tuned channels (see [TODO.md](../../TODO.md)).

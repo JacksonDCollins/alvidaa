@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "id": "starter",
+  "name": "Native Starter",
+  "exec": "bin/starter",
+  "args": [],
+  "libraryPaths": [],
+  "env": {},
+  "runAs": "ui",
+  "homeKey": "sigterm",
+  "icon": "icon.svg"
+}

@@ -1314,6 +1314,38 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(lstat(doomed_dir.c_str(), &st_chk) != 0 && errno == ENOENT);
     assert(lstat((keep_dir + "/keep.txt").c_str(), &st_chk) == 0);
     assert(lstat((outside_dir + "/secret.txt").c_str(), &st_chk) == 0);
+
+    // 7) read_native_app_log_tail() & serialize_native_app_log_json(): missing, ANSI/control stripping,
+    //    >4 KiB tail bounding, >24 line cap, and symlink refusal.
+    const std::string log_rt = tmp + "/log_runtime";
+    assert(mkdir(log_rt.c_str(), 0700) == 0);
+    std::vector<std::string> log_lines;
+    bool log_exists = true;
+    std::string log_err;
+    assert(read_native_app_log_tail(log_rt, "alpha", log_lines, log_exists, log_err));
+    assert(!log_exists && log_lines.empty());
+    assert(!read_native_app_log_tail(log_rt, "../bad", log_lines, log_exists, log_err));
+
+    std::string big_log;
+    for (int i = 0; i < 60; ++i) {
+        big_log += "padding-line-" + std::to_string(i) + " " + std::string(80, 'x') + "\n";
+    }
+    big_log += "\x1b[32mgreen\x1b[0m\tbell\x07\xc3\xa9tail-final\r\n";
+    write_file(log_rt + "/app-alpha.log", big_log, 0644);
+    assert(read_native_app_log_tail(log_rt, "alpha", log_lines, log_exists, log_err));
+    assert(log_exists && log_lines.size() == 24);
+    assert(log_lines.back() == "green  belltail-final");
+    const std::string serialized = serialize_native_app_log_json("alpha", log_lines, log_exists);
+    picojson::value parsed_log;
+    assert(parse_json(serialized, parsed_log) && parsed_log.is<picojson::object>());
+    assert(parsed_log.get<picojson::object>().at("id").get<std::string>() == "alpha");
+    assert(parsed_log.get<picojson::object>().at("exists").get<bool>() == true);
+    assert(parsed_log.get<picojson::object>().at("lines").get<picojson::array>().size() == 24);
+
+    // Symlink log file must be refused (O_NOFOLLOW).
+    write_file(tmp + "/outside.log", "secret\n", 0644);
+    assert(symlink((tmp + "/outside.log").c_str(), (log_rt + "/app-sym.log").c_str()) == 0);
+    assert(!read_native_app_log_tail(log_rt, "sym", log_lines, log_exists, log_err));
 }
 
 int main(int argc, char** argv) {

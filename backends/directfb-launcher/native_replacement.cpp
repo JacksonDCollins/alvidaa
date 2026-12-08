@@ -766,6 +766,12 @@ static int native_action(void*,int kind,const char* id,int physical) {
         if(dprintf(3,"{\"stage\":\"native-app-remove\",\"id\":\"%s\"}\n",app_id.c_str())<0){stopping=1;return 0;}
         return 1;
     }
+    if(kind==6){
+        if(plex_trial||journey_trial||!native_gesture||!is_native_app_route(id))return 0;
+        const std::string app_id=std::string(id).substr(7);
+        if(dprintf(3,"{\"stage\":\"native-app-log\",\"id\":\"%s\"}\n",app_id.c_str())<0){stopping=1;return 0;}
+        return 1;
+    }
     // Scalar writes must use the qualified settings adapter, never send-status-only legacy calls.
     if(kind!=0||!native_gesture||strnlen(id,81)>80)return 0;
     const bool native_app=is_native_app_route(id);
@@ -1366,6 +1372,19 @@ static void service_messages() {
                         ?("Removed "+app_id)
                         :("Failed to remove "+app_id);
                     alvidaa_ui_notify(native_ui,msg.c_str());
+                }
+#endif
+            }else if(line.compare(0,15,"native-app-log ")==0){
+                std::istringstream in(line.substr(15));
+                std::string app_id,status,extra;
+                const bool ok=bool(in>>app_id>>status)&&!(in>>extra)&&
+                    is_native_app_route("native_"+app_id)&&(status=="ok"||status=="empty"||status=="failed");
+                if(!ok){
+                    session->fail("invalid-native-app-log");
+                }
+#ifdef ALVIDAA_NATIVE_UI
+                else if(native_ui&&session->state()==NativeSession::Drawing){
+                    alvidaa_ui_native_log(native_ui,app_id.c_str(),status.c_str());
                 }
 #endif
             }else if(model_service&&line.compare(0,6,"model-")==0){

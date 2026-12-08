@@ -595,6 +595,131 @@ inline bool remove_native_app_dir(const std::string& apps_dir,
     return ok;
 }
 
+inline std::string sanitize_log_line(const std::string& raw, size_t max_chars = 112) {
+    std::string out;
+    out.reserve(std::min(raw.size(), max_chars));
+    for (size_t i = 0; i < raw.size() && out.size() < max_chars; ) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        // Strip ANSI CSI sequences (\x1b[...<final>)
+        if (c == 0x1b && i + 1 < raw.size() && raw[i + 1] == '[') {
+            i += 2;
+            while (i < raw.size()) {
+                unsigned char t = static_cast<unsigned char>(raw[i++]);
+                if (t >= 0x40 && t <= 0x7e) break;
+            }
+            continue;
+        }
+        ++i;
+        if (c == '\t') {
+            out += "  ";
+            if (out.size() > max_chars) out.resize(max_chars);
+        } else if (c >= 0x20 && c <= 0x7e) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+inline bool read_native_app_log_tail(const std::string& runtime_dir,
+                                     const std::string& id,
+                                     std::vector<std::string>& out_lines,
+                                     bool& out_exists,
+                                     std::string& err,
+                                     size_t max_bytes = 4096,
+                                     size_t max_lines = 24) {
+    out_lines.clear();
+    out_exists = false;
+    err.clear();
+    if (runtime_dir.empty() || !is_valid_native_app_id(id)) {
+        err = "invalid app id or runtimeDir";
+        return false;
+    }
+    int dir_fd = open(runtime_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir_fd < 0) {
+        if (errno == ENOENT) return true;
+        err = std::strerror(errno);
+        return false;
+    }
+    const std::string filename = "app-" + id + ".log";
+    int fd = openat(dir_fd, filename.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    close(dir_fd);
+    if (fd < 0) {
+        if (errno == ENOENT) return true;
+        err = std::strerror(errno);
+        return false;
+    }
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+        close(fd);
+        err = "unsafe log file";
+        return false;
+    }
+    bool truncated = false;
+    if (st.st_size > static_cast<off_t>(max_bytes)) {
+        if (lseek(fd, st.st_size - static_cast<off_t>(max_bytes), SEEK_SET) < 0) {
+            close(fd);
+            err = std::strerror(errno);
+            return false;
+        }
+        truncated = true;
+    }
+    std::string raw;
+    char buf[1024];
+    while (raw.size() < max_bytes) {
+        size_t want = std::min(sizeof(buf), max_bytes - raw.size());
+        ssize_t n = read(fd, buf, want);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    close(fd);
+
+    // If we sought into the middle of a line, drop the partial first line.
+    if (truncated) {
+        size_t nl = raw.find('\n');
+        if (nl != std::string::npos && nl + 1 < raw.size()) {
+            raw.erase(0, nl + 1);
+        }
+    }
+
+    std::vector<std::string> lines;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t end = raw.find('\n', pos);
+        if (end == std::string::npos) end = raw.size();
+        std::string segment = raw.substr(pos, end - pos);
+        if (!segment.empty() && segment[segment.size() - 1] == '\r') {
+            segment.erase(segment.size() - 1);
+        }
+        std::string clean = sanitize_log_line(segment);
+        if (!clean.empty()) lines.push_back(clean);
+        pos = (end < raw.size()) ? (end + 1) : raw.size();
+    }
+    if (lines.size() > max_lines) {
+        lines.erase(lines.begin(), lines.begin() + static_cast<std::ptrdiff_t>(lines.size() - max_lines));
+    }
+    out_lines.swap(lines);
+    out_exists = !out_lines.empty();
+    return true;
+}
+
+inline std::string serialize_native_app_log_json(const std::string& id,
+                                                 const std::vector<std::string>& lines,
+                                                 bool exists) {
+    picojson::object doc;
+    doc["version"] = picojson::value(1.0);
+    doc["id"] = picojson::value(id);
+    doc["exists"] = picojson::value(exists);
+    picojson::array arr;
+    arr.reserve(lines.size());
+    for (size_t i = 0; i < lines.size(); ++i) {
+        arr.push_back(picojson::value(lines[i]));
+    }
+    doc["lines"] = picojson::value(arr);
+    return picojson::value(doc).serialize();
+}
+
+
 // Dynamically collect supplemental GIDs from existing root-owned graphics,
 // audio, and input device nodes so runAs="ui" apps work across MTK9602 and
 // MTK9655 without hardcoded per-model GID tables.

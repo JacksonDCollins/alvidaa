@@ -246,6 +246,8 @@ inline bool build_catalog_snapshot(const picojson::value& cloud,
         row["name"] = picojson::value(app.name);
         row["locked"] = picojson::value(false);
         row["launchable"] = picojson::value(true);
+        row["runAs"] = picojson::value(app.run_as);
+        row["homeKey"] = picojson::value(app.home_key);
         std::map<std::string, std::string>::const_iterator icon_it = native_icons.find(app.tile_id);
         if (icon_it != native_icons.end() && is_valid_photo_key(icon_it->second)) {
             row["iconKey"] = picojson::value(icon_it->second);
@@ -344,6 +346,15 @@ public:
 
     bool publish(const std::string& raw_seed) {
         return valid_ && write_atomic_file(state_dir_ + "/catalog.json", raw_seed, 0444, staging_base_);
+    }
+
+    bool publish_native_log(const std::string& body) {
+        return valid_ && write_atomic_file(state_dir_ + "/native-app-log.json", body, 0444, staging_base_);
+    }
+
+    void remove_native_log() {
+        if (!valid_) return;
+        unlink((state_dir_ + "/native-app-log.json").c_str());
     }
 
     bool refresh() {

@@ -231,10 +231,33 @@ int main(int argc, char** argv) {
     if (strcmp(mode, "native_remove") == 0) {
         char buf[512];
         struct pollfd p6 = {6, POLLIN, 0};
+        // 1) Request log tail for quick (pre-seeded log file -> ok) and keep (no log -> empty).
+        write_str(3, "{\"stage\":\"native-app-log\",\"id\":\"quick\"}\n");
+        memset(buf, 0, sizeof(buf));
+        if (poll(&p6, 1, 5000) <= 0) return 130;
+        ssize_t rn = read(6, buf, sizeof(buf) - 1);
+        if (rn <= 0 || strstr(buf, "native-app-log quick ok") == NULL) return 130;
+        {
+            int lf = openat(10, "native-app-log.json", O_RDONLY);
+            if (lf < 0) return 133;
+            char lbuf[512];
+            memset(lbuf, 0, sizeof(lbuf));
+            ssize_t ln = read(lf, lbuf, sizeof(lbuf) - 1);
+            close(lf);
+            if (ln <= 0 || strstr(lbuf, "hello-from-quick") == NULL) return 134;
+        }
+
+        write_str(3, "{\"stage\":\"native-app-log\",\"id\":\"keep\"}\n");
+        memset(buf, 0, sizeof(buf));
+        if (poll(&p6, 1, 5000) <= 0) return 135;
+        rn = read(6, buf, sizeof(buf) - 1);
+        if (rn <= 0 || strstr(buf, "native-app-log keep empty") == NULL) return 135;
+
+        // 2) Remove quick (ok) and missing (failed).
         write_str(3, "{\"stage\":\"native-app-remove\",\"id\":\"quick\"}\n");
         memset(buf, 0, sizeof(buf));
         if (poll(&p6, 1, 5000) <= 0) return 131;
-        ssize_t rn = read(6, buf, sizeof(buf) - 1);
+        rn = read(6, buf, sizeof(buf) - 1);
         if (rn <= 0 || strstr(buf, "native-app-removed quick ok") == NULL) return 131;
 
         write_str(3, "{\"stage\":\"native-app-remove\",\"id\":\"missing\"}\n");
@@ -1635,6 +1658,7 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 'icon': 'icon.rgba',
             }), encoding='utf-8')
 
+        (env['runtime'] / 'app-quick.log').write_text('\x1b[32mhello-from-quick\x1b[0m\nsecond-line\n', encoding='utf-8')
         (env['state'] / 'mock_mode').write_text('native_remove\n', encoding='utf-8')
         stock = self._spawn_stock()
         sup = None
@@ -1656,13 +1680,16 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(ok_marker.exists(), f'native_remove mock_ui did not finish (sup.poll={sup.poll()})')
 
-            # quick removed on disk & immediately dropped from catalog.json; keep remains.
+            # quick removed on disk & immediately dropped from catalog.json; keep remains with runAs/homeKey.
             self.assertFalse((apps_dir / 'quick').exists())
             self.assertTrue((apps_dir / 'keep').exists())
+            self.assertFalse((env['state'] / 'native-app-log.json').exists())
             cat = json.loads((env['state'] / 'catalog.json').read_text(encoding='utf-8'))
-            ids = {a['id'] for a in cat.get('apps', [])}
-            self.assertNotIn('native_quick', ids)
-            self.assertIn('native_keep', ids)
+            by_id = {a['id']: a for a in cat.get('apps', [])}
+            self.assertNotIn('native_quick', by_id)
+            self.assertIn('native_keep', by_id)
+            self.assertEqual(by_id['native_keep'].get('runAs'), 'ui')
+            self.assertEqual(by_id['native_keep'].get('homeKey'), 'sigterm')
             # Only keep's staged photo_*.rgba icon remains in state dir.
             staged = list(env['state'].glob('photo_*.rgba'))
             self.assertEqual(len(staged), 1, f'expected 1 staged icon after removal, got {staged}')
@@ -1671,6 +1698,11 @@ class SupervisorLifecycleTests(unittest.TestCase):
             out, err = sup.communicate(timeout=10)
             self.assertEqual(sup.returncode, 0, f'out={out} err={err}')
             events = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith('{')]
+            log_events = [e for e in events if e.get('stage') == 'native-app-log']
+            self.assertEqual(
+                [(e.get('id'), e.get('status'), e.get('lines')) for e in log_events],
+                [('quick', 'ok', 2), ('keep', 'empty', 0)],
+            )
             rm_events = [e for e in events if e.get('stage') == 'native-app-removed']
             self.assertEqual([(e.get('id'), e.get('ok')) for e in rm_events], [('quick', True), ('missing', False)])
         finally:
