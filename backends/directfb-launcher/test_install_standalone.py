@@ -1505,6 +1505,81 @@ fi
         self.assertTrue((apps_dir / 'hello/run.sh').is_file())
         self.assertEqual(self.backend.list_subdirs(str(apps_dir)), ['hello'])
 
+    def test_native_app_icon_staging_and_validation(self):
+        import struct
+        import zlib
+
+        def make_png(w: int, h: int) -> bytes:
+            def chunk(kind: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', crc)
+            ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
+            raw = b''.join(b'\x00' + (b'\xee\x33\x22\xff' * w) for _ in range(h))
+            return (
+                b'\x89PNG\r\n\x1a\n'
+                + chunk(b'IHDR', ihdr)
+                + chunk(b'IDAT', zlib.compress(raw, 6))
+                + chunk(b'IEND', b'')
+            )
+
+        (self.tools / 'tar').symlink_to(Path('/usr/bin/tar'))
+        (self.tools / 'gzip').symlink_to(Path('/usr/bin/gzip'))
+        self.script('chown', 'exit 0')
+        self.script('sync', 'exit 0')
+        anchor = self.root / 'alvidaa'
+        anchor.mkdir(exist_ok=True)
+        install_dir = anchor / 'directfb'
+        install_dir.mkdir(exist_ok=True)
+        apps_dir = anchor / 'apps'
+        apps_dir.mkdir(exist_ok=True)
+        guard = self.mod.NeverTouchGuard()
+
+        # 1) Pre-built FRA1 icon passes through without extra conversion.
+        pkg_fra = self.root / 'pkg_fra'
+        (pkg_fra / 'assets').mkdir(parents=True)
+        (pkg_fra / 'run.sh').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (pkg_fra / 'run.sh').chmod(0o755)
+        fra1 = b'FRA1' + (2).to_bytes(4, 'little') + (2).to_bytes(4, 'little') + (b'\x11\x22\x33\xff' * 4)
+        (pkg_fra / 'assets/tile.rgba').write_bytes(fra1)
+        (pkg_fra / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'fraapp', 'name': 'FRA App', 'exec': 'run.sh', 'icon': 'assets/tile.rgba',
+        }), encoding='utf-8')
+        with patch.object(self.backend, 'check_rollback_paths'):
+            res_fra = self.mod.do_install_app(pkg_fra, str(apps_dir), str(install_dir), self.backend, guard)
+        self.assertTrue(res_fra['ok'])
+        self.assertTrue(res_fra['iconStaged'])
+        self.assertEqual((apps_dir / 'fraapp/assets/tile.rgba').read_bytes(), fra1)
+        self.assertFalse((apps_dir / 'fraapp/icon.rgba').exists())
+
+        # 2) PNG icon converts on host into valid FRA1/FRA2 staged as icon.rgba.
+        pkg_png = self.root / 'pkg_png'
+        pkg_png.mkdir()
+        (pkg_png / 'run.sh').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (pkg_png / 'run.sh').chmod(0o755)
+        (pkg_png / 'doom.png').write_bytes(make_png(16, 16))
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'doom.png',
+        }), encoding='utf-8')
+        with patch.object(self.backend, 'check_rollback_paths'):
+            res_png = self.mod.do_install_app(pkg_png, str(apps_dir), str(install_dir), self.backend, guard)
+        self.assertTrue(res_png['ok'])
+        self.assertTrue(res_png['iconStaged'])
+        staged_rgba = (apps_dir / 'pngapp/icon.rgba').read_bytes()
+        self.assertTrue(self.mod._is_valid_fra_icon(staged_rgba))
+
+        # 3) Missing or symlink icon path is rejected cleanly.
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'missing.png',
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'icon does not exist'):
+            self.mod.validate_native_app_dir(pkg_png)
+        (pkg_png / 'link.png').symlink_to(pkg_png / 'doom.png')
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'link.png',
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'icon does not exist'):
+            self.mod.validate_native_app_dir(pkg_png)
+
 
 if __name__ == '__main__':
     unittest.main()

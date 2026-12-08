@@ -45,6 +45,22 @@ static const size_t kMaxNativeApps = 64;
 static const size_t kMaxNativeAppArgs = 32;
 static const size_t kMaxNativeAppLibPaths = 8;
 static const size_t kMaxNativeAppEnv = 32;
+static const size_t kMaxNativeIconBytes = 524288;
+
+inline bool is_valid_fra_icon_bytes(const std::string& raw) {
+    if (raw.size() < 12 || raw.size() > kMaxNativeIconBytes) return false;
+    const bool is_fra1 = (raw.compare(0, 4, "FRA1") == 0);
+    const bool is_fra2 = (raw.compare(0, 4, "FRA2") == 0);
+    if (!is_fra1 && !is_fra2) return false;
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(raw.data());
+    uint32_t w = uint32_t(b[4]) | (uint32_t(b[5]) << 8) | (uint32_t(b[6]) << 16) | (uint32_t(b[7]) << 24);
+    uint32_t h = uint32_t(b[8]) | (uint32_t(b[9]) << 8) | (uint32_t(b[10]) << 16) | (uint32_t(b[11]) << 24);
+    if (w == 0 || h == 0 || w > 512 || h > 512) return false;
+    if (is_fra1) {
+        return raw.size() == 12u + size_t(w) * size_t(h) * 4u;
+    }
+    return raw.size() > 12u;
+}
 
 inline bool is_valid_native_app_id(const std::string& id) {
     if (id.empty() || id.size() > 48) return false;
@@ -123,7 +139,8 @@ struct NativeAppManifest {
     std::map<std::string, std::string> env;
     std::string run_as;         // "ui" (default) | "root"
     std::string home_key;       // "sigterm" (default) | "ignore"
-    std::string icon_rel;       // Optional relative path (reserved for future icon staging)
+    std::string icon_rel;       // Optional relative path from app.json
+    std::string icon_abs;       // Resolved canonical FRA1/FRA2 .rgba icon inside app_dir (optional)
 
     NativeAppManifest() : valid(false), run_as("ui"), home_key("sigterm") {}
 };
@@ -370,6 +387,39 @@ inline bool load_native_app_manifest(const std::string& apps_dir,
         m.icon_rel = icon_it->second.get<std::string>();
     }
 
+    auto try_icon = [&](const std::string& rel) -> bool {
+        if (rel.empty()) return false;
+        const std::string cand = real_app_dir + "/" + rel;
+        struct stat lst = {};
+        if (lstat(cand.c_str(), &lst) != 0 || !S_ISREG(lst.st_mode) ||
+            lst.st_nlink != 1 || (lst.st_mode & 0002) != 0 ||
+            lst.st_size < 12 || static_cast<size_t>(lst.st_size) > kMaxNativeIconBytes ||
+            (enforce_ownership && lst.st_uid != trusted_uid)) {
+            return false;
+        }
+        std::string real_icon, ierr;
+        if (!resolve_real_path_checked(cand, trusted_uid, enforce_ownership, real_icon, ierr) ||
+            !path_within_dir(real_icon, real_app_dir, false)) {
+            return false;
+        }
+        FileReadPolicy ip;
+        ip.max_bytes = kMaxNativeIconBytes;
+        ip.check_uid = enforce_ownership;
+        ip.uid = trusted_uid;
+        ip.check_nlink_one = true;
+        ip.forbidden_mode_bits = 0002;
+        ip.require_utf8 = false;
+        std::string ibytes;
+        if (!read_file_checked(real_icon, ip, ibytes) || !is_valid_fra_icon_bytes(ibytes)) {
+            return false;
+        }
+        m.icon_abs = real_icon;
+        return true;
+    };
+    if (!try_icon(m.icon_rel)) {
+        try_icon("icon.rgba");
+    }
+
     m.valid = true;
     out = m;
     return true;
@@ -562,6 +612,7 @@ public:
             generation_ = gen;
             child_pid_ = -1;
             child_exited_early_ = false;
+            return_status_.clear();
             home_held_ = false;
             killing_ = false;
             sigkill_sent_ = false;
@@ -606,6 +657,7 @@ public:
             if (!load_native_app_manifest(cfg_.apps_dir, manifest_.id, cfg_.trusted_uid,
                                           cfg_.enforce_ownership, fresh, err)) {
                 log_spawn_failed(manifest_.id, 0, err);
+                return_status_ = "spawn-failed";
                 child_exited_early_ = true;
                 phase_ = Activating;
                 send_line("launch " + std::to_string(generation_) + " 1\n");
@@ -622,6 +674,9 @@ public:
             if (pid <= 0) {
                 log_spawn_failed(manifest_.id, spawn_err,
                                  spawn_err ? std::strerror(spawn_err) : "spawn-failed");
+                return_status_ = (spawn_err > 0 && spawn_err < 1000)
+                    ? ("spawn-failed:" + std::to_string(spawn_err))
+                    : std::string("spawn-failed");
                 child_pid_ = -1;
                 child_exited_early_ = true;
             } else {
@@ -725,6 +780,17 @@ public:
         pid_t w = do_waitpid(child_pid_, &st, WNOHANG);
         if (w == child_pid_) {
             log_exit(st);
+            if (killing_) {
+                return_status_.clear();
+            } else if (WIFEXITED(st)) {
+                int ec = WEXITSTATUS(st);
+                if (ec != 0) return_status_ = "exit:" + std::to_string(ec);
+                else return_status_.clear();
+            } else if (WIFSIGNALED(st)) {
+                int sig = WTERMSIG(st);
+                if (sig > 0 && sig <= 64) return_status_ = "signal:" + std::to_string(sig);
+                else return_status_.clear();
+            }
             child_pid_ = -1;
             if (phase_ == Running) {
                 begin_return();
@@ -804,7 +870,11 @@ private:
 
     void begin_return() {
         phase_ = Returning;
-        send_line("native-app-return " + std::to_string(generation_) + " " + route_ + "\n");
+        if (return_status_.empty()) {
+            send_line("native-app-return " + std::to_string(generation_) + " " + route_ + "\n");
+        } else {
+            send_line("native-app-return " + std::to_string(generation_) + " " + route_ + " " + return_status_ + "\n");
+        }
     }
 
     void log_refused(const std::string& id, uint32_t gen, const std::string& reason) {
@@ -847,6 +917,7 @@ private:
         manifest_ = NativeAppManifest();
         child_pid_ = -1;
         child_exited_early_ = false;
+        return_status_.clear();
         home_held_ = false;
         killing_ = false;
         sigkill_sent_ = false;
@@ -1009,6 +1080,7 @@ private:
     NativeAppManifest manifest_;
     pid_t child_pid_;
     bool child_exited_early_;
+    std::string return_status_;
     bool home_held_;
     bool killing_;
     bool sigkill_sent_;

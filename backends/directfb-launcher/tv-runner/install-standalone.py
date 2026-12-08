@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -2018,6 +2019,121 @@ DISALLOWED_NATIVE_ENV_KEYS = frozenset({
 })
 MAX_NATIVE_APP_FILES = 2048
 MAX_NATIVE_APP_BYTES = 128 * 1024 * 1024
+MAX_NATIVE_ICON_SRC_BYTES = 4 * 1024 * 1024
+MAX_NATIVE_ICON_OUT_BYTES = 512 * 1024
+NATIVE_ICON_MAX_DIM = 160
+
+
+def _is_valid_fra_icon(raw: bytes) -> bool:
+    if len(raw) < 12 or len(raw) > MAX_NATIVE_ICON_OUT_BYTES:
+        return False
+    magic = raw[:4]
+    if magic not in (b'FRA1', b'FRA2'):
+        return False
+    w = int.from_bytes(raw[4:8], 'little')
+    h = int.from_bytes(raw[8:12], 'little')
+    if w < 1 or w > 512 or h < 1 or h > 512:
+        return False
+    expected = w * h * 4
+    if magic == b'FRA1':
+        return len(raw) == 12 + expected
+    if len(raw) <= 12:
+        return False
+    try:
+        return len(zlib.decompress(raw[12:], 15, expected + 1)) == expected
+    except zlib.error:
+        return False
+
+
+def _encode_fra_from_rgba(rgba: bytes, width: int, height: int) -> bytes:
+    bgra = bytearray(len(rgba))
+    bgra[0::4] = rgba[2::4]
+    bgra[1::4] = rgba[1::4]
+    bgra[2::4] = rgba[0::4]
+    bgra[3::4] = rgba[3::4]
+    hdr_dims = width.to_bytes(4, 'little') + height.to_bytes(4, 'little')
+    comp = zlib.compress(bytes(bgra), level=9)
+    if len(comp) < len(bgra):
+        return b'FRA2' + hdr_dims + comp
+    return b'FRA1' + hdr_dims + bytes(bgra)
+
+
+def _convert_native_icon_to_fra(src: Path, dest: Path, max_dim: int = NATIVE_ICON_MAX_DIM) -> None:
+    src_img = src
+    tmp_png: Path | None = None
+    try:
+        if src.suffix.lower() == '.svg':
+            rsvg = shutil.which('rsvg-convert')
+            if not rsvg:
+                raise ValueError(
+                    f'SVG icon {src.name!r} requires rsvg-convert on PATH '
+                    '(or provide a PNG/JPEG/FRA1/FRA2 icon)'
+                )
+            tmp_png = dest.with_suffix('.svg.png')
+            res = subprocess.run(
+                [rsvg, '-w', str(max_dim), '-h', str(max_dim), '--keep-aspect-ratio', '-o', str(tmp_png), str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not tmp_png.is_file():
+                detail = (res.stderr or res.stdout or '').strip()
+                raise ValueError(f'Failed to rasterize SVG icon {src.name!r}: {detail or res.returncode}')
+            src_img = tmp_png
+
+        converted = False
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+
+        if Image is not None:
+            with Image.open(src_img) as im:
+                if im.width < 1 or im.height < 1 or im.width > 4096 or im.height > 4096:
+                    raise ValueError(f'Icon dimensions out of bounds: {im.width}x{im.height}')
+                if im.width > max_dim or im.height > max_dim:
+                    if im.width * max_dim > im.height * max_dim:
+                        tw = max_dim
+                        th = max(1, im.height * max_dim // im.width)
+                    else:
+                        th = max_dim
+                        tw = max(1, im.width * max_dim // im.height)
+                    resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', 1)
+                    im = im.convert('RGBA').resize((tw, th), resample)
+                else:
+                    im = im.convert('RGBA')
+                fra = _encode_fra_from_rgba(im.tobytes(), im.width, im.height)
+                dest.write_bytes(fra)
+                converted = True
+        else:
+            img_tool_dir = HERE.parent / 'fmtv/image'
+            go_bin = shutil.which('go')
+            if go_bin and (img_tool_dir / 'main.go').is_file():
+                res = subprocess.run(
+                    [go_bin, 'run', '.', '--compress', str(src_img.resolve()), str(dest.resolve()),
+                     str(max_dim), str(max_dim)],
+                    cwd=str(img_tool_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode != 0 or not dest.is_file():
+                    detail = (res.stderr or res.stdout or '').strip()
+                    raise ValueError(f'Failed to convert icon {src.name!r}: {detail or res.returncode}')
+                converted = True
+
+        if not converted:
+            raise ValueError(
+                f'Cannot convert icon {src.name!r}: install Pillow (pip install Pillow) or Go, '
+                'or provide a pre-converted FRA1/FRA2 .rgba icon'
+            )
+        out_raw = dest.read_bytes()
+        if not _is_valid_fra_icon(out_raw):
+            raise ValueError(f'Converted icon {src.name!r} failed FRA1/FRA2 validation (size={len(out_raw)})')
+    finally:
+        if tmp_png is not None:
+            with contextlib.suppress(OSError):
+                tmp_png.unlink()
 
 
 def _is_safe_native_rel_path(rel: str, max_len: int = 160) -> bool:
@@ -2091,7 +2207,8 @@ def extract_native_app_package(source: Path, dest_dir: Path) -> Path:
     raise SystemExit(f'No app.json found in {source}')
 
 
-def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False) -> tuple[dict, list[dict]]:
+def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False,
+                            work_dir: Path | None = None) -> tuple[dict, list[dict]]:
     manifest_path = pkg_dir / 'app.json'
     if not manifest_path.is_file() or manifest_path.is_symlink():
         raise ValueError(f'Missing regular app.json in {pkg_dir}')
@@ -2161,8 +2278,31 @@ def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False) -> t
     if home_key not in ('sigterm', 'ignore'):
         raise ValueError(f'app.json homeKey must be "sigterm" or "ignore", got {home_key!r}')
     icon_rel = doc.get('icon')
-    if icon_rel is not None and not _is_safe_native_rel_path(icon_rel):
-        raise ValueError(f'Invalid app.json icon path: {icon_rel!r}')
+    icon_staged = False
+    converted_icon_path: Path | None = None
+    if icon_rel is not None:
+        if not _is_safe_native_rel_path(icon_rel):
+            raise ValueError(f'Invalid app.json icon path: {icon_rel!r}')
+        icon_path = pkg_dir / icon_rel
+        if icon_path.is_symlink() or not icon_path.is_file():
+            raise ValueError(f'app.json icon does not exist as a regular file: {icon_rel!r}')
+        if pkg_root not in icon_path.resolve().parents:
+            raise ValueError(f'app.json icon escapes package directory: {icon_rel!r}')
+        if icon_path.lstat().st_size > MAX_NATIVE_ICON_SRC_BYTES:
+            raise ValueError(f'app.json icon exceeds 4 MiB limit: {icon_rel!r}')
+        icon_raw = icon_path.read_bytes()
+        if _is_valid_fra_icon(icon_raw):
+            icon_staged = True
+        elif work_dir is not None:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            converted_icon_path = work_dir / 'icon.rgba'
+            _convert_native_icon_to_fra(icon_path, converted_icon_path)
+            icon_staged = True
+    else:
+        default_icon = pkg_dir / 'icon.rgba'
+        if default_icon.is_file() and not default_icon.is_symlink():
+            if _is_valid_fra_icon(default_icon.read_bytes()):
+                icon_staged = True
 
     exec_norm = posixpath.normpath(exec_rel)
     files: list[dict] = []
@@ -2182,6 +2322,8 @@ def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False) -> t
             rel = fp.relative_to(pkg_dir).as_posix()
             if not _is_safe_native_rel_path(rel, max_len=240):
                 raise ValueError(f'Unsafe relative file path in package: {rel!r}')
+            if converted_icon_path is not None and rel == 'icon.rgba':
+                continue
             st = fp.lstat()
             total_bytes += st.st_size
             if len(files) >= MAX_NATIVE_APP_FILES or total_bytes > MAX_NATIVE_APP_BYTES:
@@ -2194,6 +2336,18 @@ def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False) -> t
                 'size': st.st_size,
             })
 
+    if converted_icon_path is not None:
+        ist = converted_icon_path.lstat()
+        total_bytes += ist.st_size
+        if len(files) >= MAX_NATIVE_APP_FILES or total_bytes > MAX_NATIVE_APP_BYTES:
+            raise ValueError('Native app package exceeds file count or size limit')
+        files.append({
+            'rel': 'icon.rgba',
+            'src': converted_icon_path,
+            'mode': 0o644,
+            'size': ist.st_size,
+        })
+
     summary = {
         'id': app_id,
         'tileId': f'native_{app_id}',
@@ -2203,6 +2357,7 @@ def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False) -> t
         'runAs': run_as,
         'homeKey': home_key,
         'libraryPaths': lib_paths,
+        'iconStaged': icon_staged,
         'fileCount': len(files),
         'totalBytes': total_bytes,
     }
@@ -2220,9 +2375,15 @@ def do_install_app(source: Path, apps_dir: str, install_dir: str, backend,
                    guard: NeverTouchGuard, *, allow_any_arch: bool = False) -> dict:
     apps_dir = guard.assert_allowed(apps_dir)
     with tempfile.TemporaryDirectory(prefix='alvidaa-app-pkg-') as tmp:
-        pkg_dir = extract_native_app_package(source, Path(tmp))
+        tmp_path = Path(tmp)
+        extract_dir = tmp_path / 'pkg'
+        extract_dir.mkdir()
+        icon_work = tmp_path / 'icon'
+        pkg_dir = extract_native_app_package(source, extract_dir)
         try:
-            summary, files = validate_native_app_dir(pkg_dir, allow_any_arch=allow_any_arch)
+            summary, files = validate_native_app_dir(
+                pkg_dir, allow_any_arch=allow_any_arch, work_dir=icon_work
+            )
         except ValueError as exc:
             raise SystemExit(f'Invalid native app package: {exc}') from exc
 

@@ -75,7 +75,8 @@ inline bool build_catalog_snapshot(const picojson::value& cloud,
                                    std::string& out_json,
                                    const std::vector<SideLoadedTile>& side_loaded = std::vector<SideLoadedTile>(),
                                    size_t* skipped_rows = nullptr,
-                                   const std::vector<NativeAppManifest>& native_apps = std::vector<NativeAppManifest>()) {
+                                   const std::vector<NativeAppManifest>& native_apps = std::vector<NativeAppManifest>(),
+                                   const std::map<std::string, std::string>& native_icons = std::map<std::string, std::string>()) {
     size_t skipped = 0;
     if (!cloud.is<picojson::object>() || !installed.is<picojson::object>() ||
         !backup.is<picojson::object>() || !locked.is<picojson::object>() ||
@@ -245,6 +246,10 @@ inline bool build_catalog_snapshot(const picojson::value& cloud,
         row["name"] = picojson::value(app.name);
         row["locked"] = picojson::value(false);
         row["launchable"] = picojson::value(true);
+        std::map<std::string, std::string>::const_iterator icon_it = native_icons.find(app.tile_id);
+        if (icon_it != native_icons.end() && is_valid_photo_key(icon_it->second)) {
+            row["iconKey"] = picojson::value(icon_it->second);
+        }
         order.push_back(app.tile_id);
         apps_map[app.tile_id] = row;
     }
@@ -372,15 +377,17 @@ public:
 
         std::vector<NativeAppManifest> native_list;
         size_t native_refused = 0;
+        std::map<std::string, std::string> native_icons;
         if (!native_apps_dir_.empty()) {
             scan_native_apps(native_apps_dir_, native_apps_uid_, paths_.enforce_ownership,
                              native_list, &native_refused);
+            stage_native_icons(native_list, native_icons);
         }
 
         std::string json;
         size_t skipped = 0;
         if (!build_catalog_snapshot(cloud, installed, backup, locked, hotel, seed_, artwork_, launch, json,
-                                    tiles, &skipped, native_list)) {
+                                    tiles, &skipped, native_list, native_icons)) {
             return false;
         }
         skipped_rows_ = skipped;
@@ -396,6 +403,40 @@ public:
     }
 
 private:
+    void stage_native_icons(const std::vector<NativeAppManifest>& native_list,
+                            std::map<std::string, std::string>& out_icons) {
+        std::set<std::string> active_keys;
+        for (size_t i = 0; i < native_list.size() && i < kMaxNativeApps; ++i) {
+            const NativeAppManifest& app = native_list[i];
+            if (!app.valid || app.icon_abs.empty()) continue;
+            FileReadPolicy ip;
+            ip.max_bytes = kMaxNativeIconBytes;
+            ip.check_uid = paths_.enforce_ownership;
+            ip.uid = native_apps_uid_;
+            ip.check_nlink_one = true;
+            ip.forbidden_mode_bits = 0002;
+            ip.require_utf8 = false;
+            std::string raw;
+            if (!read_file_checked(app.icon_abs, ip, raw) || !is_valid_fra_icon_bytes(raw)) continue;
+            const std::string key = "photo_" + sha256_hex(raw);
+            if (!is_valid_photo_key(key)) continue;
+            const std::string dst = state_dir_ + "/" + key + ".rgba";
+            struct stat st = {};
+            bool already_staged = (lstat(dst.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                                   static_cast<size_t>(st.st_size) == raw.size());
+            if (!already_staged && !write_atomic_file(dst, raw, 0444, staging_base_)) continue;
+            out_icons[app.tile_id] = key;
+            active_keys.insert(key);
+        }
+        for (std::set<std::string>::const_iterator it = staged_native_icon_keys_.begin();
+             it != staged_native_icon_keys_.end(); ++it) {
+            if (active_keys.find(*it) == active_keys.end()) {
+                unlink((state_dir_ + "/" + *it + ".rgba").c_str());
+            }
+        }
+        staged_native_icon_keys_.swap(active_keys);
+    }
+
     bool read_vendor(const std::string& path, uid_t uid, gid_t gid, bool optional, picojson::value& out,
                      bool allow_alt_uid = false, uid_t alt_uid = 0) const {
         FileReadPolicy p;
@@ -438,6 +479,7 @@ private:
     size_t native_apps_refused_;
     std::string previous_;
     std::map<std::string, std::string> artwork_;
+    std::set<std::string> staged_native_icon_keys_;
 };
 
 }  // namespace supervisor

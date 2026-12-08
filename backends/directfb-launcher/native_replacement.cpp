@@ -569,6 +569,44 @@ public:
     }
 };
 
+static bool parse_native_return_status(const std::string& route,const std::string& status,std::string& notice) {
+    notice.clear();
+    if(status.empty()||status=="ok")return true;
+    const std::string app_id=route.compare(0,7,"native_")==0?route.substr(7):route;
+    auto parse_u=[](const std::string& s,unsigned lo,unsigned hi,unsigned& out)->bool{
+        if(s.empty()||s.size()>4)return false;
+        unsigned v=0;
+        for(char c:s){if(c<'0'||c>'9')return false;v=v*10+unsigned(c-'0');}
+        if(v<lo||v>hi)return false;
+        out=v;
+        return true;
+    };
+    if(status=="spawn-failed"){
+        notice="Failed to start "+app_id+" (see app-"+app_id+".log)";
+        return true;
+    }
+    if(status.compare(0,13,"spawn-failed:")==0){
+        unsigned err=0;
+        if(!parse_u(status.substr(13),1,999,err))return false;
+        const char* es=std::strerror(int(err));
+        notice="Failed to start "+app_id+" ("+(es&&*es?std::string(es):"errno "+std::to_string(err))+")";
+        return true;
+    }
+    if(status.compare(0,5,"exit:")==0){
+        unsigned code=0;
+        if(!parse_u(status.substr(5),1,255,code))return false;
+        notice=app_id+" exited with code "+std::to_string(code)+" (see app-"+app_id+".log)";
+        return true;
+    }
+    if(status.compare(0,7,"signal:")==0){
+        unsigned sig=0;
+        if(!parse_u(status.substr(7),1,64,sig))return false;
+        notice=app_id+" crashed (signal "+std::to_string(sig)+" - see app-"+app_id+".log)";
+        return true;
+    }
+    return false;
+}
+
 #ifndef ALVIDAA_REPLACEMENT_TEST
 #include "native_model_service.hpp"
 #ifdef ALVIDAA_NATIVE_UI
@@ -1275,6 +1313,9 @@ static int cancelled() {
 #endif
     return session&&session->state()==NativeSession::Releasing;
 }
+#ifdef ALVIDAA_NATIVE_UI
+static std::string pending_native_return_notice;
+#endif
 static void service_messages() {
     if(!session)return;
     static std::string line;
@@ -1290,14 +1331,19 @@ static void service_messages() {
 #endif
             if(line.compare(0,18,"native-app-return ")==0){
                 std::istringstream in(line.substr(18));
-                std::string gs,route,extra;
+                std::string gs,route,status,extra,notice;
                 uint64_t g=0;
-                bool ok=bool(in>>gs>>route)&&!(in>>extra)&&!gs.empty()&&is_native_app_route(route);
+                bool ok=bool(in>>gs>>route);
+                if(ok&&(in>>status)){if(in>>extra)ok=false;}
+                ok=ok&&!gs.empty()&&is_native_app_route(route)&&parse_native_return_status(route,status,notice);
                 for(char c:gs){if(c<'0'||c>'9'||g>(UINT64_MAX-unsigned(c-'0'))/10){ok=false;break;}g=g*10+unsigned(c-'0');}
                 if(!ok||g>UINT_MAX||session->state()!=NativeSession::Native||
                    session->generation()!=unsigned(g)||session->selection()!=route){
                     session->fail("invalid-native-app-return");
                 }else{
+#ifdef ALVIDAA_NATIVE_UI
+                    pending_native_return_notice=notice;
+#endif
                     session->returned(unsigned(g),route,session->return_sequence()+1,true);
                 }
             }else if(model_service&&line.compare(0,6,"model-")==0){
@@ -1794,6 +1840,10 @@ int main(int argc,char** argv) {
                     alvidaa_ui_set_announce(native_ui,native_announce);
                     alvidaa_ui_set_settings_reader(native_ui,native_read_setting);
                     alvidaa_ui_resume(native_ui);
+                    if(native_ui&&!pending_native_return_notice.empty()){
+                        alvidaa_ui_notify(native_ui,pending_native_return_notice.c_str());
+                        pending_native_return_notice.clear();
+                    }
                     if(native_ui){
                         launcher_presentation guarded=*alvidaa_ui_presentation(native_ui);
                         guarded.prepare_release=native_prepare_release;

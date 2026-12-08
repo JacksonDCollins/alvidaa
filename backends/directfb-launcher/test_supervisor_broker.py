@@ -965,6 +965,11 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(mkdir((apps_dir + "/alpha/bin").c_str(), 0755) == 0);
     assert(mkdir((apps_dir + "/alpha/lib").c_str(), 0755) == 0);
     write_file(apps_dir + "/alpha/bin/run", "#!/bin/sh\nexit 0\n", 0755);
+    std::string fra1_icon("FRA1", 4);
+    const unsigned char fra1_dims[8] = {2, 0, 0, 0, 2, 0, 0, 0};
+    fra1_icon.append(reinterpret_cast<const char*>(fra1_dims), 8);
+    fra1_icon.append(16, '\x7f');
+    write_file(apps_dir + "/alpha/icon.rgba", fra1_icon, 0644);
     write_file(apps_dir + "/alpha/app.json",
                R"({"schema":1,"id":"alpha","name":"Alpha App","exec":"bin/run","args":["--fast"],"libraryPaths":["lib"],"env":{"FOO":"bar"},"runAs":"root","homeKey":"ignore","icon":"icon.png"})",
                0644);
@@ -1007,11 +1012,13 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(scanned[0].id == "alpha" && scanned[0].tile_id == "native_alpha" &&
            scanned[0].run_as == "root" && scanned[0].home_key == "ignore" &&
            scanned[0].args.size() == 1 && scanned[0].library_paths.size() == 1 &&
-           scanned[0].env.at("FOO") == "bar");
+           scanned[0].env.at("FOO") == "bar" && !scanned[0].icon_abs.empty());
     assert(scanned[1].id == "beta" && scanned[1].tile_id == "native_beta" &&
-           scanned[1].run_as == "ui" && scanned[1].home_key == "sigterm");
+           scanned[1].run_as == "ui" && scanned[1].home_key == "sigterm" &&
+           scanned[1].icon_abs.empty());
 
-    // 3) NativeCatalog includes native_<id> tiles as launchable and unlocked.
+    // 3) NativeCatalog includes native_<id> tiles as launchable and unlocked,
+    // stages valid FRA icons as photo_<sha256>.rgba, and cleans them up on removal.
     const std::string cat_state = tmp + "/native_cat_state";
     assert(mkdir(cat_state.c_str(), 0700) == 0);
     CatalogPaths cp;
@@ -1031,20 +1038,39 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(parse_json(read_file(cat_state + "/catalog.json"), pub) && pub.is<picojson::object>());
     const picojson::array& apps = pub.get<picojson::object>().at("apps").get<picojson::array>();
     bool saw_alpha = false, saw_beta = false;
+    std::string alpha_icon_key;
     for (size_t i = 0; i < apps.size(); ++i) {
         const picojson::object& a = apps[i].get<picojson::object>();
         const std::string id = a.at("id").get<std::string>();
         if (id == "native_alpha") {
             assert(a.at("name").get<std::string>() == "Alpha App");
             assert(a.at("launchable").get<bool>() && !a.at("locked").get<bool>());
+            assert(a.count("iconKey") == 1);
+            alpha_icon_key = a.at("iconKey").get<std::string>();
+            assert(alpha_icon_key.compare(0, 6, "photo_") == 0);
+            assert(read_file(cat_state + "/" + alpha_icon_key + ".rgba") == fra1_icon);
             saw_alpha = true;
         } else if (id == "native_beta") {
             assert(a.at("name").get<std::string>() == "Beta App");
             assert(a.at("launchable").get<bool>() && !a.at("locked").get<bool>());
+            assert(a.count("iconKey") == 0);
             saw_beta = true;
         }
     }
     assert(saw_alpha && saw_beta);
+    // Removing icon.rgba drops iconKey and unlinks the staged photo_<sha256>.rgba.
+    assert(unlink((apps_dir + "/alpha/icon.rgba").c_str()) == 0);
+    assert(cat.refresh());
+    struct stat stale_st = {};
+    assert(lstat((cat_state + "/" + alpha_icon_key + ".rgba").c_str(), &stale_st) != 0);
+    assert(parse_json(read_file(cat_state + "/catalog.json"), pub) && pub.is<picojson::object>());
+    const picojson::array& apps2 = pub.get<picojson::object>().at("apps").get<picojson::array>();
+    for (size_t i = 0; i < apps2.size(); ++i) {
+        const picojson::object& a = apps2[i].get<picojson::object>();
+        if (a.at("id").get<std::string>() == "native_alpha") {
+            assert(a.count("iconKey") == 0);
+        }
+    }
 
     // 4) NativeAppRunner lifecycle tests (mocked spawn/kill/waitpid).
     std::vector<std::string> sent;
@@ -1190,7 +1216,7 @@ static void test_native_apps_and_runner(const std::string& tmp) {
                NativeAppRunner::parse_native_home_key(kv.get<picojson::object>(), km) == 0 && !km);
     }
 
-    // 4e) Spawn failure still returns cleanly to launcher without wedging.
+    // 4e) Spawn failure returns cleanly with spawn-failed:<errno> status token.
     forced_spawn_err = ENOENT;
     assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":5,\"detail\":\"native_beta\"}"));
     assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":5,\"detail\":\"native_beta\"}"));
@@ -1198,8 +1224,37 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(sent.back() == "launch 5 1\n" && runner.child_pid() == -1);
     assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":5,\"detail\":\"native_beta\"}"));
     assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":5,\"detail\":\"native_beta\"}"));
-    assert(sent.back() == "native-app-return 5 native_beta\n");
+    assert(sent.back() == "native-app-return 5 native_beta spawn-failed:" + std::to_string(ENOENT) + "\n");
     assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":6,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 4f) Non-zero exit emits exit:<code> status token.
+    forced_spawn_err = 0;
+    child_exited = false;
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":6,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":6,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":6,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":6,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":6,\"detail\":\"native_alpha\"}"));
+    child_exited = true;
+    child_status = (7 << 8);
+    runner.tick(now + 40);
+    assert(sent.back() == "native-app-return 6 native_alpha exit:7\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":7,\"detail\":\"launcher\"}"));
+    assert(!runner.is_active());
+
+    // 4g) Unexpected signal crash emits signal:<sig> status token.
+    child_exited = false;
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":7,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":7,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"launch\",\"generation\":7,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"state\",\"generation\":7,\"detail\":\"native_alpha\"}"));
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":7,\"detail\":\"native_alpha\"}"));
+    child_exited = true;
+    child_status = SIGSEGV;
+    runner.tick(now + 50);
+    assert(sent.back() == "native-app-return 7 native_alpha signal:" + std::to_string(SIGSEGV) + "\n");
+    assert(send_session(runner, "{\"stage\":\"session\",\"action\":\"phase\",\"generation\":8,\"detail\":\"launcher\"}"));
     assert(!runner.is_active());
 
     // 5) NativeBroker ignores native_* generations cleanly and still launches stock apps afterwards.

@@ -284,6 +284,26 @@ int main() {
         assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 0);
         assert(app.next(&k, &down) == 0);
     }
+
+    // 6) parse_native_return_status formats actionable notices and rejects malformed tokens.
+    {
+        std::string notice;
+        assert(parse_native_return_status("native_doom", "", notice) && notice.empty());
+        assert(parse_native_return_status("native_doom", "ok", notice) && notice.empty());
+        assert(parse_native_return_status("native_doom", "spawn-failed", notice) &&
+               notice.find("Failed to start doom") != std::string::npos);
+        assert(parse_native_return_status("native_doom", "spawn-failed:2", notice) &&
+               notice.find("Failed to start doom") != std::string::npos);
+        assert(parse_native_return_status("native_doom", "exit:7", notice) &&
+               notice == "doom exited with code 7 (see app-doom.log)");
+        assert(parse_native_return_status("native_doom", "signal:11", notice) &&
+               notice == "doom crashed (signal 11 - see app-doom.log)");
+        assert(!parse_native_return_status("native_doom", "exit:0", notice));
+        assert(!parse_native_return_status("native_doom", "exit:256", notice));
+        assert(!parse_native_return_status("native_doom", "signal:0", notice));
+        assert(!parse_native_return_status("native_doom", "signal:65", notice));
+        assert(!parse_native_return_status("native_doom", "bogus", notice));
+    }
     return 0;
 }
 '''
