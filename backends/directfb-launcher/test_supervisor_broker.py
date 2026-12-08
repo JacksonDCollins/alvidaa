@@ -1282,6 +1282,38 @@ static void test_native_apps_and_runner(const std::string& tmp) {
     assert(!broker.failed());
     assert(broker.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":2,\"detail\":\"100\"}"));
     assert(bsent.back() == "model-snapshot 2\n");
+
+    // 6) PWD is rejected in user-supplied env and remove_native_app_dir safely removes only valid nested app dirs.
+    assert(!is_safe_native_env_kv("PWD", "/tmp"));
+    const std::string rm_root = tmp + "/rm_apps";
+    assert(mkdir(rm_root.c_str(), 0755) == 0);
+    const std::string keep_dir = rm_root + "/keepme";
+    const std::string doomed_dir = rm_root + "/doomed";
+    const std::string doomed_sub = doomed_dir + "/data";
+    const std::string outside_dir = tmp + "/outside_target";
+    assert(mkdir(keep_dir.c_str(), 0755) == 0);
+    assert(mkdir(doomed_dir.c_str(), 0755) == 0);
+    assert(mkdir(doomed_sub.c_str(), 0755) == 0);
+    assert(mkdir(outside_dir.c_str(), 0755) == 0);
+    write_file(keep_dir + "/keep.txt", "stay");
+    write_file(doomed_dir + "/app.json", "{}");
+    write_file(doomed_sub + "/wad.bin", "1234");
+    write_file(outside_dir + "/secret.txt", "safe");
+    // Symlink inside app dir must be unlinked without following into outside_dir.
+    assert(symlink(outside_dir.c_str(), (doomed_dir + "/link_out").c_str()) == 0);
+    // Top-level symlink as an app dir must be refused.
+    assert(symlink(outside_dir.c_str(), (rm_root + "/symapp").c_str()) == 0);
+
+    std::string rm_err;
+    assert(!remove_native_app_dir(rm_root, "../escape", 0, false, rm_err));
+    assert(!remove_native_app_dir(rm_root, "missing", 0, false, rm_err));
+    assert(rm_err == "app not found");
+    assert(!remove_native_app_dir(rm_root, "symapp", 0, false, rm_err));
+    assert(remove_native_app_dir(rm_root, "doomed", 0, false, rm_err));
+    struct stat st_chk = {};
+    assert(lstat(doomed_dir.c_str(), &st_chk) != 0 && errno == ENOENT);
+    assert(lstat((keep_dir + "/keep.txt").c_str(), &st_chk) == 0);
+    assert(lstat((outside_dir + "/secret.txt").c_str(), &st_chk) == 0);
 }
 
 int main(int argc, char** argv) {

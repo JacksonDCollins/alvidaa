@@ -113,7 +113,7 @@ inline bool is_safe_native_env_kv(const std::string& key, const std::string& val
         if (!ok) return false;
     }
     if (key.compare(0, 3, "LD_") == 0 || key.compare(0, 8, "ALVIDAA_") == 0 ||
-        key == "PATH" || key == "HOME" || key == "DB_HOME" || key == "IFS" ||
+        key == "PATH" || key == "HOME" || key == "PWD" || key == "DB_HOME" || key == "IFS" ||
         key == "ENV" || key == "BASH_ENV" || key == "SHELL" || key == "TMPDIR" ||
         key == "GCONV_PATH" || key == "HOSTALIASES" || key == "LOCPATH" ||
         key == "MALLOC_TRACE" || key == "NLSPATH" || key == "RESOLV_HOST_CONF") {
@@ -474,6 +474,125 @@ inline size_t scan_native_apps(const std::string& apps_dir,
     }
     if (refused_out) *refused_out = refused;
     return out.size();
+}
+
+inline bool remove_dir_contents_at(int dir_fd, int depth, size_t& removed_count, std::string& err) {
+    if (depth > 16) {
+        err = "directory too deep";
+        return false;
+    }
+    int dup_fd = dup(dir_fd);
+    if (dup_fd < 0) {
+        err = std::strerror(errno);
+        return false;
+    }
+    DIR* dir = fdopendir(dup_fd);
+    if (!dir) {
+        int e = errno;
+        close(dup_fd);
+        err = std::strerror(e);
+        return false;
+    }
+    std::vector<std::string> entries;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name(ent->d_name);
+        if (name == "." || name == "..") continue;
+        entries.push_back(name);
+        if (removed_count + entries.size() > 4096) {
+            closedir(dir);
+            err = "too many entries";
+            return false;
+        }
+    }
+    closedir(dir);
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const std::string& name = entries[i];
+        struct stat st = {};
+        if (fstatat(dir_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            err = std::strerror(errno);
+            return false;
+        }
+        ++removed_count;
+        if (S_ISDIR(st.st_mode)) {
+            int sub_fd = openat(dir_fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub_fd < 0) {
+                err = std::strerror(errno);
+                return false;
+            }
+            bool ok = remove_dir_contents_at(sub_fd, depth + 1, removed_count, err);
+            close(sub_fd);
+            if (!ok) return false;
+            if (unlinkat(dir_fd, name.c_str(), AT_REMOVEDIR) != 0) {
+                err = std::strerror(errno);
+                return false;
+            }
+        } else {
+            if (unlinkat(dir_fd, name.c_str(), 0) != 0 && errno != ENOENT) {
+                err = std::strerror(errno);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool remove_native_app_dir(const std::string& apps_dir,
+                                  const std::string& id,
+                                  uid_t trusted_uid,
+                                  bool enforce_ownership,
+                                  std::string& err) {
+    err.clear();
+    if (apps_dir.empty() || !is_valid_native_app_id(id)) {
+        err = "invalid app id or appsDir";
+        return false;
+    }
+    std::string real_apps_dir;
+    if (!resolve_real_path_checked(apps_dir, trusted_uid, enforce_ownership, real_apps_dir, err)) {
+        return false;
+    }
+    int apps_fd = open(real_apps_dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (apps_fd < 0) {
+        err = std::strerror(errno);
+        return false;
+    }
+    struct stat apps_st = {};
+    if (fstat(apps_fd, &apps_st) != 0 || !S_ISDIR(apps_st.st_mode) ||
+        (apps_st.st_mode & 0002) != 0 ||
+        (enforce_ownership && apps_st.st_uid != trusted_uid)) {
+        close(apps_fd);
+        err = "untrusted appsDir";
+        return false;
+    }
+
+    int app_fd = openat(apps_fd, id.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (app_fd < 0) {
+        int e = errno;
+        close(apps_fd);
+        err = (e == ENOENT) ? "app not found" : std::strerror(e);
+        return false;
+    }
+    struct stat app_st = {};
+    if (fstat(app_fd, &app_st) != 0 || !S_ISDIR(app_st.st_mode) ||
+        (app_st.st_mode & 0002) != 0 ||
+        (enforce_ownership && app_st.st_uid != trusted_uid)) {
+        close(app_fd);
+        close(apps_fd);
+        err = "untrusted app directory";
+        return false;
+    }
+
+    size_t removed_count = 0;
+    bool ok = remove_dir_contents_at(app_fd, 0, removed_count, err);
+    close(app_fd);
+    if (ok && unlinkat(apps_fd, id.c_str(), AT_REMOVEDIR) != 0) {
+        err = std::strerror(errno);
+        ok = false;
+    }
+    close(apps_fd);
+    return ok;
 }
 
 // Dynamically collect supplemental GIDs from existing root-owned graphics,
@@ -960,6 +1079,7 @@ private:
         std::map<std::string, std::string> env_map;
         env_map["PATH"] = "/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin";
         env_map["HOME"] = m.app_dir;
+        env_map["PWD"] = m.app_dir;
         if (!ld_path.empty()) env_map["LD_LIBRARY_PATH"] = ld_path;
         for (size_t i = 0; i < cfg_.extra_env.size(); ++i) {
             size_t eq = cfg_.extra_env[i].find('=');

@@ -758,6 +758,98 @@ int main(int argc, char** argv) {
         close(afd); close(sfd);
     }
 
+    // 7) Sideloaded apps in-UI removal: hidden when 0 native apps, shown when present,
+    //    confirmation dispatches RemoveNativeApp, saveView collapses to SettingsRoot.
+    {
+        struct RemoveCtx {
+            std::string spoken;
+            Action last_action = Launch;
+            std::string last_id;
+            bool last_physical = false;
+            int calls = 0;
+        } ctx;
+        const std::string sdir = state_root + "/s_sideload";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        assert(afd >= 0 && sfd >= 0);
+
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& t) { static_cast<RemoveCtx*>(p)->spoken = t; };
+        hooks.action = [](void* p, Action a, const std::string& id, bool phys) {
+            auto* c = static_cast<RemoveCtx*>(p);
+            c->last_action = a;
+            c->last_id = id;
+            c->last_physical = phys;
+            c->calls++;
+            return true;
+        };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 10000;
+        const std::string cat_none =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_none));
+        // Open Home settings and verify last row is App groups (no Sideloaded apps row).
+        tap(ui, Down, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Select, now);
+        for (int i = 0; i < 20; ++i) tap(ui, Down, now);
+        assert(ctx.spoken == "App groups 0");
+
+        // Reload catalog with two native_* apps -> Sideloaded apps row appears.
+        const std::string cat_two =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true},"
+            "{\"id\":\"native_alpha\",\"name\":\"Alpha\",\"launchable\":true},"
+            "{\"id\":\"native_beta\",\"name\":\"Beta\",\"launchable\":true}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_two));
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Sideloaded apps 2 installed");
+
+        // Enter SettingsSideloaded -> page 14, lists Alpha then Beta.
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":14") != std::string::npos);
+        assert(ctx.spoken == "Alpha alpha");
+
+        // Open confirmation for Alpha -> page 15, Cancel returns to Alpha without calling action.
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":15") != std::string::npos);
+        assert(ui.saveView(sfd));
+        tap(ui, Select, now); // Cancel (row 0)
+        assert(ui.status().find("\"page\":14") != std::string::npos);
+        assert(ctx.calls == 0);
+
+        // Confirm removal of Alpha -> dispatches Action::RemoveNativeApp("native_alpha", physical=true).
+        tap(ui, Select, now);
+        tap(ui, Down, now);
+        tap(ui, Select, now);
+        assert(ctx.calls == 1);
+        assert(ctx.last_action == RemoveNativeApp);
+        assert(ctx.last_id == "native_alpha");
+        assert(ctx.last_physical);
+        assert(ui.status().find("\"page\":14") != std::string::npos);
+
+        // Catalog updates without native_alpha -> Beta remains; removing Beta returns to SettingsRoot.
+        const std::string cat_one =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true},"
+            "{\"id\":\"native_beta\",\"name\":\"Beta\",\"launchable\":true}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_one));
+        tap(ui, Select, now); // Beta confirm
+        tap(ui, Down, now);
+        tap(ui, Select, now); // Confirm remove last app
+        assert(ctx.calls == 2);
+        assert(ctx.last_action == RemoveNativeApp);
+        assert(ctx.last_id == "native_beta");
+        assert(ui.status().find("\"page\":3") != std::string::npos);
+
+        // Saved view from page 15 restores safely to SettingsRoot (page 3).
+        assert(ui.restoreView(sfd));
+        assert(ui.status().find("\"page\":3") != std::string::npos);
+
+        close(afd); close(sfd);
+    }
+
     std::cout << "parity tests passed\n";
     return 0;
 }

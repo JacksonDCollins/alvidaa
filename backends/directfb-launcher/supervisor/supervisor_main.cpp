@@ -1682,6 +1682,37 @@ int run_supervisor(const CliOptions& opt) {
                                 emit_stage("stock-settings-handoff");
                                 break;
                             }
+                        } else if (stage == "native-app-remove") {
+                            std::string app_id;
+                            if (ready && native_drawing && json_string(obj, "id", app_id) &&
+                                is_valid_native_app_id(app_id)) {
+                                std::string rm_err;
+                                bool ok = false;
+                                if (opt.apps_dir.empty()) {
+                                    rm_err = "apps-dir-unset";
+                                } else if (native_runner.is_active() || broker.is_native()) {
+                                    rm_err = "app-active";
+                                } else {
+                                    ok = remove_native_app_dir(opt.apps_dir, app_id,
+                                                               opt.guard.trusted_path_uid,
+                                                               opt.catalog_paths.enforce_ownership,
+                                                               rm_err);
+                                }
+                                picojson::object ev_out;
+                                ev_out["stage"] = picojson::value(std::string("native-app-removed"));
+                                ev_out["id"] = picojson::value(app_id);
+                                ev_out["ok"] = picojson::value(ok);
+                                if (!rm_err.empty()) ev_out["reason"] = picojson::value(rm_err);
+                                emit_json(ev_out);
+                                if (ok) {
+                                    catalog.refresh();
+                                    next_catalog_ms = monotonic_ms() + opt.guard.catalog_refresh_ms;
+                                }
+                                if (fd6_w >= 0) {
+                                    write_all_best_effort(
+                                        fd6_w, "native-app-removed " + app_id + (ok ? " ok\n" : " failed\n"));
+                                }
+                            }
                         } else if (stage == "session") {
                             std::string act, det;
                             if (json_string(obj, "action", act) && act == "phase" &&

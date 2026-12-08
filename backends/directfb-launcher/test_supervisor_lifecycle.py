@@ -228,6 +228,37 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (strcmp(mode, "native_remove") == 0) {
+        char buf[512];
+        struct pollfd p6 = {6, POLLIN, 0};
+        write_str(3, "{\"stage\":\"native-app-remove\",\"id\":\"quick\"}\n");
+        memset(buf, 0, sizeof(buf));
+        if (poll(&p6, 1, 5000) <= 0) return 131;
+        ssize_t rn = read(6, buf, sizeof(buf) - 1);
+        if (rn <= 0 || strstr(buf, "native-app-removed quick ok") == NULL) return 131;
+
+        write_str(3, "{\"stage\":\"native-app-remove\",\"id\":\"missing\"}\n");
+        memset(buf, 0, sizeof(buf));
+        if (poll(&p6, 1, 5000) <= 0) return 132;
+        rn = read(6, buf, sizeof(buf) - 1);
+        if (rn <= 0 || strstr(buf, "native-app-removed missing failed") == NULL) return 132;
+
+        int okf = openat(10, "native_remove_ok", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (okf >= 0) {
+            write_str(okf, "OK\n");
+            close(okf);
+        }
+        while (!stop) {
+            struct pollfd pf = {4, POLLIN, 0};
+            int pr = poll(&pf, 1, 100);
+            if (pr > 0) {
+                char b[64];
+                if (read(4, b, sizeof(b)) <= 0) break;
+            }
+        }
+        return 0;
+    }
+
     // In happy mode, exercise FD 3 -> broker -> FD 6 round trip once.
     write_str(3, "{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":1,\"detail\":\"42\"}\n");
     char line[256] = {0};
@@ -1574,6 +1605,74 @@ class SupervisorLifecycleTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(all(isinstance(e.get('tMs'), (int, float)) for e in by_stage))
+        finally:
+            if sup is not None and sup.poll() is None:
+                sup.kill()
+                sup.wait(timeout=5)
+            stock.poll()
+            self._kill_all_stock()
+
+    def test_14_native_app_in_ui_remove(self) -> None:
+        env = self._make_env('t14')
+        apps_dir = env['dir'] / 'apps'
+        apps_dir.mkdir(mode=0o755)
+        for app_id, label, px in (
+            ('quick', 'Quick Test', b'\xff\x00\x00\xff'),
+            ('keep', 'Keep App', b'\x00\xff\x00\xff'),
+        ):
+            d = apps_dir / app_id
+            (d / 'bin').mkdir(parents=True)
+            exe = d / 'bin' / 'run.sh'
+            exe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            exe.chmod(0o755)
+            # 1x1 FRA1 icon so staged photo_<sha>.rgba cleanup is also exercised.
+            (d / 'icon.rgba').write_bytes(b'FRA1' + (1).to_bytes(4, 'little') + (1).to_bytes(4, 'little') + px)
+            (d / 'app.json').write_text(json.dumps({
+                'schema': 1,
+                'id': app_id,
+                'name': label,
+                'exec': 'bin/run.sh',
+                'icon': 'icon.rgba',
+            }), encoding='utf-8')
+
+        (env['state'] / 'mock_mode').write_text('native_remove\n', encoding='utf-8')
+        stock = self._spawn_stock()
+        sup = None
+        try:
+            sup = subprocess.Popen(
+                self._base_args(env) + [
+                    '--run',
+                    '--apps-dir', str(apps_dir),
+                    '--first-frame-timeout-ms', '5000',
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ok_marker = env['state'] / 'native_remove_ok'
+            for _ in range(100):
+                if ok_marker.exists() or sup.poll() is not None:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(ok_marker.exists(), f'native_remove mock_ui did not finish (sup.poll={sup.poll()})')
+
+            # quick removed on disk & immediately dropped from catalog.json; keep remains.
+            self.assertFalse((apps_dir / 'quick').exists())
+            self.assertTrue((apps_dir / 'keep').exists())
+            cat = json.loads((env['state'] / 'catalog.json').read_text(encoding='utf-8'))
+            ids = {a['id'] for a in cat.get('apps', [])}
+            self.assertNotIn('native_quick', ids)
+            self.assertIn('native_keep', ids)
+            # Only keep's staged photo_*.rgba icon remains in state dir.
+            staged = list(env['state'].glob('photo_*.rgba'))
+            self.assertEqual(len(staged), 1, f'expected 1 staged icon after removal, got {staged}')
+
+            env['stop_file'].write_text('stop\n', encoding='utf-8')
+            out, err = sup.communicate(timeout=10)
+            self.assertEqual(sup.returncode, 0, f'out={out} err={err}')
+            events = [json.loads(ln) for ln in out.splitlines() if ln.strip().startswith('{')]
+            rm_events = [e for e in events if e.get('stage') == 'native-app-removed']
+            self.assertEqual([(e.get('id'), e.get('ok')) for e in rm_events], [('quick', True), ('missing', False)])
         finally:
             if sup is not None and sup.poll() is None:
                 sup.kill()

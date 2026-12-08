@@ -150,6 +150,11 @@ Minimal `app.json` (`schema: 1`):
 - **`runAs`:** `"ui"` (default — drops to `uiUid`, e.g. `311`, with supplemental
   groups dynamically probed from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`,
   `/dev/iommu_mtkd`, `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in).
+  Live-verified on 55A7KAU under `runAs: "ui"` (UID `311`): DirectFB rendering,
+  ALSA playback via `/vendor/lib/libasound.so.2` (`default` and `hw:0,*` at
+  48 kHz), and `/dev/input/event*` + `/dev/input/js*` permissions all work
+  without needing `"root"`. Both `HOME` and `PWD` are managed by the supervisor
+  and set to the app's package directory.
   *(Note for app authors: let `libdirectfb` open `/dev/fusion0` — a bare
   `open("/dev/fusion0")` + `close()` without `FUSION_ENTER` triggers an MTK
   `fusion_mtk` kernel Oops in `fusion_skirmish_return_all_from` and wedges
@@ -163,6 +168,11 @@ Minimal `app.json` (`schema: 1`):
   a status token (`spawn-failed[:errno]`, `exit:<code>`, `signal:<sig>`) on
   `native-app-return` and `alvidaa-ui` shows an actionable toast pointing to
   `app-<id>.log`.
+- **In-UI management:** when one or more sideloaded apps are installed,
+  **Home settings → Sideloaded apps** lists them and lets you remove any
+  sideloaded app directly from the TV (confirmed with a prompt; removes the
+  package directory via the root supervisor, immediately refreshes the catalog,
+  and cleans up staged tile icons).
 - **DirectFB slave tips (verified with Freedoom on 55A7KAU under `runAs: "ui"`):**
   `dlopen` `libdirectfb-1.4.so.0` (already on `LD_LIBRARY_PATH` via
   `/vendor/lib/directfb`), call `DirectFBInit`, set options `session=0`,

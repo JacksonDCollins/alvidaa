@@ -2014,7 +2014,7 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
 NATIVE_APP_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')
 NATIVE_APP_ENV_KEY_RE = re.compile(r'^[A-Z_][A-Z0-9_]{0,63}$')
 DISALLOWED_NATIVE_ENV_KEYS = frozenset({
-    'PATH', 'HOME', 'DB_HOME', 'IFS', 'ENV', 'BASH_ENV', 'SHELL', 'TMPDIR',
+    'PATH', 'HOME', 'PWD', 'DB_HOME', 'IFS', 'ENV', 'BASH_ENV', 'SHELL', 'TMPDIR',
     'GCONV_PATH', 'HOSTALIASES', 'LOCPATH', 'MALLOC_TRACE', 'NLSPATH', 'RESOLV_HOST_CONF',
 })
 MAX_NATIVE_APP_FILES = 2048
