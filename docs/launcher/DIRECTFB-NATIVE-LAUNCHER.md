@@ -39,7 +39,7 @@ node backends/directfb-launcher/emulator/demo.cjs
 node backends/directfb-launcher/emulator/cli.cjs
 # Open http://127.0.0.1:8778
 
-# 3. Emulator regression suite (19 tests):
+# 3. Emulator regression suite (20 tests):
 node --test backends/directfb-launcher/emulator/emulator.test.cjs
 ```
 
