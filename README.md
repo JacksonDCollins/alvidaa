@@ -2,7 +2,7 @@
 
 ![alvidaa native launcher, live on a Hisense VIDAA TV — minimal dark-glass redesign with Nordic Fjord backdrop, studio device art, and clock, captured from the TV itself](docs/img/launcher-home.png)
 
-**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.3`)](https://github.com/carteakey/alvidaa/releases/tag/v3.3)** · **[Tested models (<!-- COUNT:BUILDS -->41<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->40<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
+**[Docs site](https://carteakey.github.io/alvidaa/)** · **[Latest release (`v3.3`)](https://github.com/carteakey/alvidaa/releases/tag/v3.3)** · **[Tested models (<!-- COUNT:BUILDS -->42<!-- /COUNT:BUILDS --> builds / <!-- COUNT:GUIDES -->41<!-- /COUNT:GUIDES --> guides)](#tested-models)** · **[Security & disclosure](SECURITY.md)** · **[Publication policy](docs/DISCLOSURE.md)**
 
 Every Hisense **VIDAA** TV boots to sponsored tiles and recommendations — **alvidaa gives you the screen back** with a clock, live HDMI inputs, and your real apps. LAN-local, own-TV-only, and reversible (for VIDAA sets, not Android/Google TV).
 
@@ -110,7 +110,7 @@ Newer `09.09` / `09.60` / `09.62` builds use different paths (such as `basic/fet
 | `tools/launcher-host/` | Lane 3 native Home scaffold (`native-alvidaa`, `Free My TV`, rollback & verification) |
 | `tools/homebrew/` | [VIDAA Homebrew Channel](tools/homebrew/README.md) — hash-verified, reversible app tiles, native binaries & daemons (`homebrew.py` + `catalog.json`) |
 | `backends/directfb-launcher/` | Lane 4 (experimental) standalone C++/GLES3 DirectFB launcher, C++ supervisor, and offline software-TV emulator |
-| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->40<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
+| `docs/models/<Model>/<FW>/` | **<!-- COUNT:GUIDES -->41<!-- /COUNT:GUIDES --> model- and firmware-specific guides**, evidence, and modding notes |
 | `docs/research/` | `inventory.json`, `exploits.json`, [TESTED-MODELS.md](docs/research/TESTED-MODELS.md), [EXPLOITS.md](docs/research/EXPLOITS.md), and the patched-firmware playbook |
 | `docs/launcher/` | Deployment guides, lane architecture ([LANES.md](docs/launcher/LANES.md)), and Android launcher comparisons |
 | `docs/project/` | [STORY.md](docs/project/STORY.md) and the AI prompt ladder ([HACK-YOUR-OWN.md](docs/project/HACK-YOUR-OWN.md)) |
@@ -166,6 +166,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 | 55U61KEVS | V0000.07.50T.N1222 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 | 55U77SL | V0000.09.60B.Q0516 | working | achieved | [@Malifer1](https://github.com/Malifer1) |
 | VS1140FE2_0407 | V0000.09.09R.Q0107 | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
+| 43Q60QUV | V0000.09.60L.Q0623 (43Q60QUV) | working | achieved | [@lhenr1que](https://github.com/lhenr1que) |
 <!-- INVENTORY:END -->
 
 **Report yours by PR, not issue** — run `python3 scripts/report.py` (or add a row to [inventory.json](docs/research/inventory.json) and run `scripts/gen-inventory.py`). Model report PRs are **docs + JSON only** (`./scripts/check.sh` enforces this).
@@ -226,6 +227,7 @@ Compact scan — model / firmware / launcher / root / reporter. The full table w
 <a href="https://github.com/mattiacolombomc" title="mattiacolombomc — 43Q60SEVS (ITA) array-path read, boot root & native Home"><img src="https://github.com/mattiacolombomc.png?size=96" width="48" height="48" alt="mattiacolombomc"></a>
 <a href="https://github.com/am1re" title="am1re — 55U8KQ / V0000.09.62C.Q0924 & OTA/DoH findings"><img src="https://github.com/am1re.png?size=96" width="48" height="48" alt="am1re"></a>
 <a href="https://github.com/msyahidin" title="msyahidin — README readability improvements & lanes SVG diagram"><img src="https://github.com/msyahidin.png?size=96" width="48" height="48" alt="msyahidin"></a>
+<a href="https://github.com/lhenr1que" title="lhenr1que — 43Q60QUV / V0000.09.60L.Q0623 & deskbox-home Lane 3 native Home"><img src="https://github.com/lhenr1que.png?size=96" width="48" height="48" alt="lhenr1que"></a>
 </p>
 
 Special thanks to **[@JacksonDCollins](https://github.com/JacksonDCollins)** for designing the Lane 3 Native Home scaffold (`Free My TV`), building the standalone DirectFB C++/GLES3 launcher and C++ supervisor (Lane 4) with full native TV settings and multi-model ABI support, and backporting App Groups into Lane 3.

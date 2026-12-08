@@ -60,6 +60,7 @@ builds.
 | 55U61KEVS | EU_A (DNK) | MTK9618 | U07.50 | V0000.07.50T.N1222 | ? | Chromium 100.0.4896.127 | untested | achieved | [@davidfeldner](https://github.com/davidfeldner) |
 | 55U77SL (internal 55U73SEVS_26, serial type 55U7SE) | EU_B (RUS) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | U09.60 | V0000.09.60B.Q0516 | ? | Chromium 111 "odin" (armv7l; UA PageReader/5.2.1) | working | achieved | [@Malifer1](https://github.com/Malifer1) |
 | VS1140FE2_0407 (Toshiba-Vestel, brand tve) | EU (tve) | Novatek NT72690 (aarch64 kernel, armhf userland) | U09.09 | V0000.09.09R.Q0107 | 2140 | Chromium (armv7l) | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
+| 43Q60QUV (retail 43Q6QV) | BRA / AM | MediaTek MTK9603 (opkg arch mtk9603; device tree mt5896 / mt5873, armv7l) | U09.60 | V0000.09.60L.Q0623 (43Q60QUV) | ? (SSDP M-SEARCH gave no response) | Chromium 111.5563.5.1 "Odin" (armv7l, UA VIDAA/9.0) | working | achieved | [@lhenr1que](https://github.com/lhenr1que) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit
@@ -269,6 +270,17 @@ never hand-edit between the markers.
 **VS1140FE2_0407 (Toshiba-Vestel, brand tve) — V0000.09.09R.Q0107**
 - `file_bridge_write` **open** — HiUtils_createRequest fileWrite with writedata param (not data as on MTK builds); path traversal via ../ from /APPS/ chroot reaches system files.
 - `root` **achieved** — FaaS module dropped via file bridge → knode loads it at localhost:9009/function/basic/fetch/<name> → net.createConnection to /var/run/superwatch_socket → commands 52/54/56/58 compose shell unquoted → $() evaluated as root. Persistence: kilby debug boot hook (/OAD/start-kilby.sh on writable /vddt partition), verified across 3 reboots.
+
+**43Q60QUV (retail 43Q6QV) — V0000.09.60L.Q0623 (43Q60QUV)**
+- `pairing` **working** — RemoteNow MQTT pairing against the owner's server is owner-verified: connected and paired, state app; /api/open loads a page in the TV browser.
+- `launcher` **working** — External-server launcher lane verified by the owner; the native lane-3 Home is the native_home capability.
+- `native_home` **working** — deskbox-home installed over the operation-ui CHB bundle (stock app.js 323,476 bytes, sha256 5c9e0aea...); renders at 1920x1080 in SystemUI and survives a software reboot. Stock bundle and both JS caches are backed up; installer rollback restores them.
+- `file_bridge_traversal` **open** — A one-element array path (path: ["../proc/uptime"]) reads outside /APPS as uid 314 (phoenix, group 616). A string '../' path is rejected as invalid path. Read-only primitive.
+- `file_bridge_write` **gated** — fileWrite on websdk/Appinfo.json returns 503 'client request permission check error, please check appconfig'. The browser self-install lane is closed; the fetcher write is a different surface.
+- `identity_gate` **working** — The per-app {appid,md5,permissions} gate is present on this 09.60 build and is what refuses the browser fileWrite above.
+- `euladpp_untar` **untested** — Not tested on this unit.
+- `devtools_forge` **untested** — Not tested on this unit.
+- `root` **achieved** — basic/fetcher fetchFile writes as uid 314; /var/run/superwatch_socket (group 616) accepts uninstall/install from uid 314 and refuses uid 0; the IPK postinst runs as uid 0 (CapEff 000001ffffffffff). Channels: static ARMv7 Dropbear on 2222 (key-only) and Node/phoenix TCP shell on 8008. Persistence: resvc service in tv.vidaa.jsservice.basic/CHA/services re-arms 83/82 at every boot; observed across software reboots, not a mains cycle. Package Architecture must be mtk9603.
 <!-- INVENTORY_DETAIL:END -->
 
 ## Community reports awaiting details
