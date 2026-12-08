@@ -33,6 +33,7 @@ void alvidaa_ui_set_announce(struct alvidaa_ui *ui,alvidaa_announce f){if(ui)ui-
 void alvidaa_ui_set_settings_reader(struct alvidaa_ui *ui,alvidaa_setting_reader f){if(ui)ui->settings=f;}
 int alvidaa_ui_suspend(struct alvidaa_ui *ui){return !ui||ui->presentation.suspend();}
 void alvidaa_ui_resume(struct alvidaa_ui *ui){if(ui)ui->presentation.resume();}
+void alvidaa_ui_str_resume(struct alvidaa_ui *ui){if(ui)ui->presentation.shell.onStrResume(alvidaa::Presentation::monotonicMs());}
 void alvidaa_ui_app_refused(struct alvidaa_ui *ui){if(ui){ui->presentation.resume();ui->presentation.shell.appLaunchRefused();}}
 void alvidaa_ui_set_no_signal(struct alvidaa_ui *ui,int active,const char *input_id,const char *label,unsigned step){if(ui)ui->presentation.shell.setNoSignal(active!=0,input_id?input_id:"",label?label:"",step);}
 int alvidaa_ui_device_inputs(struct alvidaa_ui *ui,const char* json){return ui&&ui->presentation.shell.deviceInputs(json);}

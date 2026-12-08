@@ -210,7 +210,7 @@ int main(){
   assert(app.accept_launcher_focus(0));assert(app.begin());
   // Non-STR reason (1) does not send FINISH_SUSPEND or cancel graphics.
   assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(1))==0);
-  assert(cap.calls==0&&!app.cancelled()&&app.focused());
+  assert(cap.calls==0&&!app.cancelled()&&app.focused()&&!app.take_str_boot_resume());
   // Deep STR (reason 2): suspending -> lost focus -> suspend -> resume -> resuming.
   assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
   assert(!app.cancelled()&&app.focused());
@@ -221,8 +221,10 @@ int main(){
   assert(app.onSTRResume("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
   assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(!app.take_str_reacquire_focus()&&app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   assert(!app.cancelled()&&app.focused());
   // Short standby (IdleState -> WorkingState): onSTRSuspending -> onSTRResuming without onSTRResume.
   assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
@@ -230,6 +232,7 @@ int main(){
   assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
   assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   // Immediately after short standby wake, ordinary onLostFocus must tear down graphics again.
   auto lost_worker=[](void* p)->void*{auto* r=static_cast<Release*>(p);r->result=r->app->onLostFocus();r->done=true;return nullptr;};
   Release lost;lost.app=&app;pthread_t thread;assert(!pthread_create(&thread,nullptr,lost_worker,&lost));

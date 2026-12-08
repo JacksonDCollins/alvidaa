@@ -257,6 +257,7 @@ class TrialApplication final : public AppInterface {
     bool str_suspended_=false, str_focus_lost_=false;
     std::atomic<bool> str_reacquire_focus_{false};
     std::atomic<bool> str_redraw_{false};
+    std::atomic<bool> str_boot_resume_{false};
     using NotifyStatusFn = int(*)(void*,const std::string&,int);
     void* apm_client_=nullptr;
     NotifyStatusFn notify_status_=nullptr;
@@ -360,7 +361,7 @@ public:
     bool resume_owned() {
         pthread_mutex_lock(&mutex_);
         bool ok=!quit_&&!stopping&&!active_&&clean_;
-        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);head_=0;count_=0;reset_press_paths();}
+        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);str_boot_resume_.store(false);head_=0;count_=0;reset_press_paths();}
         pthread_mutex_unlock(&mutex_);return ok;
     }
     void set_apm_status_client(void* client,NotifyStatusFn fn) {
@@ -368,6 +369,7 @@ public:
     }
     bool take_str_reacquire_focus() { return str_reacquire_focus_.exchange(false); }
     bool take_str_redraw() { return str_redraw_.exchange(false); }
+    bool take_str_boot_resume() { return str_boot_resume_.exchange(false); }
     bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
     int stop_graphics(bool terminal=false) {
         pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
@@ -450,7 +452,7 @@ public:
         }
         const bool ok=!quit_&&!stopping;
         pthread_mutex_unlock(&mutex_);
-        if(was_str)str_redraw_.store(true);
+        if(was_str){str_redraw_.store(true);str_boot_resume_.store(true);}
         return ok?0:-1;
     }
     int onSTRResume(std::string,APMResumeReason_t reason) override {
@@ -1294,6 +1296,11 @@ static int source_osd_poll(void* context) {
         if(!application->accept_launcher_focus(focus))return -1;
     }
     const bool wake_redraw=application&&application->take_str_redraw();
+    if(application&&application->take_str_boot_resume()&&native_ui&&!navigation_only&&!plex_trial&&!settings_trial&&!source_trial&&!journey_trial){
+        if(!source_osd_hold()&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled()){
+            alvidaa_ui_str_resume(native_ui);
+        }
+    }
     const int changed=source_osd_launcher.poll(context);
     if(changed<0||changed>1)return changed;
     if(!source_osd_hold())return (wake_redraw||source_osd.shown)?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home or STR wake: redraw the launcher.

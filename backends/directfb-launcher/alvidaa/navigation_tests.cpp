@@ -28,6 +28,7 @@ int main(int argc,char** argv){
   assert(alvidaa_ui_navigation(ui,3,LAUNCH_SELECT,1));
   assert(alvidaa_ui_navigation(ui,4,LAUNCH_SELECT,0));
   assert(!alvidaa_ui_navigation(ui,5,LAUNCH_SELECT,1));
+  alvidaa_ui_str_resume(ui);
   assert(alvidaa_ui_close(ui));
  }else{
   Shell ui(assets,state,hooks);ui.resume(1000,1800000000000);
