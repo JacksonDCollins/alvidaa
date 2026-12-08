@@ -963,7 +963,7 @@ def rewrite_links(html_text: str, src_rel: str, pages: dict, asset_set=frozenset
             dest = pages[target]
         elif (target + "/README.md") in pages:
             dest = pages[target + "/README.md"]
-        elif attr == "src" and target in asset_set:
+        elif attr in ("src", "srcset") and target in asset_set:
             rel = os.path.relpath(target, src_dir or ".").replace(os.sep, "/")
             return f'{attr}="{rel}"'
         else:
@@ -975,7 +975,7 @@ def rewrite_links(html_text: str, src_rel: str, pages: dict, asset_set=frozenset
     for i, part in enumerate(parts):
         if part.startswith(("<pre", "<code")):
             continue
-        parts[i] = re.sub(r'(href|src)="([^"]*)"', fix, part)
+        parts[i] = re.sub(r'(href|src|srcset)="([^"]*)"', fix, part)
     return "".join(parts)
 
 
@@ -1520,11 +1520,12 @@ def assets() -> set:
     """Repo-relative paths of images referenced by published pages."""
     md_img = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
     html_img = re.compile(r"<img[^>]+src=[\"']([^\"']+)[\"']", re.I)
+    html_srcset = re.compile(r"<source[^>]+srcset=[\"']([^\"']+)[\"']", re.I)
     found = set()
     for rel in published():
         text = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
         base = (ROOT / rel).parent
-        for m in list(md_img.finditer(text)) + list(html_img.finditer(text)):
+        for m in list(md_img.finditer(text)) + list(html_img.finditer(text)) + list(html_srcset.finditer(text)):
             ref = m.group(1).split("#")[0].split("?")[0]
             if not ref or "://" in ref or ref.startswith("data:"):
                 continue
