@@ -130,8 +130,10 @@ Implemented offline across `native_model_abi.hpp`, `models.json`, `supervisor/mo
   validated `extraEnv` to the UID-311 UI child, and `install-standalone.py --model-profile`
   defaults `--install-dir` from the profile, stages `model-profile.json`, renders the boot
   hook fragment for the chosen `installDir`, and enforces `/APPS` recursive-delete guards.
-- **Remaining (hardware-only):** Live hardware execution on MTK9655 (100U7SAU) or
-  MTK9618 (`SystemUI`) before promoting Lane 4 as the rooted default.
+- **Remaining (hardware-only):** Integrated `auto-systemui` `trial` + reboot restore
+  are live-verified on 100U7SAU (`V02.09.50U.Q0311`, MTK9655); persistent boot hook,
+  native sideloading under enforcing SELinux, and MTK9618 (`SystemUI`) remain to be
+  verified before promoting Lane 4 as the rooted default.
 
 ## Native TV settings parity (2026-12-03)
 

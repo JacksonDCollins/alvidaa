@@ -25,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -123,7 +124,7 @@ def detect_model_profile(models_path: Path, backend) -> str:
 def _is_safe_abs_path(path: str, max_len: int = 256) -> bool:
     if not path or len(path) > max_len or not path.startswith('/'):
         return False
-    if any(ord(c) < 0x20 or ord(c) > 0x7E for c in path):
+    if '\\' in path or any(ord(c) < 0x20 or ord(c) > 0x7E for c in path):
         return False
     return '/../' not in path and not path.endswith('/..')
 
@@ -132,7 +133,7 @@ def parse_startgui_env(raw: bytes) -> tuple[str, list[str]]:
     """Extract safe LD_LIBRARY_PATH and allowlisted runtime env vars from stock startgui.sh."""
     if b'Reversible alvidaa supervisor override' in raw:
         return '', []
-    text = raw.decode('utf-8', errors='replace')
+    text = re.sub(r'\\\r?\n[ \t]*', '', raw.decode('utf-8', errors='replace'))
     ld_dirs: list[str] = []
     seen_ld: set[str] = set()
     env_map: dict[str, str] = {}
@@ -149,8 +150,10 @@ def parse_startgui_env(raw: bytes) -> tuple[str, list[str]]:
                 val = val[1:-1]
             for part in val.split(':'):
                 part = part.strip()
-                if not part or '$' in part or any(ch in part for ch in (' ', '\t', '"', "'", ';')):
+                if not part or '$' in part or any(ch in part for ch in (' ', '\t', '"', "'", ';', '\\')):
                     continue
+                if len(part) > 1:
+                    part = part.rstrip('/') or '/'
                 if _is_safe_abs_path(part, 256) and part not in seen_ld:
                     seen_ld.add(part)
                     ld_dirs.append(part)
@@ -246,19 +249,24 @@ def probe_tv_profile(backend) -> dict:
         with contextlib.suppress(Exception):
             ld_library_path, extra_env = parse_startgui_env(backend.read_bytes('/opt/hisenseUI/startgui.sh'))
 
-    if is_sysui and (not ld_library_path or not extra_env):
-        prev_profile = f'{install_dir}/model-profile.json'
-        if backend.exists(prev_profile):
-            with contextlib.suppress(Exception):
-                prev = json.loads(backend.read_bytes(prev_profile).decode('utf-8'))
-                if not ld_library_path and isinstance(prev.get('ldLibraryPath'), str):
-                    ld_library_path = prev['ldLibraryPath']
-                if not extra_env and isinstance(prev.get('extraEnv'), list):
-                    extra_env = [str(e) for e in prev['extraEnv'] if isinstance(e, str)]
+    if is_sysui:
+        if not ld_library_path or not extra_env:
+            prev_profile = f'{install_dir}/model-profile.json'
+            if backend.exists(prev_profile):
+                with contextlib.suppress(Exception):
+                    prev = json.loads(backend.read_bytes(prev_profile).decode('utf-8'))
+                    if not ld_library_path and isinstance(prev.get('ldLibraryPath'), str):
+                        ld_library_path = prev['ldLibraryPath']
+                    if not extra_env and isinstance(prev.get('extraEnv'), list):
+                        extra_env = [str(e) for e in prev['extraEnv'] if isinstance(e, str)]
         if not ld_library_path:
             ld_library_path = DEFAULT_SYSTEMUI_LD_LIBRARY_PATH
-        if not extra_env:
-            extra_env = list(DEFAULT_SYSTEMUI_EXTRA_ENV)
+        seen_env = {e.split('=', 1)[0] for e in extra_env if '=' in e}
+        for default_entry in DEFAULT_SYSTEMUI_EXTRA_ENV:
+            key = default_entry.split('=', 1)[0]
+            if key not in seen_env:
+                extra_env.append(default_entry)
+                seen_env.add(key)
 
     profile = {
         'id': profile_id,
@@ -848,6 +856,49 @@ class LocalRootBackend:
             tv_path = f'{tv_assets_dir}/{a["rel"]}'
             self.write_bytes(tv_path, Path(a['src']).read_bytes(), 0o644)
 
+    def list_subdirs(self, tv_dir: str) -> list[str]:
+        hp = self._host_path(tv_dir, for_write=False)
+        if not hp.is_dir() or hp.is_symlink():
+            return []
+        return sorted(
+            p.name for p in hp.iterdir()
+            if not p.name.startswith('.') and not p.is_symlink() and p.is_dir()
+        )
+
+    def write_app_tree(self, tv_app_dir: str, files: list[dict]) -> None:
+        norm = self.guard.assert_allowed(tv_app_dir)
+        parent = posixpath.dirname(norm)
+        self.mkdir(parent, 0o755, '0:0')
+        stage_tv = f'{parent}/.alvidaa-app-{secrets.token_hex(8)}'
+        stage_hp = self._host_path(stage_tv, for_write=True)
+        target_hp = self._host_path(norm, for_write=True)
+        stage_hp.mkdir(mode=0o755, parents=True, exist_ok=False)
+        try:
+            for item in files:
+                rel = item['rel']
+                self.guard.assert_allowed(f'{norm}/{rel}')
+                dst = stage_hp / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                os.chmod(dst.parent, 0o755)
+                data = Path(item['src']).read_bytes()
+                dst.write_bytes(data)
+                os.chmod(dst, int(item['mode']))
+            backup_hp = self._host_path(f'{parent}/.alvidaa-app-old-{secrets.token_hex(8)}', for_write=True)
+            had_old = target_hp.exists()
+            if had_old:
+                os.replace(target_hp, backup_hp)
+            try:
+                os.replace(stage_hp, target_hp)
+            except Exception:
+                if had_old and backup_hp.exists() and not target_hp.exists():
+                    os.replace(backup_hp, target_hp)
+                raise
+            if had_old and backup_hp.exists():
+                shutil.rmtree(backup_hp)
+        finally:
+            if stage_hp.exists():
+                shutil.rmtree(stage_hp)
+
     def run_ephemeral_trial(self, trial_dir: str, duration_s: int, first_frame_timeout_ms: int,
                             allow_reboot: bool = False) -> dict:
         _ = (trial_dir, duration_s, first_frame_timeout_ms)
@@ -1006,7 +1057,7 @@ class SshBackend:
 
     def mkdir(self, tv_path: str, mode: int, owner: str | None = None) -> None:
         norm = self.guard.assert_allowed(tv_path)
-        cmd = f'mkdir -p {shlex.quote(norm)} && chmod {oct(mode)[2:]} {shlex.quote(norm)}'
+        cmd = f'umask 022; mkdir -p {shlex.quote(norm)} && chmod {oct(mode)[2:]} {shlex.quote(norm)}'
         if owner:
             cmd += f' && chown {shlex.quote(owner)} {shlex.quote(norm)}'
         self._run(cmd)
@@ -1064,6 +1115,61 @@ class SshBackend:
         q = shlex.quote(norm)
         cmd = f'mkdir -p {q} && tar -C {q} -xf - && chown -R 0:0 {q} && chmod 755 {q}'
         self._run(cmd, stdin_bytes=buf.getvalue(), timeout=120)
+
+    def list_subdirs(self, tv_dir: str) -> list[str]:
+        norm = self.guard.normalize_tv_path(tv_dir).rstrip('/')
+        q = shlex.quote(norm)
+        cmd = (
+            f'if [ -d {q} ] && [ ! -L {q} ]; then '
+            f'for d in {q}/*; do '
+            '[ -d "$d" ] && [ ! -L "$d" ] && printf "%s\\n" "${d##*/}"; '
+            'done; fi'
+        )
+        r = self._run(cmd, check=False)
+        if r.returncode != 0:
+            return []
+        names = [line.strip() for line in r.stdout.decode('utf-8', 'replace').splitlines() if line.strip()]
+        return sorted(n for n in names if not n.startswith('.'))
+
+    def write_app_tree(self, tv_app_dir: str, files: list[dict]) -> None:
+        norm = self.guard.assert_allowed(tv_app_dir)
+        parent = posixpath.dirname(norm)
+        self.guard.assert_allowed(parent)
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w') as tf:
+            for item in files:
+                rel = item['rel']
+                self.guard.assert_allowed(f'{norm}/{rel}')
+                data = Path(item['src']).read_bytes()
+                ti = tarfile.TarInfo(name=rel)
+                ti.size = len(data)
+                ti.mode = int(item['mode'])
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = 'root'
+                ti.gname = 'root'
+                tf.addfile(ti, io.BytesIO(data))
+        token = secrets.token_hex(8)
+        stage = f'{parent}/.alvidaa-app-{token}'
+        backup = f'{parent}/.alvidaa-app-old-{token}'
+        q_parent = shlex.quote(parent)
+        q_stage = shlex.quote(stage)
+        q_backup = shlex.quote(backup)
+        q_dst = shlex.quote(norm)
+        cmd = (
+            f'set -e; umask 022; '
+            f'parent={q_parent}; stage={q_stage}; backup={q_backup}; dst={q_dst}; '
+            f'mkdir -p "$parent" && mkdir "$stage"; '
+            f'trap \'rm -rf "$stage"\' EXIT; '
+            f'tar -C "$stage" -xf - && chown -R 0:0 "$stage" && chmod 755 "$stage"; '
+            f'had_old=0; if [ -e "$dst" ]; then mv "$dst" "$backup"; had_old=1; fi; '
+            f'if mv "$stage" "$dst"; then '
+            f'  trap - EXIT; [ "$had_old" = 1 ] && rm -rf "$backup" || true; '
+            f'else '
+            f'  [ "$had_old" = 1 ] && [ ! -e "$dst" ] && mv "$backup" "$dst" || true; exit 1; '
+            f'fi'
+        )
+        self._run(cmd, stdin_bytes=buf.getvalue(), timeout=180)
 
     def sync(self) -> None:
         self._run(remote_applet('sync') + 'tv_sync')
@@ -1799,7 +1905,8 @@ def do_doctor(install_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: 
 def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Path,
              profile: dict, backend, guard: NeverTouchGuard,
              duration_s: int, first_frame_timeout_ms: int, keep_trial_dir: bool,
-             allow_reboot: bool = False, replace_stage: bool = False) -> dict:
+             allow_reboot: bool = False, replace_stage: bool = False,
+             apps_dir: str | None = None) -> dict:
     trial_dir = guard.assert_allowed(trial_dir)
     reboot = restore_strategy(profile) == 'reboot'
     if reboot and not allow_reboot:
@@ -1812,8 +1919,12 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
     assets = collect_assets(assets_dir)
 
     ui_uid = int(profile.get('uiUid', 311))
+    effective_apps_dir = guard.assert_allowed(
+        apps_dir or default_apps_dir(profile.get('installDir') or DEFAULT_INSTALL_DIR, profile)
+    )
     staged_profile = dict(profile)
     staged_profile['installDir'] = trial_dir
+    staged_profile['appsDir'] = effective_apps_dir
     if staged_profile.get('runtimeDir') and staged_profile['runtimeDir'] != '/dev/shm':  # noqa: S108
         staged_profile['runtimeDir'] = guard.assert_allowed(f'{trial_dir}/runtime')
     profile_bytes = (json.dumps(staged_profile, indent=2) + '\n').encode('utf-8')
@@ -1891,11 +2002,480 @@ def do_trial(trial_dir: str, ui_dir: Path, supervisor_dir: Path, assets_dir: Pat
             'id': staged_profile.get('id'),
             'soc': staged_profile.get('soc'),
             'runtimeDir': staged_profile.get('runtimeDir', '/dev/shm'),  # noqa: S108
+            'appsDir': effective_apps_dir,
         },
         'uiSha256': ui['sha256'],
         'supervisorSha256': sup['sha256'],
         'assetCount': len(assets),
         'run': run_res,
+    }
+
+
+NATIVE_APP_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')
+NATIVE_APP_ENV_KEY_RE = re.compile(r'^[A-Z_][A-Z0-9_]{0,63}$')
+DISALLOWED_NATIVE_ENV_KEYS = frozenset({
+    'PATH', 'HOME', 'PWD', 'DB_HOME', 'IFS', 'ENV', 'BASH_ENV', 'SHELL', 'TMPDIR',
+    'GCONV_PATH', 'HOSTALIASES', 'LOCPATH', 'MALLOC_TRACE', 'NLSPATH', 'RESOLV_HOST_CONF',
+})
+MAX_NATIVE_APP_FILES = 2048
+MAX_NATIVE_APP_BYTES = 128 * 1024 * 1024
+MAX_NATIVE_ICON_SRC_BYTES = 4 * 1024 * 1024
+MAX_NATIVE_ICON_OUT_BYTES = 512 * 1024
+NATIVE_ICON_MAX_DIM = 160
+
+
+def _is_valid_fra_icon(raw: bytes) -> bool:
+    if len(raw) < 12 or len(raw) > MAX_NATIVE_ICON_OUT_BYTES:
+        return False
+    magic = raw[:4]
+    if magic not in (b'FRA1', b'FRA2'):
+        return False
+    w = int.from_bytes(raw[4:8], 'little')
+    h = int.from_bytes(raw[8:12], 'little')
+    if w < 1 or w > 512 or h < 1 or h > 512:
+        return False
+    expected = w * h * 4
+    if magic == b'FRA1':
+        return len(raw) == 12 + expected
+    if len(raw) <= 12:
+        return False
+    try:
+        return len(zlib.decompress(raw[12:], 15, expected + 1)) == expected
+    except zlib.error:
+        return False
+
+
+def _encode_fra_from_rgba(rgba: bytes, width: int, height: int) -> bytes:
+    bgra = bytearray(len(rgba))
+    bgra[0::4] = rgba[2::4]
+    bgra[1::4] = rgba[1::4]
+    bgra[2::4] = rgba[0::4]
+    bgra[3::4] = rgba[3::4]
+    hdr_dims = width.to_bytes(4, 'little') + height.to_bytes(4, 'little')
+    comp = zlib.compress(bytes(bgra), level=9)
+    if len(comp) < len(bgra):
+        return b'FRA2' + hdr_dims + comp
+    return b'FRA1' + hdr_dims + bytes(bgra)
+
+
+def _convert_native_icon_to_fra(src: Path, dest: Path, max_dim: int = NATIVE_ICON_MAX_DIM) -> None:
+    src_img = src
+    tmp_png: Path | None = None
+    try:
+        if src.suffix.lower() == '.svg':
+            rsvg = shutil.which('rsvg-convert')
+            if not rsvg:
+                raise ValueError(
+                    f'SVG icon {src.name!r} requires rsvg-convert on PATH '
+                    '(or provide a PNG/JPEG/FRA1/FRA2 icon)'
+                )
+            tmp_png = dest.with_suffix('.svg.png')
+            res = subprocess.run(
+                [rsvg, '-w', str(max_dim), '-h', str(max_dim), '--keep-aspect-ratio', '-o', str(tmp_png), str(src)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode != 0 or not tmp_png.is_file():
+                detail = (res.stderr or res.stdout or '').strip()
+                raise ValueError(f'Failed to rasterize SVG icon {src.name!r}: {detail or res.returncode}')
+            src_img = tmp_png
+
+        converted = False
+        try:
+            from PIL import Image  # type: ignore[import-not-found]
+        except ImportError:
+            Image = None  # type: ignore[assignment]
+
+        if Image is not None:
+            with Image.open(src_img) as im:
+                if im.width < 1 or im.height < 1 or im.width > 4096 or im.height > 4096:
+                    raise ValueError(f'Icon dimensions out of bounds: {im.width}x{im.height}')
+                if im.width > max_dim or im.height > max_dim:
+                    if im.width * max_dim > im.height * max_dim:
+                        tw = max_dim
+                        th = max(1, im.height * max_dim // im.width)
+                    else:
+                        th = max_dim
+                        tw = max(1, im.width * max_dim // im.height)
+                    resample = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', 1)
+                    im = im.convert('RGBA').resize((tw, th), resample)
+                else:
+                    im = im.convert('RGBA')
+                fra = _encode_fra_from_rgba(im.tobytes(), im.width, im.height)
+                dest.write_bytes(fra)
+                converted = True
+        else:
+            img_tool_dir = HERE.parent / 'fmtv/image'
+            go_bin = shutil.which('go')
+            if go_bin and (img_tool_dir / 'main.go').is_file():
+                res = subprocess.run(
+                    [go_bin, 'run', '.', '--compress', str(src_img.resolve()), str(dest.resolve()),
+                     str(max_dim), str(max_dim)],
+                    cwd=str(img_tool_dir),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode != 0 or not dest.is_file():
+                    detail = (res.stderr or res.stdout or '').strip()
+                    raise ValueError(f'Failed to convert icon {src.name!r}: {detail or res.returncode}')
+                converted = True
+
+        if not converted:
+            raise ValueError(
+                f'Cannot convert icon {src.name!r}: install Pillow (pip install Pillow) or Go, '
+                'or provide a pre-converted FRA1/FRA2 .rgba icon'
+            )
+        out_raw = dest.read_bytes()
+        if not _is_valid_fra_icon(out_raw):
+            raise ValueError(f'Converted icon {src.name!r} failed FRA1/FRA2 validation (size={len(out_raw)})')
+    finally:
+        if tmp_png is not None:
+            with contextlib.suppress(OSError):
+                tmp_png.unlink()
+
+
+def _is_safe_native_rel_path(rel: str, max_len: int = 160) -> bool:
+    if not isinstance(rel, str) or not rel or len(rel) > max_len or rel.startswith('/'):
+        return False
+    if any(ord(c) < 0x20 or ord(c) > 0x7E or c == '\\' for c in rel):
+        return False
+    parts = rel.split('/')
+    return all(bool(seg) and seg != '..' for seg in parts)
+
+
+def _check_native_exec_header(exec_path: Path, allow_any_arch: bool = False) -> str:
+    raw = exec_path.read_bytes()[:20]
+    if raw.startswith(b'\x7fELF'):
+        if len(raw) < 20:
+            raise ValueError(f'Truncated ELF executable: {exec_path}')
+        ei_class = raw[4]
+        ei_data = raw[5]
+        e_machine = int.from_bytes(raw[18:20], 'little' if ei_data == 1 else 'big')
+        if not allow_any_arch and not (ei_class == 1 and ei_data == 1 and e_machine == 40):
+            raise ValueError(
+                f'Executable {exec_path.name!r} is not 32-bit little-endian ARM ELF '
+                f'(class={ei_class}, data={ei_data}, machine={e_machine}); pass --allow-any-arch to override'
+            )
+        return 'elf-armv7' if (ei_class == 1 and ei_data == 1 and e_machine == 40) else f'elf-machine-{e_machine}'
+    if raw.startswith(b'#!'):
+        return 'script'
+    raise ValueError(f'Executable {exec_path.name!r} is neither an ELF binary nor a #! script')
+
+
+def extract_native_app_package(source: Path, dest_dir: Path) -> Path:
+    if source.is_dir():
+        return source
+    if not source.is_file():
+        raise SystemExit(f'Native app source not found: {source}')
+    total_bytes = 0
+    file_count = 0
+    with tarfile.open(source, mode='r:*') as tf:
+        for member in tf.getmembers():
+            name = member.name.lstrip('./') if member.name.startswith('./') else member.name
+            if not name or name == '.':
+                continue
+            if name.startswith('/') or '..' in name.split('/') or '\\' in name:
+                raise SystemExit(f'Unsafe archive member path: {member.name!r}')
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise SystemExit(f'Disallowed archive member type (symlink/device/fifo): {member.name!r}')
+            target = (dest_dir / name).resolve()
+            if dest_dir.resolve() not in target.parents and target != dest_dir.resolve():
+                raise SystemExit(f'Archive member escapes staging dir: {member.name!r}')
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                file_count += 1
+                total_bytes += member.size
+                if file_count > MAX_NATIVE_APP_FILES or total_bytes > MAX_NATIVE_APP_BYTES:
+                    raise SystemExit('Native app archive exceeds file count or size limit')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    raise SystemExit(f'Cannot read archive member: {member.name!r}')
+                data = src_f.read()
+                target.write_bytes(data)
+                os.chmod(target, 0o755 if (member.mode & 0o111) else 0o644)
+            else:
+                raise SystemExit(f'Unsupported archive member: {member.name!r}')
+    if (dest_dir / 'app.json').is_file():
+        return dest_dir
+    top_dirs = [p for p in dest_dir.iterdir() if p.is_dir() and not p.name.startswith('.')]
+    if len(top_dirs) == 1 and (top_dirs[0] / 'app.json').is_file():
+        return top_dirs[0]
+    raise SystemExit(f'No app.json found in {source}')
+
+
+def validate_native_app_dir(pkg_dir: Path, *, allow_any_arch: bool = False,
+                            work_dir: Path | None = None) -> tuple[dict, list[dict]]:
+    manifest_path = pkg_dir / 'app.json'
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise ValueError(f'Missing regular app.json in {pkg_dir}')
+    raw_bytes = manifest_path.read_bytes()
+    if len(raw_bytes) > 65536:
+        raise ValueError('app.json exceeds 64 KiB limit')
+    try:
+        doc = json.loads(raw_bytes.decode('utf-8'))
+    except Exception as exc:
+        raise ValueError(f'Invalid UTF-8/JSON in app.json: {exc}') from exc
+    if not isinstance(doc, dict):
+        raise ValueError('app.json root must be a JSON object')
+    if doc.get('schema') != 1:
+        raise ValueError('app.json requires "schema": 1')
+
+    app_id = doc.get('id')
+    if not isinstance(app_id, str) or not NATIVE_APP_ID_RE.fullmatch(app_id):
+        raise ValueError(f'Invalid app.json id {app_id!r} (expected ^[a-z0-9][a-z0-9_-]{{0,47}}$)')
+    name = doc.get('name')
+    if not isinstance(name, str) or not name.strip() or len(name) > 120 or any(ord(c) < 0x20 for c in name):
+        raise ValueError(f'Invalid app.json name {name!r}')
+    exec_rel = doc.get('exec')
+    if not _is_safe_native_rel_path(exec_rel):
+        raise ValueError(f'Invalid app.json exec {exec_rel!r}')
+
+    pkg_root = pkg_dir.resolve()
+    exec_path = pkg_dir / exec_rel
+    if exec_path.is_symlink() or not exec_path.is_file():
+        raise ValueError(f'app.json exec does not exist as a regular file: {exec_rel!r}')
+    if pkg_root not in exec_path.resolve().parents:
+        raise ValueError(f'app.json exec escapes package directory: {exec_rel!r}')
+    exec_type = _check_native_exec_header(exec_path, allow_any_arch=allow_any_arch)
+
+    args = doc.get('args', [])
+    if not isinstance(args, list) or len(args) > 32 or not all(
+        isinstance(a, str) and len(a) <= 256 and '\x00' not in a for a in args
+    ):
+        raise ValueError('app.json args must be a list of up to 32 strings')
+
+    lib_paths = doc.get('libraryPaths', [])
+    if not isinstance(lib_paths, list) or len(lib_paths) > 8:
+        raise ValueError('app.json libraryPaths must be a list of up to 8 relative paths')
+    for lp in lib_paths:
+        if lp != '.' and not _is_safe_native_rel_path(lp):
+            raise ValueError(f'Invalid libraryPaths entry: {lp!r}')
+        lp_dir = pkg_dir if lp == '.' else (pkg_dir / lp)
+        if lp_dir.is_symlink() or not lp_dir.is_dir():
+            raise ValueError(f'libraryPaths directory missing or symlink: {lp!r}')
+        lp_resolved = lp_dir.resolve()
+        if lp_resolved != pkg_root and pkg_root not in lp_resolved.parents:
+            raise ValueError(f'libraryPaths entry escapes package directory: {lp!r}')
+
+    env = doc.get('env', {})
+    if not isinstance(env, dict) or len(env) > 32:
+        raise ValueError('app.json env must be an object of up to 32 string entries')
+    for k, v in env.items():
+        if (not isinstance(k, str) or not isinstance(v, str)
+                or not NATIVE_APP_ENV_KEY_RE.fullmatch(k)
+                or k.startswith('LD_') or k.startswith('ALVIDAA_') or k in DISALLOWED_NATIVE_ENV_KEYS
+                or len(v) > 192 or any(ord(c) < 0x20 or ord(c) > 0x7E for c in v)):
+            raise ValueError(f'Disallowed or invalid env entry: {k!r}')
+
+    run_as = doc.get('runAs', 'ui')
+    if run_as not in ('ui', 'root'):
+        raise ValueError(f'app.json runAs must be "ui" or "root", got {run_as!r}')
+    home_key = doc.get('homeKey', 'sigterm')
+    if home_key not in ('sigterm', 'ignore'):
+        raise ValueError(f'app.json homeKey must be "sigterm" or "ignore", got {home_key!r}')
+    icon_rel = doc.get('icon')
+    icon_staged = False
+    converted_icon_path: Path | None = None
+    if icon_rel is not None:
+        if not _is_safe_native_rel_path(icon_rel):
+            raise ValueError(f'Invalid app.json icon path: {icon_rel!r}')
+        icon_path = pkg_dir / icon_rel
+        if icon_path.is_symlink() or not icon_path.is_file():
+            raise ValueError(f'app.json icon does not exist as a regular file: {icon_rel!r}')
+        if pkg_root not in icon_path.resolve().parents:
+            raise ValueError(f'app.json icon escapes package directory: {icon_rel!r}')
+        if icon_path.lstat().st_size > MAX_NATIVE_ICON_SRC_BYTES:
+            raise ValueError(f'app.json icon exceeds 4 MiB limit: {icon_rel!r}')
+        icon_raw = icon_path.read_bytes()
+        if _is_valid_fra_icon(icon_raw):
+            icon_staged = True
+        elif work_dir is not None:
+            work_dir.mkdir(parents=True, exist_ok=True)
+            converted_icon_path = work_dir / 'icon.rgba'
+            _convert_native_icon_to_fra(icon_path, converted_icon_path)
+            icon_staged = True
+    else:
+        default_icon = pkg_dir / 'icon.rgba'
+        if default_icon.is_file() and not default_icon.is_symlink():
+            if _is_valid_fra_icon(default_icon.read_bytes()):
+                icon_staged = True
+
+    exec_norm = posixpath.normpath(exec_rel)
+    files: list[dict] = []
+    total_bytes = 0
+    for root_str, dirnames, filenames in os.walk(pkg_dir, followlinks=False):
+        root_p = Path(root_str)
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+        for d in dirnames:
+            if (root_p / d).is_symlink():
+                raise ValueError(f'Symlink directory disallowed in native app package: {d!r}')
+        for fn in sorted(filenames):
+            if fn.startswith('.'):
+                continue
+            fp = root_p / fn
+            if fp.is_symlink() or not fp.is_file():
+                raise ValueError(f'Non-regular file or symlink disallowed in package: {fp}')
+            rel = fp.relative_to(pkg_dir).as_posix()
+            if not _is_safe_native_rel_path(rel, max_len=240):
+                raise ValueError(f'Unsafe relative file path in package: {rel!r}')
+            if converted_icon_path is not None and rel == 'icon.rgba':
+                continue
+            st = fp.lstat()
+            total_bytes += st.st_size
+            if len(files) >= MAX_NATIVE_APP_FILES or total_bytes > MAX_NATIVE_APP_BYTES:
+                raise ValueError('Native app package exceeds file count or size limit')
+            is_exec = (rel == exec_norm) or bool(st.st_mode & 0o111)
+            files.append({
+                'rel': rel,
+                'src': fp,
+                'mode': 0o755 if is_exec else 0o644,
+                'size': st.st_size,
+            })
+
+    if converted_icon_path is not None:
+        ist = converted_icon_path.lstat()
+        total_bytes += ist.st_size
+        if len(files) >= MAX_NATIVE_APP_FILES or total_bytes > MAX_NATIVE_APP_BYTES:
+            raise ValueError('Native app package exceeds file count or size limit')
+        files.append({
+            'rel': 'icon.rgba',
+            'src': converted_icon_path,
+            'mode': 0o644,
+            'size': ist.st_size,
+        })
+
+    summary = {
+        'id': app_id,
+        'tileId': f'native_{app_id}',
+        'name': name,
+        'exec': exec_norm,
+        'execType': exec_type,
+        'runAs': run_as,
+        'homeKey': home_key,
+        'libraryPaths': lib_paths,
+        'iconStaged': icon_staged,
+        'fileCount': len(files),
+        'totalBytes': total_bytes,
+    }
+    return summary, files
+
+
+def default_apps_dir(install_dir: str, profile: dict) -> str:
+    if isinstance(profile.get('appsDir'), str) and profile['appsDir']:
+        return profile['appsDir']
+    parent = posixpath.dirname(install_dir.rstrip('/'))
+    return posixpath.join(parent, 'apps')
+
+
+def do_install_app(source: Path, apps_dir: str, install_dir: str, backend,
+                   guard: NeverTouchGuard, *, allow_any_arch: bool = False) -> dict:
+    apps_dir = guard.assert_allowed(apps_dir)
+    with tempfile.TemporaryDirectory(prefix='alvidaa-app-pkg-') as tmp:
+        tmp_path = Path(tmp)
+        extract_dir = tmp_path / 'pkg'
+        extract_dir.mkdir()
+        icon_work = tmp_path / 'icon'
+        pkg_dir = extract_native_app_package(source, extract_dir)
+        try:
+            summary, files = validate_native_app_dir(
+                pkg_dir, allow_any_arch=allow_any_arch, work_dir=icon_work
+            )
+        except ValueError as exc:
+            raise SystemExit(f'Invalid native app package: {exc}') from exc
+
+        app_dir = guard.assert_allowed(posixpath.join(apps_dir, summary['id']))
+        sup_path = f'{install_dir}/bin/alvidaa-supervisor'
+        anchor = posixpath.dirname(apps_dir.rstrip('/'))
+        need_mkdir_apps = not backend.exists(apps_dir)
+        was_immutable = (
+            backend.dir_immutable(anchor, supervisor_path=sup_path)
+            if need_mkdir_apps and anchor and anchor != '/' else None
+        )
+        if was_immutable and not backend.set_dir_immutable(anchor, False, supervisor_path=sup_path):
+            raise RuntimeError(f'Cannot clear immutable flag on {anchor} to create {apps_dir}')
+        try:
+            if need_mkdir_apps:
+                backend.check_rollback_paths([anchor])
+                backend.mkdir(apps_dir, 0o755, '0:0')
+        finally:
+            if was_immutable:
+                backend.set_dir_immutable(anchor, True, supervisor_path=sup_path)
+
+        backend.check_rollback_paths([apps_dir])
+        backend.write_app_tree(app_dir, files)
+        backend.sync()
+    return {
+        'ok': True,
+        'action': 'install-app',
+        'installed': True,
+        'appsDir': apps_dir,
+        'appDir': app_dir,
+        **summary,
+    }
+
+
+def do_list_apps(apps_dir: str, backend, guard: NeverTouchGuard) -> dict:
+    norm = guard.normalize_tv_path(apps_dir)
+    apps = []
+    for app_id in backend.list_subdirs(norm):
+        app_dir = posixpath.join(norm, app_id)
+        manifest_tv = posixpath.join(app_dir, 'app.json')
+        entry: dict = {'id': app_id, 'tileId': f'native_{app_id}', 'appDir': app_dir}
+        if not NATIVE_APP_ID_RE.fullmatch(app_id):
+            entry.update({'valid': False, 'error': 'invalid app directory id'})
+            apps.append(entry)
+            continue
+        if not backend.exists(manifest_tv):
+            entry.update({'valid': False, 'error': 'missing app.json'})
+            apps.append(entry)
+            continue
+        try:
+            doc = json.loads(backend.read_bytes(manifest_tv).decode('utf-8'))
+            if not isinstance(doc, dict) or doc.get('schema') != 1 or doc.get('id') != app_id:
+                raise ValueError('schema or id mismatch')
+            entry.update({
+                'valid': True,
+                'name': doc.get('name', app_id),
+                'exec': doc.get('exec', ''),
+                'runAs': doc.get('runAs', 'ui'),
+                'homeKey': doc.get('homeKey', 'sigterm'),
+            })
+        except Exception as exc:
+            entry.update({'valid': False, 'error': str(exc)})
+        apps.append(entry)
+    return {
+        'ok': True,
+        'action': 'list-apps',
+        'appsDir': norm,
+        'apps': apps,
+        'count': len(apps),
+    }
+
+
+def do_remove_app(app_id: str, apps_dir: str, backend, guard: NeverTouchGuard) -> dict:
+    if not isinstance(app_id, str) or not NATIVE_APP_ID_RE.fullmatch(app_id):
+        raise SystemExit(f'Invalid native app id: {app_id!r}')
+    apps_dir = guard.assert_allowed(apps_dir)
+    app_dir = guard.assert_allowed(posixpath.join(apps_dir, app_id))
+    if not backend.exists(app_dir):
+        raise SystemExit(f'Native app not installed: {app_dir}')
+    if not backend.is_real_dir(app_dir) or not backend.exists(posixpath.join(app_dir, 'app.json')):
+        raise SystemExit(f'Refusing to remove {app_dir}: not a real native app directory containing app.json')
+    backend.check_rollback_paths([app_dir])
+    backend.remove_tree(app_dir)
+    backend.sync()
+    return {
+        'ok': True,
+        'action': 'remove-app',
+        'removed': True,
+        'id': app_id,
+        'tileId': f'native_{app_id}',
+        'appsDir': apps_dir,
+        'appDir': app_dir,
     }
 
 
@@ -1927,8 +2507,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         'action',
-        choices=['package', 'plan', 'doctor', 'trial', 'install', 'upgrade', 'disable', 'enable', 'uninstall', 'status'],
+        choices=[
+            'package', 'plan', 'doctor', 'trial', 'install', 'upgrade',
+            'disable', 'enable', 'uninstall', 'status',
+            'install-app', 'list-apps', 'remove-app',
+        ],
     )
+    parser.add_argument('target', nargs='?', default=None,
+                        help='App directory/.tar.gz for `install-app`, or app id for `remove-app`')
     parser.add_argument('--model-profile', default='auto',
                         help='Optional model profile ID from models.json. Default "auto": auto-probes the TV '
                              'directly on live --host --execute runs (no models.json entry required), otherwise '
@@ -1937,6 +2523,10 @@ def main(argv: list[str] | None = None) -> int:
                         help='Path to models.json registry (only needed when passing an explicit --model-profile)')
     parser.add_argument('--install-dir', default=None,
                         help='Persistent install directory on TV (defaults to probed or profile installDir)')
+    parser.add_argument('--apps-dir', default=None,
+                        help='Sideloaded native apps directory on TV (defaults to <parent-of-installDir>/apps)')
+    parser.add_argument('--allow-any-arch', action='store_true',
+                        help='Allow non-ARMv7 ELF binaries in `install-app` (for offline host tests)')
     parser.add_argument('--trial-dir', default=None,
                         help='Ephemeral staging directory for `trial` (defaults to /dev/shm/alvidaa-trial or <runtimeDir>/alvidaa-trial)')
     parser.add_argument('--trial-seconds', type=int, default=15,
@@ -2001,7 +2591,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         live = bool(args.host and args.execute and args.local_root is None)
-        backend = make_backend(args, guard) if live and args.action not in ('plan', 'doctor') else None
+        backend = make_backend(args, guard) if live else None
         if args.model_profile == 'auto':
             if backend is not None:
                 profile = probe_tv_profile(backend)
@@ -2037,6 +2627,7 @@ def main(argv: list[str] | None = None) -> int:
         backend = backend or make_backend(args, guard)
         if args.action == 'trial':
             trial_dir = args.trial_dir or default_trial_dir(profile)
+            apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
             try:
                 res = do_trial(
                     trial_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
@@ -2046,6 +2637,7 @@ def main(argv: list[str] | None = None) -> int:
                     keep_trial_dir=args.keep_trial_dir,
                     allow_reboot=args.allow_reboot,
                     replace_stage=args.replace_stage,
+                    apps_dir=apps_dir,
                 )
             except FileExistsError as exc:
                 raise SystemExit(str(exc)) from exc
@@ -2082,6 +2674,22 @@ def main(argv: list[str] | None = None) -> int:
                                allow_reboot=args.allow_reboot, hook_script=args.hook_script, ipk_path=args.ipk_path)
         elif args.action == 'status':
             res = do_status(install_dir, backend)
+        elif args.action == 'install-app':
+            if not args.target:
+                raise SystemExit('`install-app` requires a package directory or .tar.gz path')
+            apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
+            res = do_install_app(
+                Path(args.target), apps_dir, install_dir, backend, guard,
+                allow_any_arch=args.allow_any_arch,
+            )
+        elif args.action == 'list-apps':
+            apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
+            res = do_list_apps(apps_dir, backend, guard)
+        elif args.action == 'remove-app':
+            if not args.target:
+                raise SystemExit('`remove-app` requires an app id')
+            apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
+            res = do_remove_app(args.target, apps_dir, backend, guard)
         else:
             raise AssertionError('unreachable')
 

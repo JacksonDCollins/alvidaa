@@ -31,11 +31,30 @@ static volatile sig_atomic_t stopped,forced_stop;
 static const char *image;
 static void stop(int sig){(void)sig;forced_stop=1;stopped=1;}
 #ifdef ALVIDAA_NATIVE_UI
+static int valid_native_route(const char *id){
+ if(!id||strncmp(id,"native_",7))return 0;
+ size_t len=strlen(id+7);
+ if(!len||len>32)return 0;
+ for(size_t i=0;i<len;++i){
+  char c=id[7+i];
+  if(!((c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='-'))return 0;
+ }
+ return 1;
+}
 static int native_action(void *context,int kind,const char *id,int physical){
  (void)context;
- if(kind!=0||!physical||strcmp(id,"42")||pending_selection||stopped)return 0;
+ if(!physical||!id||pending_selection||stopped)return 0;
+ if(kind==5){
+  if(!valid_native_route(id))return 0;
+  printf("{\"event\":\"remove-native\",\"id\":\"%s\"}\n",id+7);fflush(stdout);return 1;
+ }
+ if(kind==6){
+  if(!valid_native_route(id))return 0;
+  printf("{\"event\":\"native-log\",\"id\":\"%s\"}\n",id+7);fflush(stdout);return 1;
+ }
+ if(kind!=0||(strcmp(id,"42")&&!valid_native_route(id)))return 0;
  if(!alvidaa_ui_suspend(native_ui))return 0;
- pending_selection=1;puts("{\"event\":\"select\",\"appId\":\"42\"}");fflush(stdout);return 1;
+ pending_selection=1;printf("{\"event\":\"select\",\"appId\":\"%s\"}\n",id);fflush(stdout);return 1;
 }
 static int native_prepare_release(void *context,int forced){
  (void)context;int settled=alvidaa_ui_suspend(native_ui);
@@ -104,7 +123,7 @@ static int input(enum launcher_key *key,int *down){
   return 1;}
  char *newline=memchr(buffer,'\n',used);
  if(!newline){ssize_t n=read(0,buffer+used,sizeof buffer-used);if(n==0){stopped=1;return 0;}if(n<0){if(errno==EAGAIN||errno==EINTR)return 0;return -1;}used+=(size_t)n;newline=memchr(buffer,'\n',used);if(!newline)return used==sizeof buffer?-1:0;}
- size_t length=(size_t)(newline-buffer);char command[64];if(length>=sizeof command)return -1;memcpy(command,buffer,length);command[length]=0;memmove(buffer,newline+1,used-length-1);used-=length+1;
+ size_t length=(size_t)(newline-buffer);char command[128];if(length>=sizeof command)return -1;memcpy(command,buffer,length);command[length]=0;memmove(buffer,newline+1,used-length-1);used-=length+1;
  if(!strcmp(command,"stop")||!strcmp(command,"handoff")){stopped=1;return 0;}
  if(pending_selection)return 0; /* Freeze selection while admission/teardown is pending. */
 #ifdef FMTV
@@ -119,6 +138,17 @@ static int input(enum launcher_key *key,int *down){
   int x,y,activate;unsigned revision;char extra;
   if(sscanf(command+8,"%d %d %d %u %c",&x,&y,&activate,&revision,&extra)!=4||(activate!=0&&activate!=1))return -1;
   alvidaa_ui_pointer(native_ui,x,y,activate,revision);return 0;
+ }
+ if(native_ui&&!strncmp(command,"native-removed ",15)){
+  char id[40],status[16],extra;
+  if(sscanf(command+15,"%39s %15s %c",id,status,&extra)!=2)return -1;
+  char msg[80];snprintf(msg,sizeof msg,"%s %s",!strcmp(status,"ok")?"Removed":"Failed to remove",id);
+  alvidaa_ui_notify(native_ui,msg);return 0;
+ }
+ if(native_ui&&!strncmp(command,"native-log ",11)){
+  char id[40],status[16],extra;
+  if(sscanf(command+11,"%39s %15s %c",id,status,&extra)!=2)return -1;
+  alvidaa_ui_native_log(native_ui,id,status);return 0;
  }
 #endif
  const char *names[]={"up","down","left","right","select","back","home","0","1","2","3","4","5","6","7","8","9"};

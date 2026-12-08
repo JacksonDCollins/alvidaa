@@ -130,6 +130,13 @@ static bool has_text(const std::string& needle) {
     return false;
 }
 
+static bool has_text_substr(const std::string& needle) {
+    for (const auto& t : g_texts) {
+        if (t.text.find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
 static picojson::value read_prefs(const std::string& dir) {
     std::ifstream f(dir + "/alvidaa-prefs.json");
     picojson::value v;
@@ -758,6 +765,154 @@ int main(int argc, char** argv) {
         close(afd); close(sfd);
     }
 
+    // 7) Sideloaded apps management: hidden when 0 native apps, shown when present,
+    //    detail page (16) with metadata + View last log (17) + Remove confirmation (15),
+    //    saveView collapses pages 14/15/16/17 to SettingsRoot (3).
+    {
+        struct RemoveCtx {
+            std::string spoken;
+            Action last_action = Launch;
+            std::string last_id;
+            bool last_physical = false;
+            int calls = 0;
+        } ctx;
+        const std::string sdir = state_root + "/s_sideload";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        assert(afd >= 0 && sfd >= 0);
+
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& t) { static_cast<RemoveCtx*>(p)->spoken = t; };
+        hooks.action = [](void* p, Action a, const std::string& id, bool phys) {
+            auto* c = static_cast<RemoveCtx*>(p);
+            c->last_action = a;
+            c->last_id = id;
+            c->last_physical = phys;
+            c->calls++;
+            return true;
+        };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 10000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+        const std::string cat_none =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_none));
+        // Open Home settings and verify last row is App groups (no Sideloaded apps row).
+        tap(ui, Down, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Select, now);
+        for (int i = 0; i < 20; ++i) tap(ui, Down, now);
+        assert(ctx.spoken == "App groups 0");
+
+        // Reload catalog with two native_* apps -> Sideloaded apps row appears.
+        const std::string cat_two =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true},"
+            "{\"id\":\"native_alpha\",\"name\":\"Alpha\",\"launchable\":true,\"runAs\":\"ui\",\"homeKey\":\"sigterm\"},"
+            "{\"id\":\"native_beta\",\"name\":\"Beta\",\"launchable\":true,\"runAs\":\"root\",\"homeKey\":\"ignore\"}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_two));
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Sideloaded apps 2 installed");
+
+        // Enter SettingsSideloaded -> page 14, lists Alpha then Beta.
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":14") != std::string::npos);
+        assert(ctx.spoken == "Alpha alpha");
+
+        // Select Alpha -> SettingsNativeApp (page 16) showing metadata subtitle and View last log / Remove rows.
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":16") != std::string::npos);
+        assert(ctx.spoken == "View last log app-alpha.log");
+        assert(ui.render());
+        assert(has_text_substr("runAs: ui"));
+        assert(has_text_substr("homeKey: sigterm"));
+
+        // Select View last log -> dispatches Action::ViewNativeAppLog("native_alpha", physical=true), enters page 17.
+        tap(ui, Select, now);
+        assert(ctx.calls == 1);
+        assert(ctx.last_action == ViewNativeAppLog);
+        assert(ctx.last_id == "native_alpha");
+        assert(ctx.last_physical);
+        assert(ui.status().find("\"page\":17") != std::string::npos);
+        assert(ui.render());
+        assert(has_text("Loading log..."));
+        assert(ui.saveView(sfd));
+
+        // Publish a 20-line sanitized log JSON and notify Shell -> auto-scrolls to bottom (Lines 7–20 of 20).
+        {
+            std::string json = "{\"version\":1,\"id\":\"alpha\",\"exists\":true,\"lines\":[";
+            for (int i = 1; i <= 20; ++i) {
+                if (i > 1) json += ",";
+                json += "\"line-" + std::to_string(i) + "\"";
+            }
+            json += "]}";
+            std::ofstream out(sdir + "/native-app-log.json");
+            out << json;
+        }
+        ui.nativeLogReady("alpha", "ok", now += 100);
+        assert(ui.render());
+        assert(has_text("line-20"));
+        assert(has_text_substr("Lines 7"));
+        // Scroll Up by 1 line -> shows line-6 through line-19.
+        tap(ui, Up, now);
+        assert(ui.render());
+        assert(has_text("line-6"));
+        // Empty and failed statuses render clearly.
+        ui.nativeLogReady("alpha", "empty", now += 100);
+        assert(ui.render());
+        assert(has_text_substr("No log output yet"));
+        ui.nativeLogReady("alpha", "failed", now += 100);
+        assert(ui.render());
+        assert(has_text("Could not read app log."));
+
+        // Back from log viewer returns to SettingsNativeApp (page 16, row 0).
+        tap(ui, Back, now);
+        assert(ui.status().find("\"page\":16") != std::string::npos);
+
+        // Move to Remove Alpha (row 1) -> SettingsRemoveNativeApp (page 15), Cancel returns to page 16.
+        tap(ui, Down, now);
+        tap(ui, Select, now);
+        assert(ui.status().find("\"page\":15") != std::string::npos);
+        tap(ui, Select, now); // Cancel (row 0)
+        assert(ui.status().find("\"page\":16") != std::string::npos);
+        assert(ctx.calls == 1);
+
+        // Confirm removal of Alpha -> dispatches Action::RemoveNativeApp("native_alpha", physical=true).
+        tap(ui, Select, now); // Already focused on row 1 (Remove Alpha) after Cancel
+        tap(ui, Down, now);
+        tap(ui, Select, now);
+        assert(ctx.calls == 2);
+        assert(ctx.last_action == RemoveNativeApp);
+        assert(ctx.last_id == "native_alpha");
+        assert(ctx.last_physical);
+        assert(ui.status().find("\"page\":14") != std::string::npos);
+
+        // Catalog updates without native_alpha -> Beta remains; removing Beta returns to SettingsRoot.
+        const std::string cat_one =
+            "{\"apps\":[{\"id\":\"42\",\"name\":\"Plex\",\"launchable\":true},"
+            "{\"id\":\"native_beta\",\"name\":\"Beta\",\"launchable\":true,\"runAs\":\"root\",\"homeKey\":\"ignore\"}],"
+            "\"inputs\":[{\"id\":\"HDMI1\",\"name\":\"HDMI 1\",\"connected\":true}]}";
+        assert(ui.catalog(cat_one));
+        tap(ui, Select, now); // Beta detail page (16)
+        assert(ui.status().find("\"page\":16") != std::string::npos);
+        tap(ui, Down, now);   // Remove Beta
+        tap(ui, Select, now); // Confirm page (15)
+        tap(ui, Down, now);   // Confirm row
+        tap(ui, Select, now); // Remove last app -> SettingsRoot (3)
+        assert(ctx.calls == 3);
+        assert(ctx.last_action == RemoveNativeApp);
+        assert(ctx.last_id == "native_beta");
+        assert(ui.status().find("\"page\":3") != std::string::npos);
+
+        // Saved view from page 17 restores safely to SettingsRoot (page 3).
+        assert(ui.restoreView(sfd));
+        assert(ui.status().find("\"page\":3") != std::string::npos);
+
+        close(afd); close(sfd);
+    }
+
     std::cout << "parity tests passed\n";
     return 0;
 }
@@ -836,6 +991,24 @@ class NativeParityTests(unittest.TestCase):
                 rgba_total += path.stat().st_size
             # All 18 Lane 3 assets compressed must stay comfortably under 3 MiB.
             self.assertLess(rgba_total, 3 * 1024 * 1024)
+
+    def test_native_app_starter_host_build(self):
+        builder = HERE / 'examples/native-app-starter/build.py'
+        self.assertTrue(builder.is_file())
+        with tempfile.TemporaryDirectory(prefix='starter-build-') as directory:
+            out_dir = Path(directory) / 'starter'
+            result = subprocess.run(
+                ['python3', str(builder), '--cc', 'cc', '--output', str(out_dir)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((out_dir / 'bin' / 'starter').is_file())
+            manifest = json.loads((out_dir / 'app.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['id'], 'starter')
+            self.assertEqual(manifest['exec'], 'bin/starter')
+            self.assertTrue((out_dir / 'icon.svg').is_file())
 
 
 if __name__ == '__main__':

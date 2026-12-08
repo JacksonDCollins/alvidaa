@@ -652,7 +652,8 @@ private:
         uint32_t gen = 0;
         bool has_gen = json_uint32(row, "generation", gen);
 
-        if (action == "prepare" && detail.compare(0, 7, "source:") == 0) {
+        if (action == "prepare" &&
+            (detail.compare(0, 7, "source:") == 0 || detail.compare(0, 7, "native_") == 0)) {
             if (!has_gen || gen == 0) return fail();
             source_generation_ = gen;
             return true;
@@ -663,6 +664,10 @@ private:
         }
         if (source_generation_ != 0 && has_gen && gen > source_generation_) {
             source_generation_ = 0;
+            if (action == "phase" && detail == "launcher") {
+                drawing_generation_ = gen;
+                return true;
+            }
         }
 
         if (action == "prepare") {

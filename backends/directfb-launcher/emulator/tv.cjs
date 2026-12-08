@@ -9,6 +9,9 @@ const {EventEmitter, once} = require('node:events');
 const {runNativeSession} = require('./native-session.cjs');
 const {build} = require('./build.cjs');
 
+const NATIVE_APP_RE=/^native_[a-z0-9_-]{1,32}$/;
+const NATIVE_SLUG_RE=/^[a-z0-9_-]{1,32}$/;
+
 // Behavioral P1015 contract simulator, NOT an ARM/firmware emulator.
 class TVEmulator extends EventEmitter {
   constructor({binary, fault='none', launchTimeoutMs=1500, alvidaa=false, assets, stateDirectory, apps, catalog, artRoot}={}) {
@@ -25,9 +28,11 @@ class TVEmulator extends EventEmitter {
     this.abort=new AbortController();this.log=[];this.sequence=0;this.revision=0;
     this.phase='starting';this.owner=null;this.generation=0;this.selected=0;this.frames=0;this.displayReady=false;
     this.source={kind:'source',sourceId:'idle'};this.returns=[];
-    this.display=null;this.app=null;this.tickets=new Set();this.launches=0;
+    this.display=null;this.app=null;this.activeAppId=null;this.tickets=new Set();this.launches=0;
     this.services=Object.freeze({systemserver:true,tvmain:true,appManager:true,hisenseUI:fault==='stock-owner'});
     this.alvidaa=alvidaa;
+    this.catalogData=null;
+    this.nativeLogs=new Map();
     if(alvidaa){
       try{
         assert.ok(!artRoot||(!assets&&catalog),'--art-root requires a catalog and generated assets');
@@ -37,12 +42,21 @@ class TVEmulator extends EventEmitter {
         fs.mkdirSync(this.nativeState,{recursive:true,mode:0o700});
         const state=fs.lstatSync(this.nativeState);assert.ok(state.isDirectory()&&!state.isSymbolicLink()&&state.uid===process.getuid()&&!(state.mode&0o077),'private native state directory required');
         const packaged=path.join(this.assets,'catalog.json'),source=catalog&&assets?catalog:fs.existsSync(packaged)?packaged:null;
-        const data=source?require('../alvidaa/catalog.cjs').readCatalog(source):{apps:apps||[{id:'42',name:'Plex'}],inputs:[{id:'sim-tv',name:'Live TV',connected:true},{id:'sim-hdmi1',name:'PlayStation 5',connected:true},{id:'sim-hdmi2',name:'HDMI 2',connected:false},{id:'sim-hdmi3',name:'Apple TV',connected:true},{id:'sim-usb',name:'USB',connected:false},{id:'sim-av',name:'AV',connected:false}]};
-        const temporary=path.join(this.nativeState,`.catalog-${process.pid}-${Date.now()}`);
-        fs.writeFileSync(temporary,JSON.stringify(data),{flag:'wx',mode:0o600});
-        fs.renameSync(temporary,path.join(this.nativeState,'catalog.json'));
+        this.catalogData=source?require('../alvidaa/catalog.cjs').readCatalog(source):{apps:apps||[{id:'42',name:'Plex'},{id:'native_starter',name:'Native Starter',launchable:true,runAs:'ui',homeKey:'sigterm'}],inputs:[{id:'sim-tv',name:'Live TV',connected:true},{id:'sim-hdmi1',name:'PlayStation 5',connected:true},{id:'sim-hdmi2',name:'HDMI 2',connected:false},{id:'sim-hdmi3',name:'Apple TV',connected:true},{id:'sim-usb',name:'USB',connected:false},{id:'sim-av',name:'AV',connected:false}]};
+        this.writeCatalogAtomic();
       }catch(error){fs.rmSync(this.directory,{recursive:true,force:true});throw error;}
     }
+  }
+  writeCatalogAtomic() {
+    const temporary=path.join(this.nativeState,`.catalog-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    fs.writeFileSync(temporary,JSON.stringify(this.catalogData),{flag:'wx',mode:0o600});
+    fs.renameSync(temporary,path.join(this.nativeState,'catalog.json'));
+  }
+  writeNativeLogAtomic(slug, lines) {
+    const temporary=path.join(this.nativeState,`.native-log-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const payload={version:1,id:slug,exists:lines.length>0,lines};
+    fs.writeFileSync(temporary,JSON.stringify(payload),{flag:'wx',mode:0o600});
+    fs.renameSync(temporary,path.join(this.nativeState,'native-app-log.json'));
   }
   record(event) {
     const entry={sequence:++this.sequence,simulated:true,...event};
@@ -59,7 +73,8 @@ class TVEmulator extends EventEmitter {
     const native={
       catalogue:async()=>{assert.ok(!this.services.hisenseUI,'launcher identity already owned by stock GUI');return [{appId:'42',appName:'Plex'}];},
       prepare:async appId=>{
-        assert.equal(this.owner,'launcher');assert.equal(appId,'42');
+        assert.equal(this.owner,'launcher');
+        assert.ok(appId==='42'||(this.alvidaa&&NATIVE_APP_RE.test(appId)),`unsupported appId: ${appId}`);
         if(this.fault==='admission-timeout')return new Promise(()=>{});
         assert.ok(!['parental','consent','resources','timeshift'].includes(this.fault),`${this.fault} admission denied`);
         const ticket=Object.freeze({appId,generation:this.generation});this.tickets.add(ticket);
@@ -70,25 +85,32 @@ class TVEmulator extends EventEmitter {
         assert.ok(this.tickets.delete(ticket),'invalid/replayed admission ticket');
         this.launches++;this.record({event:'launch-request',appId:ticket.appId,generation:ticket.generation});
         if(this.fault==='reject')return false;
+        if(NATIVE_APP_RE.test(ticket.appId)){
+          const slug=ticket.appId.slice(7);
+          const prev=this.nativeLogs.get(slug)||[];
+          prev.push(`${slug}: ready on layer 1 (1920x1080 DSPF_ARGB) [gen ${ticket.generation}]`);
+          prev.push(`${slug}: press Back or Home to return to alvidaa`);
+          this.nativeLogs.set(slug,prev.slice(-24));
+        }
         const child=fork(path.join(__dirname,'plex-standin.cjs'),[],{stdio:['ignore','ignore','pipe','ipc']});
-        this.app=child;this.owner='42';
+        this.app=child;this.activeAppId=ticket.appId;this.owner=ticket.appId;
         child.on('error',error=>{this.record({event:'app-error',failure:error.message});this.abort.abort();});
         child.on('message',message=>{
-          if(message?.event!=='running'||message.appId!=='42'||message.generation!==ticket.generation)return;
-          this.source={kind:'app',appId:this.fault==='wrong-app'?'foreign':'42'};
+          if(message?.event!=='running'||message.appId!==ticket.appId||message.generation!==ticket.generation)return;
+          this.source={kind:'app',appId:this.fault==='wrong-app'?'foreign':ticket.appId};
           this.record({event:'app-running',appId:this.source.appId,generation:ticket.generation});
         });
         child.on('close',(code,signal)=>{
-          if(this.app===child)this.app=null;
+          if(this.app===child){this.app=null;this.activeAppId=null;}
           this.owner=null;this.source={kind:'source',sourceId:'idle'};
-          this.record({event:'app-exited',appId:'42',code,signal,generation:ticket.generation});
+          this.record({event:'app-exited',appId:ticket.appId,code,signal,generation:ticket.generation});
           if(this.abort.signal.aborted||this.fault==='missing-return'||code!==0||signal)return;
           const intent={kind:'return',fresh:true,source:'owned-app-exit-route',
-            appId:this.fault==='wrong-return-app'?'foreign':'42',
+            appId:this.fault==='wrong-return-app'?'foreign':ticket.appId,
             generation:ticket.generation+(this.fault==='wrong-generation'?1:0),sequence:this.sequence};
           this.returns.push(intent);this.emit('return-intent');
         });
-        child.send({command:'start',appId:'42',generation:ticket.generation,suppressReady:this.fault==='activation-timeout'});
+        child.send({command:'start',appId:ticket.appId,generation:ticket.generation,suppressReady:this.fault==='activation-timeout'});
         return true;
       },
       state:async()=>({fresh:true,revision:this.fault==='stale-state'?1:++this.revision,...this.source}),
@@ -127,6 +149,28 @@ class TVEmulator extends EventEmitter {
             pending=false;
             this.record({event:'admission-denied',failure:error.message});
           });
+        } else if(message.event==='native-log'&&this.alvidaa&&NATIVE_SLUG_RE.test(message.id||'')) {
+          const slug=message.id,lines=this.nativeLogs.get(slug)||[];
+          try{
+            this.writeNativeLogAtomic(slug,lines);
+            const status=lines.length?'ok':'empty';
+            if(!child.stdin.destroyed)child.stdin.write(`native-log ${slug} ${status}\n`);
+            this.record({event:'native-log',id:slug,status,lines:lines.length});
+          }catch{
+            if(!child.stdin.destroyed)child.stdin.write(`native-log ${slug} failed\n`);
+          }
+        } else if(message.event==='remove-native'&&this.alvidaa&&NATIVE_SLUG_RE.test(message.id||'')) {
+          const slug=message.id,route=`native_${slug}`;
+          const before=this.catalogData.apps.length;
+          this.catalogData.apps=this.catalogData.apps.filter(a=>a.id!==route);
+          const removed=this.catalogData.apps.length<before;
+          if(removed){
+            this.nativeLogs.delete(slug);
+            try{fs.rmSync(path.join(this.nativeState,'native-app-log.json'),{force:true});}catch{}
+            this.writeCatalogAtomic();
+          }
+          if(!child.stdin.destroyed)child.stdin.write(`native-removed ${slug} ${removed?'ok':'failed'}\n`);
+          this.record({event:'remove-native',id:slug,ok:removed});
         } else if(message.event==='done')done=message;
       });
       child.on('error',reject);
@@ -153,7 +197,7 @@ class TVEmulator extends EventEmitter {
   }
   returnFromApp() {
     assert.ok(this.app&&this.phase==='native','no active owned app');
-    this.record({event:'owned-exit-request',appId:'42',generation:this.generation});
+    this.record({event:'owned-exit-request',appId:this.activeAppId||'42',generation:this.generation});
     this.app.send({command:'exit'});
   }
   async close() {

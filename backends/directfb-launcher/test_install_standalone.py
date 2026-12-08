@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for install-standalone.py (never-touch.json enforcement, install/disable/enable/uninstall, IPK/shell hook rollback) and alvidaa-directfb-boot.sh."""
 
+import contextlib
 import gzip
 import hashlib
 import importlib.util
@@ -251,6 +252,89 @@ class InstallStandaloneTests(unittest.TestCase):
         pref.mkdir()
         (pref / 'build.json').write_text('{}', encoding='utf-8')
         self.assertEqual(mod.default_candidate_dir(pref, leg), pref)
+
+    def test_auto_probe_multiline_startgui_live_doctor_and_trial_apps_dir(self) -> None:
+        mod = load_installer()
+        guard = mod.NeverTouchGuard()
+
+        # 1) Multiline backslash-continued LD_LIBRARY_PATH, trailing slashes, and partial extraEnv.
+        sys_root = self.root / 'tv_sysui_multiline'
+        (sys_root / 'APPS').mkdir(parents=True)
+        for rel, data in (
+            ('opt/hisenseUI/bin/SystemUI', b'\x7fELF'),
+            ('usr/local/bin/systemserver', b'\x7fELF'),
+            ('basic/app_man', b'\x7fELF'),
+            ('usr/local/etc/apm/application-config.ini', b'[YouTube]\nkeycode=200\n'),
+            ('sys/fs/selinux/enforce', b'1\n'),
+            ('opt/hisenseUI/startgui.sh', (
+                b'#!/bin/sh\n'
+                b'export LD_LIBRARY_PATH="/usr/local/lib:\\\n'
+                b'  /opt/hisenseUI/lib:/vendor/lib/:/opt/libs:\\\n'
+                b'  /opt/cobalt/lib:$LD_LIBRARY_PATH"\n'
+                b'export UI_IGNORE_DFB_WAIT=true\n'
+            )),
+        ):
+            p = sys_root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+
+        p_sys = mod.probe_tv_profile(mod.LocalRootBackend(sys_root, guard))
+        ld_parts = p_sys['ldLibraryPath'].split(':')
+        self.assertFalse(any('\\' in d for d in ld_parts), ld_parts)
+        self.assertIn('/opt/libs', ld_parts)
+        self.assertIn('/opt/cobalt/lib', ld_parts)
+        self.assertEqual(ld_parts.count('/vendor/lib'), 1, ld_parts)
+        self.assertNotIn('/vendor/lib/', ld_parts)
+        self.assertEqual(p_sys['extraEnv'], ['UI_IGNORE_DFB_WAIT=true', 'KMQR2_UDPHOST=127.0.0.1:12321'])
+
+        # 2) Live `doctor` with --host ... --execute probes the TV instead of falling back to mtk9602.
+        fake_key = self.root / 'id_ed25519'
+        fake_kh = self.root / 'known_hosts'
+        fake_key.write_text('key\n', encoding='utf-8')
+        fake_kh.write_text('kh\n', encoding='utf-8')
+        doc_assets = self.root / 'doc_assets'
+        doc_assets.mkdir()
+        (doc_assets / 'Inter.ttf').write_bytes(b'ttf')
+        (doc_assets / 'fonts.list').write_text('Inter.ttf\n', encoding='utf-8')
+        (doc_assets / 'wallpaper.rgba').write_bytes(b'\x00' * 16)
+        live_backend = mod.LocalRootBackend(sys_root, guard)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with patch.object(mod, 'make_backend', return_value=live_backend), \
+             contextlib.redirect_stdout(stdout_buf), \
+             contextlib.redirect_stderr(stderr_buf):
+            rc = mod.main([
+                'doctor',
+                '--host', '192.0.2.10',
+                '--key', str(fake_key),
+                '--known-hosts', str(fake_kh),
+                '--execute',
+                '--ui-dir', str(self.ui_dir),
+                '--supervisor-dir', str(self.sup_dir),
+                '--assets-dir', str(doc_assets),
+            ])
+        self.assertEqual(rc, 0, stderr_buf.getvalue() + stdout_buf.getvalue())
+        doc = json.loads(stdout_buf.getvalue())
+        checks = {c['check']: c for c in doc['checks']}
+        self.assertEqual(checks['modelProfile']['detail']['id'], 'auto-systemui')
+        self.assertEqual(checks['neverTouch']['detail']['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(checks['neverTouch']['detail']['defaultTrialDir'], '/APPS/alvidaa/directfb/runtime/alvidaa-trial')
+
+        # 3) `trial` preserves appsDir (/APPS/alvidaa/apps) in staged model-profile.json instead of
+        # letting supervisor derive <trial_parent>/apps (/APPS/alvidaa/directfb/runtime/apps).
+        trial_res = mod.do_trial(
+            '/APPS/alvidaa/directfb/runtime/alvidaa-trial',
+            self.ui_dir, self.sup_dir, doc_assets,
+            p_sys, live_backend, guard,
+            duration_s=10, first_frame_timeout_ms=5000, keep_trial_dir=True,
+            allow_reboot=True,
+        )
+        self.assertEqual(trial_res['modelProfile']['appsDir'], '/APPS/alvidaa/apps')
+        staged_prof = json.loads(
+            (sys_root / 'APPS/alvidaa/directfb/runtime/alvidaa-trial/model-profile.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(staged_prof['installDir'], '/APPS/alvidaa/directfb/runtime/alvidaa-trial')
+        self.assertEqual(staged_prof['appsDir'], '/APPS/alvidaa/apps')
 
     def test_restore_waits_for_supervisor_to_stop_itself(self) -> None:
         mod = load_installer()
@@ -926,6 +1010,141 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(st['hookIntact'])
         self.assertTrue(st['enabled'])
 
+    def test_install_list_remove_native_app_dir_and_tarball(self) -> None:
+        # Minimal valid 32-bit LE ARMv7 ELF header (EI_CLASS=1, EI_DATA=1, e_machine=40=0x28).
+        arm_elf = b'\x7fELF\x01\x01\x01' + b'\x00' * 9 + b'\x02\x00\x28\x00' + b'\x00' * 32
+
+        # 1) Install from a directory.
+        app_src = self.root / 'src-demo'
+        (app_src / 'bin').mkdir(parents=True)
+        (app_src / 'lib').mkdir()
+        (app_src / 'bin/demo').write_bytes(arm_elf)
+        (app_src / 'bin/demo').chmod(0o755)
+        (app_src / 'lib/libfoo.so').write_bytes(b'so-v1')
+        (app_src / 'stale.txt').write_text('old\n', encoding='utf-8')
+        (app_src / 'app.json').write_text(json.dumps({
+            'schema': 1,
+            'id': 'demo',
+            'name': 'Demo App',
+            'exec': 'bin/demo',
+            'args': ['--v1'],
+            'libraryPaths': ['lib'],
+            'env': {'SDL_VIDEODRIVER': 'directfb'},
+            'runAs': 'ui',
+            'homeKey': 'sigterm',
+        }), encoding='utf-8')
+
+        out = io.StringIO()
+        with patch('sys.stdout', out):
+            rc = self.mod.main(['install-app', str(app_src), '--local-root', str(self.local_tv)])
+        self.assertEqual(rc, 0, out.getvalue())
+        res = json.loads(out.getvalue())
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['id'], 'demo')
+        self.assertEqual(res['tileId'], 'native_demo')
+        self.assertEqual(res['appDir'], '/var/local/alvidaa/apps/demo')
+        installed_bin = self.local_tv / 'var/local/alvidaa/apps/demo/bin/demo'
+        self.assertEqual(installed_bin.read_bytes(), arm_elf)
+        self.assertTrue(installed_bin.stat().st_mode & 0o111)
+
+        # 2) list-apps shows demo.
+        out_ls = io.StringIO()
+        with patch('sys.stdout', out_ls):
+            rc_ls = self.mod.main(['list-apps', '--local-root', str(self.local_tv)])
+        self.assertEqual(rc_ls, 0, out_ls.getvalue())
+        ls_res = json.loads(out_ls.getvalue())
+        self.assertEqual(len(ls_res['apps']), 1)
+        self.assertEqual(ls_res['apps'][0]['id'], 'demo')
+        self.assertEqual(ls_res['apps'][0]['tileId'], 'native_demo')
+
+        # 3) Replace atomically from a wrapped .tar.gz archive (<id>/app.json); stale.txt disappears.
+        pkg_tgz = self.root / 'demo-v2.tar.gz'
+        with tarfile.open(pkg_tgz, 'w:gz') as tf:
+            for rel, data, mode in (
+                ('demo/app.json', json.dumps({
+                    'schema': 1, 'id': 'demo', 'name': 'Demo v2', 'exec': 'run.sh',
+                }).encode('utf-8'), 0o644),
+                ('demo/run.sh', b'#!/bin/sh\necho v2\n', 0o755),
+            ):
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(data)
+                ti.mode = mode
+                tf.addfile(ti, io.BytesIO(data))
+
+        out_v2 = io.StringIO()
+        with patch('sys.stdout', out_v2):
+            rc_v2 = self.mod.main(['install-app', str(pkg_tgz), '--local-root', str(self.local_tv)])
+        self.assertEqual(rc_v2, 0, out_v2.getvalue())
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/apps/demo/stale.txt').exists())
+        self.assertTrue((self.local_tv / 'var/local/alvidaa/apps/demo/run.sh').is_file())
+        self.assertEqual(json.loads(out_v2.getvalue())['name'], 'Demo v2')
+
+        # 4) remove-app removes demo cleanly, and refuses missing / symlink / non-app dirs.
+        out_rm = io.StringIO()
+        with patch('sys.stdout', out_rm):
+            rc_rm = self.mod.main(['remove-app', 'demo', '--local-root', str(self.local_tv)])
+        self.assertEqual(rc_rm, 0, out_rm.getvalue())
+        self.assertFalse((self.local_tv / 'var/local/alvidaa/apps/demo').exists())
+
+        with self.assertRaises(SystemExit):
+            self.mod.main(['remove-app', 'demo', '--local-root', str(self.local_tv)])
+
+        bogus = self.local_tv / 'var/local/alvidaa/apps/bogus'
+        bogus.mkdir(parents=True)
+        (bogus / 'keep.txt').write_text('keep', encoding='utf-8')
+        with self.assertRaises(SystemExit):
+            self.mod.main(['remove-app', 'bogus', '--local-root', str(self.local_tv)])
+        self.assertTrue((bogus / 'keep.txt').exists())
+
+    def test_install_app_rejects_bad_manifests_and_arch(self) -> None:
+        # x86-64 ELF (EI_CLASS=2, e_machine=62=0x3e) rejected unless --allow-any-arch.
+        x64_elf = b'\x7fELF\x02\x01\x01' + b'\x00' * 9 + b'\x02\x00\x3e\x00' + b'\x00' * 32
+        x64_dir = self.root / 'x64-app'
+        x64_dir.mkdir()
+        (x64_dir / 'app').write_bytes(x64_elf)
+        (x64_dir / 'app').chmod(0o755)
+        (x64_dir / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'x64app', 'name': 'X64', 'exec': 'app',
+        }), encoding='utf-8')
+        with self.assertRaises(SystemExit):
+            self.mod.main(['install-app', str(x64_dir), '--local-root', str(self.local_tv)])
+        out_ok = io.StringIO()
+        with patch('sys.stdout', out_ok):
+            self.assertEqual(
+                self.mod.main(['install-app', str(x64_dir), '--allow-any-arch', '--local-root', str(self.local_tv)]), 0
+            )
+
+        # Disallowed env key (LD_PRELOAD) rejected.
+        bad_env = self.root / 'bad-env'
+        bad_env.mkdir()
+        (bad_env / 'run.sh').write_text('#!/bin/sh\n', encoding='utf-8')
+        (bad_env / 'run.sh').chmod(0o755)
+        (bad_env / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'badenv', 'name': 'Bad', 'exec': 'run.sh',
+            'env': {'LD_PRELOAD': '/tmp/x.so'},
+        }), encoding='utf-8')
+        with self.assertRaises(SystemExit):
+            self.mod.main(['install-app', str(bad_env), '--local-root', str(self.local_tv)])
+
+        # Tar archive with path traversal rejected.
+        bad_tgz = self.root / 'evil.tar.gz'
+        with tarfile.open(bad_tgz, 'w:gz') as tf:
+            ti = tarfile.TarInfo('../escape.txt')
+            ti.size = 4
+            tf.addfile(ti, io.BytesIO(b'evil'))
+        with self.assertRaises(SystemExit):
+            self.mod.main(['install-app', str(bad_tgz), '--local-root', str(self.local_tv)])
+
+        # Directory containing a symlink rejected.
+        sym_dir = self.root / 'sym-app'
+        sym_dir.mkdir()
+        (sym_dir / 'run.sh').symlink_to('/bin/sh')
+        (sym_dir / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'symapp', 'name': 'Sym', 'exec': 'run.sh',
+        }), encoding='utf-8')
+        with self.assertRaises(SystemExit):
+            self.mod.main(['install-app', str(sym_dir), '--local-root', str(self.local_tv)])
+
 
 class SshStagingTests(unittest.TestCase):
     """Run the emitted shell locally with only the named TV commands available."""
@@ -1248,6 +1467,118 @@ fi
         self.assertIs(self.backend.dir_immutable(str(target), supervisor_path=str(sup)), True)
         self.assertTrue(self.backend.set_dir_immutable(str(target), False, supervisor_path=str(sup)))
         self.assertFalse((self.root / 'ioctl.flag').exists())
+
+    def test_ssh_native_app_install_unlocks_and_relocks_immutable_anchor(self):
+        # Provide tar + mock chown/sync/lsattr/chattr and verify do_install_app unlocks
+        # /alvidaa when creating /alvidaa/apps for the first time, then restores +i.
+        (self.tools / 'tar').symlink_to(Path('/usr/bin/tar'))
+        (self.tools / 'gzip').symlink_to(Path('/usr/bin/gzip'))
+        self.script('chown', 'exit 0')
+        self.script('sync', 'exit 0')
+        anchor = self.root / 'alvidaa'
+        anchor.mkdir()
+        install_dir = anchor / 'directfb'
+        install_dir.mkdir()
+        apps_dir = anchor / 'apps'
+        flag = self.root / 'anchor.i'
+        flag.write_text('1', encoding='utf-8')
+        self.script('lsattr', '[ "$1" = -d ] || exit 2; [ -e "$TV_ROOT/anchor.i" ] && echo "----i--A------e----- $2" || echo "-------A------e----- $2"')
+        self.script('chattr', 'case "$1" in +i) : > "$TV_ROOT/anchor.i";; -i) rm -f "$TV_ROOT/anchor.i";; *) exit 2;; esac')
+
+        src = self.root / 'pkg'
+        src.mkdir()
+        (src / 'run.sh').write_text('#!/bin/sh\necho hi\n', encoding='utf-8')
+        (src / 'run.sh').chmod(0o755)
+        (src / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'hello', 'name': 'Hello', 'exec': 'run.sh',
+        }), encoding='utf-8')
+
+        guard = self.mod.NeverTouchGuard()
+        with patch.object(self.backend, 'check_rollback_paths'):
+            res = self.mod.do_install_app(
+                src, str(apps_dir), str(install_dir), self.backend, guard,
+            )
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['tileId'], 'native_hello')
+        self.assertTrue(flag.exists(), 'immutable anchor must be re-locked after creating appsDir')
+        self.assertTrue((apps_dir / 'hello/app.json').is_file())
+        self.assertTrue((apps_dir / 'hello/run.sh').is_file())
+        self.assertEqual(self.backend.list_subdirs(str(apps_dir)), ['hello'])
+
+    def test_native_app_icon_staging_and_validation(self):
+        import struct
+        import zlib
+
+        def make_png(w: int, h: int) -> bytes:
+            def chunk(kind: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+                return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', crc)
+            ihdr = struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)
+            raw = b''.join(b'\x00' + (b'\xee\x33\x22\xff' * w) for _ in range(h))
+            return (
+                b'\x89PNG\r\n\x1a\n'
+                + chunk(b'IHDR', ihdr)
+                + chunk(b'IDAT', zlib.compress(raw, 6))
+                + chunk(b'IEND', b'')
+            )
+
+        (self.tools / 'tar').symlink_to(Path('/usr/bin/tar'))
+        (self.tools / 'gzip').symlink_to(Path('/usr/bin/gzip'))
+        self.script('chown', 'exit 0')
+        self.script('sync', 'exit 0')
+        anchor = self.root / 'alvidaa'
+        anchor.mkdir(exist_ok=True)
+        install_dir = anchor / 'directfb'
+        install_dir.mkdir(exist_ok=True)
+        apps_dir = anchor / 'apps'
+        apps_dir.mkdir(exist_ok=True)
+        guard = self.mod.NeverTouchGuard()
+
+        # 1) Pre-built FRA1 icon passes through without extra conversion.
+        pkg_fra = self.root / 'pkg_fra'
+        (pkg_fra / 'assets').mkdir(parents=True)
+        (pkg_fra / 'run.sh').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (pkg_fra / 'run.sh').chmod(0o755)
+        fra1 = b'FRA1' + (2).to_bytes(4, 'little') + (2).to_bytes(4, 'little') + (b'\x11\x22\x33\xff' * 4)
+        (pkg_fra / 'assets/tile.rgba').write_bytes(fra1)
+        (pkg_fra / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'fraapp', 'name': 'FRA App', 'exec': 'run.sh', 'icon': 'assets/tile.rgba',
+        }), encoding='utf-8')
+        with patch.object(self.backend, 'check_rollback_paths'):
+            res_fra = self.mod.do_install_app(pkg_fra, str(apps_dir), str(install_dir), self.backend, guard)
+        self.assertTrue(res_fra['ok'])
+        self.assertTrue(res_fra['iconStaged'])
+        self.assertEqual((apps_dir / 'fraapp/assets/tile.rgba').read_bytes(), fra1)
+        self.assertFalse((apps_dir / 'fraapp/icon.rgba').exists())
+
+        # 2) PNG icon converts on host into valid FRA1/FRA2 staged as icon.rgba.
+        pkg_png = self.root / 'pkg_png'
+        pkg_png.mkdir()
+        (pkg_png / 'run.sh').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        (pkg_png / 'run.sh').chmod(0o755)
+        (pkg_png / 'doom.png').write_bytes(make_png(16, 16))
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'doom.png',
+        }), encoding='utf-8')
+        with patch.object(self.backend, 'check_rollback_paths'):
+            res_png = self.mod.do_install_app(pkg_png, str(apps_dir), str(install_dir), self.backend, guard)
+        self.assertTrue(res_png['ok'])
+        self.assertTrue(res_png['iconStaged'])
+        staged_rgba = (apps_dir / 'pngapp/icon.rgba').read_bytes()
+        self.assertTrue(self.mod._is_valid_fra_icon(staged_rgba))
+
+        # 3) Missing or symlink icon path is rejected cleanly.
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'missing.png',
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'icon does not exist'):
+            self.mod.validate_native_app_dir(pkg_png)
+        (pkg_png / 'link.png').symlink_to(pkg_png / 'doom.png')
+        (pkg_png / 'app.json').write_text(json.dumps({
+            'schema': 1, 'id': 'pngapp', 'name': 'PNG App', 'exec': 'run.sh', 'icon': 'link.png',
+        }), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'icon does not exist'):
+            self.mod.validate_native_app_dir(pkg_png)
 
 
 if __name__ == '__main__':

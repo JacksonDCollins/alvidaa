@@ -47,6 +47,7 @@ int alvidaa_ui_restore_view(struct alvidaa_ui *,int owned_directory);
 int alvidaa_ui_key(struct alvidaa_ui *,int key,int down);
 int alvidaa_ui_hotkey(struct alvidaa_ui *,int kind,const char *app_id,const char *name);
 void alvidaa_ui_notify(struct alvidaa_ui *,const char *text);
+void alvidaa_ui_native_log(struct alvidaa_ui *,const char *app_id,const char *status);
 int alvidaa_ui_pointer(struct alvidaa_ui *,int x,int y,int activate,unsigned displayed_revision);
 const struct launcher_presentation *alvidaa_ui_presentation(struct alvidaa_ui *);
 unsigned alvidaa_ui_revision(struct alvidaa_ui *);

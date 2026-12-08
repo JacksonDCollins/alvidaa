@@ -54,7 +54,9 @@ jobs:
       - name: Install host test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfreetype-dev libharfbuzz-dev pkg-config librsvg2-bin
+          sudo apt-get install -y --no-install-recommends \
+            libfreetype-dev libharfbuzz-dev zlib1g-dev pkg-config librsvg2-bin \
+            libegl1 libgles2 libgl1-mesa-dri
           python3 -m pip install --disable-pip-version-check paho-mqtt
 
       - name: Server, homebrew, and launcher-host Python tests
@@ -77,6 +79,8 @@ jobs:
           (cd backends/directfb-launcher/fmtv/image && go test ./...)
 
       - name: DirectFB launcher host tests
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           python3 -m unittest \
             backends/directfb-launcher/test_supervisor_broker.py \

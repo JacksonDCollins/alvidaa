@@ -24,6 +24,7 @@ struct ModelProfile {
     std::string soc;
     std::string install_dir;
     std::string runtime_dir;
+    std::string apps_dir;
     std::string ipc_queue;
     std::string model_rpc;
     std::string proc_name;
@@ -204,6 +205,18 @@ inline bool parse_model_profile_object(const picojson::object& o, ModelProfile& 
         p.runtime_dir = rd_it->second.get<std::string>();
         if (!p.runtime_dir.empty() && !is_safe_abs_path(p.runtime_dir)) {
             err = "invalid runtimeDir";
+            return false;
+        }
+    }
+    picojson::object::const_iterator ad_it = o.find("appsDir");
+    if (ad_it != o.end()) {
+        if (!ad_it->second.is<std::string>()) {
+            err = "appsDir must be a string";
+            return false;
+        }
+        p.apps_dir = ad_it->second.get<std::string>();
+        if (!p.apps_dir.empty() && !is_safe_abs_path(p.apps_dir)) {
+            err = "invalid appsDir";
             return false;
         }
     }

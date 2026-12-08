@@ -92,3 +92,42 @@ test('CLI starts without private firmware and shuts down its owned host renderer
  child.kill('SIGTERM');const [code,signal]=await closed;assert.equal(code,0,errors);assert.equal(signal,null);
  assert.throws(()=>process.kill(rendererPid,0),{code:'ESRCH'});
 });
+test('alvidaa emulator supports sideloaded native app launch, log viewer, and in-UI removal',async t=>{
+ const tv=new TVEmulator({alvidaa:true});t.after(()=>tv.close());tv.start();
+ await until(()=>tv.displayReady&&tv.nativeUIState?.page===0&&tv.nativeUIState?.apps===2,15000);
+ const tap=async(k,check)=>{const before=tv.frames;tv.key(k);await until(()=>tv.frames>before&&(!check||check()),5000);};
+ // Launch native_starter from Apps grid and return cleanly.
+ await tap('down',()=>tv.nativeUIState?.page===1);
+ await tap('select',()=>tv.nativeUIState?.page===2);
+ await tap('right',()=>tv.nativeUIState?.index===1);
+ tv.key('select');
+ await until(()=>tv.phase==='native',5000);
+ assert.equal(tv.owner,'native_starter');assert.equal(tv.display,null);assert.ok(tv.app?.pid);
+ const beforeReturn=tv.frames;
+ tv.returnFromApp();
+ await until(()=>tv.phase==='launcher'&&tv.generation===2&&tv.displayReady&&tv.frames>beforeReturn,5000);
+ // Open Home settings -> Sideloaded apps -> Native Starter -> View last log.
+ await tap('home',()=>tv.nativeUIState?.page===0);
+ await tap('down',()=>tv.nativeUIState?.page===1);
+ await tap('right',()=>tv.nativeUIState?.shortcut===1);
+ await tap('right',()=>tv.nativeUIState?.shortcut===2);
+ await tap('select',()=>tv.nativeUIState?.page===3);
+ for(let i=0;i<9;i++)await tap('down',()=>tv.nativeUIState?.index===i+1);
+ await tap('select',()=>tv.nativeUIState?.page===14);
+ await tap('select',()=>tv.nativeUIState?.page===16);
+ await tap('select',()=>tv.nativeUIState?.page===17);
+ await until(()=>tv.log.some(e=>e.event==='native-log'&&e.id==='starter'&&e.status==='ok'&&e.lines>=2),5000);
+ const logPayload=JSON.parse(fs.readFileSync(path.join(tv.nativeState,'native-app-log.json'),'utf8'));
+ assert.equal(logPayload.id,'starter');
+ assert.ok(logPayload.lines.some(line=>line.includes('1920x1080')));
+ // Back -> Remove Native Starter -> Confirm.
+ await tap('back',()=>tv.nativeUIState?.page===16);
+ await tap('down',()=>tv.nativeUIState?.index===1);
+ await tap('select',()=>tv.nativeUIState?.page===15);
+ await tap('down',()=>tv.nativeUIState?.index===1);
+ tv.key('select');
+ await until(()=>tv.nativeUIState?.page===3&&tv.nativeUIState?.apps===1&&tv.nativeUIState?.toast==='Removed starter',5000);
+ const catalog=JSON.parse(fs.readFileSync(path.join(tv.nativeState,'catalog.json'),'utf8'));
+ assert.deepEqual(catalog.apps.map(a=>a.id),['42']);
+});
+

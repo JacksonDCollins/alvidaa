@@ -259,6 +259,51 @@ int main() {
         assert(strstr(buf, "\"a\":\"37\"") != nullptr);
         assert(strstr(buf, "\"b\":\"31\"") != nullptr);
     }
+
+    // 5) P1015 DIKS_OK: APM sends KEYPRESS without KEYRELEASE; DirectFB's KEYRELEASE must
+    // clear the hold so subsequent OK presses are not wedged in shell.held.
+    {
+        TrialApplication app;
+        assert(app.accept_launcher_focus(0));
+        assert(app.begin());
+        DFBInputEvent ok_down(DIET_KEYPRESS, DIKS_OK, 761);
+        DFBInputEvent ok_up(DIET_KEYRELEASE, DIKS_OK, 761);
+        enum launcher_key k = LAUNCH_UP;
+        int down = -1;
+        assert(app.onKeyEvent(&ok_down) == 0);
+        assert(app.input(&ok_down, KeyPath::DirectFB) == 1);  // duplicate down suppressed
+        assert(app.input(&ok_up, KeyPath::DirectFB) == 1);    // release clears APM hold
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 0);
+        assert(app.next(&k, &down) == 0);
+        // Second press must also deliver both down and up.
+        assert(app.onKeyEvent(&ok_down) == 0);
+        assert(app.input(&ok_down, KeyPath::DirectFB) == 1);
+        assert(app.input(&ok_up, KeyPath::DirectFB) == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 1);
+        assert(app.next(&k, &down) == 1 && k == LAUNCH_SELECT && down == 0);
+        assert(app.next(&k, &down) == 0);
+    }
+
+    // 6) parse_native_return_status formats actionable notices and rejects malformed tokens.
+    {
+        std::string notice;
+        assert(parse_native_return_status("native_doom", "", notice) && notice.empty());
+        assert(parse_native_return_status("native_doom", "ok", notice) && notice.empty());
+        assert(parse_native_return_status("native_doom", "spawn-failed", notice) &&
+               notice.find("Failed to start doom") != std::string::npos);
+        assert(parse_native_return_status("native_doom", "spawn-failed:2", notice) &&
+               notice.find("Failed to start doom") != std::string::npos);
+        assert(parse_native_return_status("native_doom", "exit:7", notice) &&
+               notice == "doom exited with code 7 (see app-doom.log)");
+        assert(parse_native_return_status("native_doom", "signal:11", notice) &&
+               notice == "doom crashed (signal 11 - see app-doom.log)");
+        assert(!parse_native_return_status("native_doom", "exit:0", notice));
+        assert(!parse_native_return_status("native_doom", "exit:256", notice));
+        assert(!parse_native_return_status("native_doom", "signal:0", notice));
+        assert(!parse_native_return_status("native_doom", "signal:65", notice));
+        assert(!parse_native_return_status("native_doom", "bogus", notice));
+    }
     return 0;
 }
 '''

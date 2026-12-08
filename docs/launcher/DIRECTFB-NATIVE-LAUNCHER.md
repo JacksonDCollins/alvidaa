@@ -39,7 +39,7 @@ node backends/directfb-launcher/emulator/demo.cjs
 node backends/directfb-launcher/emulator/cli.cjs
 # Open http://127.0.0.1:8778
 
-# 3. Emulator regression suite (19 tests):
+# 3. Emulator regression suite (20 tests):
 node --test backends/directfb-launcher/emulator/emulator.test.cjs
 ```
 
@@ -67,7 +67,7 @@ and [native-apps TV results](../models/55A7KAU/V0000.09.09O.P1015/findings/144-n
 | Standalone C++ supervisor & reversible boot-time install | Verified on 55A7KAU (RAM trial, watchdog recovery, cold boot, app launch/return, short & deep STR standby, uninstall — see [finding 151](../models/55A7KAU/V0000.09.09O.P1015/findings/151-standalone-staging-requires-mktemp.md)) |
 | Native TV settings parity, pro sub-menus, channel list, tuning profiles & stock Settings escape hatch | Verified on 55A7KAU (read-only RPC sweep, flicker-free scalar edits, Bluetooth discovery/confirm, Wi-Fi scan/cancel, `ResetPicture`, `ResetSound`, `Australian DVB-T` `ManualTune`, 7-band EQ, 20pt WB + Color Tuner, `InputRename` round-trip, live channel-table iterator read, and stock Settings handoff + Home return; non-AU tuning profiles and non-empty channel attribute edits host-tested; Ethernet switch / BT unpair skipped on this unit; Parental PIN stays strictly gated/refused) |
 | Compressed on-disk assets (`FRA2`) & Lane 3 ↔ Lane 4 UX parity | Implemented & host-tested (`5.97 MiB` standard install; gallery backdrops, 16 studio PNGs, input hide/reorder/boot-input, favorites reorder, Apps ambient brand tinting, smooth scroll & focus animations, 12h clock, OLED idle clock, plus App Groups CRUD backported to Lane 3) |
-| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Implemented, ARMv7 cross-compiled & offline-tested (`mtk9602-hisenseui` verified; `mtk9655-systemui` run on 100U7SAU `V02.09.50U.Q0311` by a contributor with his field patch, which is now integrated as profile switches; the committed form is untested there, see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
+| Multi-model profile registry (`models.json`) & dual `lmq`/`kmq` + `lomodelrpc`/`kimodelrpc` ABI | Verified on 55A7KAU (`mtk9602-hisenseui`) and 100U7SAU `V02.09.50U.Q0311` (`auto-systemui` / MTK9655 — live contributor sweep confirmed `trial` takeover, GPU, remote, catalog, Netflix/YouTube launch + Home return, STR/focus logging, and reboot restore; persistent boot hook and native sideloading under enforcing SELinux remain pending there, and MTK9618 is untested; see [the 100U7SAU Lane 4 finding](../models/100U7SAU/V02.09.50U.Q0311/findings/01-lane4-directfb-launcher.md)) |
 
 Related research included in this PR:
 
@@ -110,6 +110,100 @@ python3 backends/directfb-launcher/tv-runner/install-standalone.py upgrade \
   --bundle alvidaa-directfb-armv7.tar.gz --execute \
   --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
   --known-hosts ~/.ssh/known_hosts
+```
+
+### Sideloading native ARMv7 apps (experimental, `lane4-dev`)
+
+Native ARMv7 binaries (or `#!` wrapper scripts) packaged with an `app.json`
+manifest can be installed into `<parent-of-install-dir>/apps/<id>/` (e.g.
+`/var/local/alvidaa/apps/<id>/` on MTK9602 or `/APPS/alvidaa/apps/<id>/` on
+SELinux-enforcing MTK9655) and launched directly from Lane 4 as `native_<id>`
+tiles. When selected, `alvidaa-ui` releases DirectFB/EGL completely, the
+supervisor `execve`s the binary directly, captures stdout/stderr to
+`<runtimeDir>/app-<id>.log`, and resumes Lane 4 when the process exits.
+
+Minimal `app.json` (`schema: 1`):
+
+```json
+{
+  "schema": 1,
+  "id": "demo",
+  "name": "Demo App",
+  "exec": "bin/demo",
+  "args": [],
+  "libraryPaths": ["lib"],
+  "env": {},
+  "runAs": "ui",
+  "homeKey": "sigterm",
+  "icon": "icon.png"
+}
+```
+
+- **`icon` (optional):** relative path inside the package to a PNG, JPEG, SVG,
+  or pre-converted `FRA1`/`FRA2` `.rgba` file (≤ 4 MiB). During `install-app`,
+  non-`FRA` icons are converted on the host (max 160×160, aspect-preserving;
+  SVGs rasterized via `rsvg-convert`, PNG/JPEG via Pillow or `fmtv/image`) and
+  staged as `icon.rgba`. The supervisor validates the `FRA1`/`FRA2` header,
+  publishes it into `state/photo_<sha256>.rgba`, and sets `iconKey` on the
+  `native_<id>` tile (falling back to a monogram tile when omitted, and
+  cleaning up stale staged icons automatically on removal).
+- **`runAs`:** `"ui"` (default — drops to `uiUid`, e.g. `311`, with supplemental
+  groups dynamically probed from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`,
+  `/dev/iommu_mtkd`, `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in).
+  Live-verified on 55A7KAU under `runAs: "ui"` (UID `311`): DirectFB rendering,
+  ALSA playback via `/vendor/lib/libasound.so.2` (`default` and `hw:0,*` at
+  48 kHz), and `/dev/input/event*` + `/dev/input/js*` permissions all work
+  without needing `"root"`. Both `HOME` and `PWD` are managed by the supervisor
+  and set to the app's package directory.
+  *(Note for app authors: let `libdirectfb` open `/dev/fusion0` — a bare
+  `open("/dev/fusion0")` + `close()` without `FUSION_ENTER` triggers an MTK
+  `fusion_mtk` kernel Oops in `fusion_skirmish_return_all_from` and wedges
+  DirectFB until reboot.)*
+- **`homeKey`:** `"sigterm"` (default — only the remote `Home` key acts as a
+  kill-switch, sending `SIGTERM` → `SIGKILL` after 2.5 s to the app's process
+  group; `Back`/`Exit` and app hotkeys stay unhijacked; press `Home` twice on
+  MTK9655 where `SystemUI` omits `KEYRELEASE` for `Home`) or `"ignore"`.
+- **Error toasts on return:** if the app fails to spawn, exits non-zero, or
+  dies to an unexpected signal (not `Home`-killed), `alvidaa-supervisor` passes
+  a status token (`spawn-failed[:errno]`, `exit:<code>`, `signal:<sig>`) on
+  `native-app-return` and `alvidaa-ui` shows an actionable toast pointing to
+  `app-<id>.log`.
+- **In-UI management:** when one or more sideloaded apps are installed,
+  **Home settings → Sideloaded apps** lists them; selecting an app opens its
+  management screen showing `id`, `runAs`, and `homeKey` metadata, **View last
+  log** (scrollable read-only tail of `<runtimeDir>/app-<id>.log` published
+  atomically by the supervisor), and **Remove `<name>`** (confirmed with a
+  prompt; removes the package directory via the root supervisor, immediately
+  refreshes the catalog, and cleans up staged tile icons). The same launch,
+  log-viewer, and removal flow works offline in the host software TV emulator
+  (`node backends/directfb-launcher/emulator/cli.cjs`).
+- **Starter SDK & DirectFB slave tips (verified with Freedoom and
+  `native-app-starter` on 55A7KAU under `runAs: "ui"`):** start from the
+  clean-room C11 example in
+  [`backends/directfb-launcher/examples/native-app-starter/`](../../backends/directfb-launcher/examples/native-app-starter/README.md)
+  (with `build.py` cross-builder and SVG icon packaging). It demonstrates
+  `dlopen("libdirectfb-1.4.so.0")` (already on `LD_LIBRARY_PATH` via
+  `/vendor/lib/directfb`), `DirectFBInit`, options `session=0`, `force-slave`,
+  `no-init-layer`, and `no-sighandler`, `DirectFBCreate`, a 1920×1080
+  `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`), remote keys, and
+  optional ALSA chime playback via `dlopen("libasound.so.2")`. Clean-room
+  headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
+- **CLI:** install from a directory or `.tar.gz`, list, or remove (automatically
+  handles `+i` immutability on the parent anchor when creating `apps/` for the
+  first time):
+
+```sh
+python3 backends/directfb-launcher/tv-runner/install-standalone.py install-app ./my-app \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
+
+python3 backends/directfb-launcher/tv-runner/install-standalone.py list-apps \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
+
+python3 backends/directfb-launcher/tv-runner/install-standalone.py remove-app demo \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
+  --known-hosts ~/.ssh/known_hosts --execute
 ```
 
 ### Building from source
@@ -200,10 +294,11 @@ hardware-only validation:
    `install-standalone.py --model-profile` remove 55A7KAU hardcoding.
 5. **Remaining (hardware-only):**
    - **Second SoC/engine validation (MTK9655 / MTK9618 `SystemUI`):** a
-     contributor ran Lane 4 on 100U7SAU `V02.09.50U.Q0311` with a field patch
-     (takeover, GPU, remote, catalogue, Netflix/YouTube launch and Home return).
-     The integrated form, the reboot restore and the boot hook still need a run
-     there; MTK9618 is untested.
+     contributor live-verified the integrated `auto-systemui` profile on
+     100U7SAU `V02.09.50U.Q0311` (`trial` takeover, GPU, remote, catalogue,
+     Netflix/YouTube launch + Home return, STR/focus logging, and reboot
+     restore). Persistent boot hook installation and native sideloading under
+     enforcing SELinux still need a live run on 100U7SAU; MTK9618 is untested.
    - **Remaining hardware edges:** Ethernet switch / Bluetooth unpair (skipped
      on 55A7KAU), non-Australian broadcast tuning profiles, and non-empty
      channel-attribute writes on a TV with tuned channels (see [TODO.md](../../TODO.md)).
