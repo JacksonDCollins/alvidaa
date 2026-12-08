@@ -13,6 +13,7 @@ its app registry, which is why the layout is flat and the names are stable.
 | --- | --- | --- |
 | `index.html` | `/` on the on-TV Go bridge | **The launcher.** Single canvas, 1920×1080, clock + inputs dock at the bottom, one Apps tile that opens the app list as an overlay. |
 | `next/app.html` | `/` on the external Python server | The currently routed two-row launcher page, with a remote-navigable settings gear beside the status indicator. |
+| [`arcglass/index.html`](../docs/launcher/arcglass/README.md) | `/arcglass/` | Optional wallpaper-backed six-app dock, All Apps and frosted Sources chooser. |
 | `settings.html` | `/settings.html` | External Python-server settings page for the Home watcher delay and pause/resume controls, navigable with the TV remote. Not supported by the on-TV Go bridge. |
 | `status.html` | `/status.html` | **On-TV Status & Health.** Read-only remote-navigable dashboard polling `/api/status` (with `/api/debug` fallback): bridge, MQTT pairing, root SSH, hook/watcher, Homebrew count, TV identity, plus shortcut to `/recon.html?debug`. |
 | `homebrew.html` | `/homebrew.html` | **VIDAA Homebrew Channel.** Remote-navigable on-TV catalog browser backed by `/api/homebrew/catalog` (`tools/homebrew/catalog.json`): category filters, evidence badges, teardown notes, and host install commands. |

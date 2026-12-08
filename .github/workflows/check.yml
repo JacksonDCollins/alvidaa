@@ -59,7 +59,7 @@ jobs:
 
       - name: Server, homebrew, and launcher-host Python tests
         run: |
-          python3 -m unittest server.test_watcher_settings
+          python3 -m unittest server.test_watcher_settings server.test_arcglass
           python3 -m unittest discover -s tools/launcher-host -p 'test_*.py'
           python3 -m unittest discover -s tools/homebrew -p 'test_*.py'
           python3 tools/homebrew/homebrew.py validate
