@@ -16,6 +16,15 @@ that installs and launches under alvidaa Lane 4 (`alvidaa-supervisor` +
 - **Remote input + clean exit:** moves an on-screen tile with arrow keys, plays
   a short optional ALSA chime via `dlopen("libasound.so.2")` on `OK`, and exits
   cleanly on `Back`/`Home`/`SIGTERM` so Lane 4 resumes immediately.
+- **Remote input on every model:** keys are taken from whichever route delivers
+  them first: DirectFB window events, the global DirectFB key buffer, or the
+  Linux input devices read directly (`/dev/input/event*` with arrow and OK keys,
+  such as the IR receiver). On `100U7SAU` (MTK9655) the TV's app manager sends
+  remote keys only to the app it has focused, which stays the launcher UI, so
+  neither DirectFB route receives anything there and only the input devices
+  work. They are read without `EVIOCGRAB`, so the supervisor's double-`Home`
+  kill switch keeps working. Set `"env": {"STARTER_TRACE_KEYS": "1"}` in
+  `app.json` to log every key and the route it came by.
 - **Custom tile icon + `runAs: "ui"`:** ships `icon.svg` (converted on the host
   to `FRA2` during `install-app`) and runs unprivileged as `uiUid` (`311`) with
   supervisor-probed hardware groups.
