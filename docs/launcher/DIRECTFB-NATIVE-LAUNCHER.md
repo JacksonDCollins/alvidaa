@@ -115,12 +115,17 @@ python3 backends/directfb-launcher/tv-runner/install-standalone.py upgrade \
 ### Sideloading native ARMv7 apps (experimental, `lane4-dev`)
 
 Native ARMv7 binaries (or `#!` wrapper scripts) packaged with an `app.json`
-manifest can be installed into `<parent-of-install-dir>/apps/<id>/` (e.g.
-`/var/local/alvidaa/apps/<id>/` on MTK9602 or `/APPS/alvidaa/apps/<id>/` on
-SELinux-enforcing MTK9655) and launched directly from Lane 4 as `native_<id>`
-tiles. When selected, `alvidaa-ui` releases DirectFB/EGL completely, the
-supervisor `execve`s the binary directly, captures stdout/stderr to
-`<runtimeDir>/app-<id>.log`, and resumes Lane 4 when the process exits.
+manifest install into the canonical `/APPS/alvidaa/apps/<id>/` directory
+(shared across all tested SoCs; `--install-dir` overrides derive
+`<parent-of-install-dir>/apps/<id>/` for legacy `/var/local/alvidaa/directfb`
+installs) and launch directly from Lane 4 as `native_<id>` tiles. When
+selected, `alvidaa-ui` releases DirectFB/EGL completely, the supervisor
+`execve`s the binary directly, captures stdout/stderr to
+`<runtimeDir>/app-<id>.log`, and resumes Lane 4 when the process exits. Both
+`install-standalone.py` (fast local dev sideloading) and
+`tools/homebrew/homebrew.py` (catalog/remote download/SHA-256/receipts) share
+the same [`tools/homebrew/native_app_pkg.py`](../../tools/homebrew/native_app_pkg.py)
+implementation.
 
 Minimal `app.json` (`schema: 1`):
 
@@ -140,21 +145,29 @@ Minimal `app.json` (`schema: 1`):
 ```
 
 - **`icon` (optional):** relative path inside the package to a PNG, JPEG, SVG,
-  or pre-converted `FRA1`/`FRA2` `.rgba` file (≤ 4 MiB). During `install-app`,
-  non-`FRA` icons are converted on the host (max 160×160, aspect-preserving;
-  SVGs rasterized via `rsvg-convert`, PNG/JPEG via Pillow or `fmtv/image`) and
-  staged as `icon.rgba`. The supervisor validates the `FRA1`/`FRA2` header,
-  publishes it into `state/photo_<sha256>.rgba`, and sets `iconKey` on the
-  `native_<id>` tile (falling back to a monogram tile when omitted, and
-  cleaning up stale staged icons automatically on removal).
-- **`runAs`:** `"ui"` (default — drops to `uiUid`, e.g. `311`, with supplemental
-  groups dynamically probed from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`,
-  `/dev/iommu_mtkd`, `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in).
-  Live-verified on 55A7KAU under `runAs: "ui"` (UID `311`): DirectFB rendering,
-  ALSA playback via `/vendor/lib/libasound.so.2` (`default` and `hw:0,*` at
-  48 kHz), and `/dev/input/event*` + `/dev/input/js*` permissions all work
-  without needing `"root"`. Both `HOME` and `PWD` are managed by the supervisor
-  and set to the app's package directory.
+  or pre-converted `FRA1`/`FRA2` `.rgba` file (≤ 4 MiB). During install,
+  non-`FRA` icons are converted on the host (max 160×160, aspect-preserving)
+  and staged as `icon.rgba`: standard 8-bit PNGs work with zero external
+  dependencies (stdlib decoder, including on Windows), Pillow or `fmtv/image`
+  handles other raster formats, and SVGs rasterize via `rsvg-convert`. The
+  supervisor validates the `FRA1`/`FRA2` header, publishes it into
+  `state/photo_<sha256>.rgba`, and sets `iconKey` on the `native_<id>` tile
+  (falling back to a monogram tile when omitted, and cleaning up stale staged
+  icons automatically on removal).
+- **`runAs` and persistent writable `HOME` (`app-data`):** `"ui"` (default —
+  drops to `uiUid`, e.g. `311`, with supplemental groups dynamically probed
+  from `/dev/fusion0`, `/dev/fb0`, `/dev/mali0`, `/dev/iommu_mtkd`,
+  `/dev/snd/*`, and `/dev/input/*`) or `"root"` (opt-in). Live-verified on
+  55A7KAU under `runAs: "ui"` (UID `311`): DirectFB rendering, ALSA playback
+  via `/vendor/lib/libasound.so.2` (`default` and `hw:0,*` at 48 kHz), and
+  `/dev/input/event*` + `/dev/input/js*` permissions all work without needing
+  `"root"`. `PWD` stays on the read-only root-owned app bundle
+  (`/APPS/alvidaa/apps/<id>/`), while `HOME`, `XDG_CONFIG_HOME`,
+  `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `ALVIDAA_APP_DATA` are pointed at a
+  persistent `uiUid:uiGid` (`0700`) directory at `/APPS/alvidaa/app-data/<id>/`
+  so configs and saves survive upgrades and reinstalls. Hidden dotfiles inside
+  packages (e.g. `.config/gzdoom/`) are preserved during packaging while VCS
+  and OS metadata (`.git`, `.DS_Store`, `__MACOSX`, `._*`) are skipped.
   *(Note for app authors: let `libdirectfb` open `/dev/fusion0` — a bare
   `open("/dev/fusion0")` + `close()` without `FUSION_ENTER` triggers an MTK
   `fusion_mtk` kernel Oops in `fusion_skirmish_return_all_from` and wedges
@@ -163,6 +176,11 @@ Minimal `app.json` (`schema: 1`):
   kill-switch, sending `SIGTERM` → `SIGKILL` after 2.5 s to the app's process
   group; `Back`/`Exit` and app hotkeys stay unhijacked; press `Home` twice on
   MTK9655 where `SystemUI` omits `KEYRELEASE` for `Home`) or `"ignore"`.
+  *(Caveat: if a native app opens the IR `/dev/input/event*` device with
+  `EVIOCGRAB`, the kernel routes events exclusively to the app and the
+  supervisor's double-Home watcher will not see `KEY_HOMEPAGE`. Prefer reading
+  without `EVIOCGRAB`, or provide an in-app exit shortcut plus clean `SIGTERM`
+  handling when exclusive grab is required.)*
 - **Error toasts on return:** if the app fails to spawn, exits non-zero, or
   dies to an unexpected signal (not `Home`-killed), `alvidaa-supervisor` passes
   a status token (`spawn-failed[:errno]`, `exit:<code>`, `signal:<sig>`) on
@@ -181,16 +199,17 @@ Minimal `app.json` (`schema: 1`):
   `native-app-starter` on 55A7KAU under `runAs: "ui"`):** start from the
   clean-room C11 example in
   [`backends/directfb-launcher/examples/native-app-starter/`](../../backends/directfb-launcher/examples/native-app-starter/README.md)
-  (with `build.py` cross-builder and SVG icon packaging). It demonstrates
-  `dlopen("libdirectfb-1.4.so.0")` (already on `LD_LIBRARY_PATH` via
-  `/vendor/lib/directfb`), `DirectFBInit`, options `session=0`, `force-slave`,
-  `no-init-layer`, and `no-sighandler`, `DirectFBCreate`, a 1920×1080
-  `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`), remote keys, and
-  optional ALSA chime playback via `dlopen("libasound.so.2")`. Clean-room
-  headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
+  (with `build.py` cross-builder and pre-rendered `icon.png` packaging). It
+  demonstrates `dlopen("libdirectfb-1.4.so.0")` (already on `LD_LIBRARY_PATH`
+  via `/vendor/lib/directfb`), `DirectFBInit`, options `session=0`,
+  `force-slave`, `no-init-layer`, and `no-sighandler`, `DirectFBCreate`, a
+  1920×1080 `DSPF_ARGB` window on layer `1` (`GetDisplayLayer(1)`), remote
+  keys, and optional ALSA chime playback via `dlopen("libasound.so.2")`.
+  Clean-room headers live in `backends/directfb-launcher/dfb_abi/include/directfb.h`.
 - **CLI:** install from a directory or `.tar.gz`, list, or remove (automatically
-  handles `+i` immutability on the parent anchor when creating `apps/` for the
-  first time):
+  handles `+i` immutability on the parent anchor when creating `apps/` or
+  `app-data/` for the first time; `remove-app` preserves `/APPS/alvidaa/app-data/<id>`
+  unless `--purge-data` is passed):
 
 ```sh
 python3 backends/directfb-launcher/tv-runner/install-standalone.py install-app ./my-app \

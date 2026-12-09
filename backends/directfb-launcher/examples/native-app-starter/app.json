@@ -8,5 +8,5 @@
   "env": {},
   "runAs": "ui",
   "homeKey": "sigterm",
-  "icon": "icon.svg"
+  "icon": "icon.png"
 }

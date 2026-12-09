@@ -16,14 +16,31 @@ that installs and launches under alvidaa Lane 4 (`alvidaa-supervisor` +
 - **Remote input + clean exit:** moves an on-screen tile with arrow keys, plays
   a short optional ALSA chime via `dlopen("libasound.so.2")` on `OK`, and exits
   cleanly on `Back`/`Home`/`SIGTERM` so Lane 4 resumes immediately.
-- **Custom tile icon + `runAs: "ui"`:** ships `icon.svg` (converted on the host
-  to `FRA2` during `install-app`) and runs unprivileged as `uiUid` (`311`) with
-  supervisor-probed hardware groups.
+- **Custom tile icon + `runAs: "ui"`:** ships pre-rendered `icon.png` (converted
+  on the host to `FRA2` during install with zero external dependencies — no
+  `rsvg-convert` or Pillow required, including on Windows) and runs unprivileged
+  as `uiUid` (`311`) with supervisor-probed hardware groups.
+- **Persistent writable `HOME` (`app-data`):** the app bundle in
+  `/APPS/alvidaa/apps/<id>/` is root-owned read-only, while the supervisor sets
+  `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and
+  `ALVIDAA_APP_DATA` to a persistent `311:311` (`0700`) directory at
+  `/APPS/alvidaa/app-data/<id>/`. Save files and configs written under `$HOME`
+  survive app upgrades and reinstalls.
 
 > **Kernel trap warning:** never call `open("/dev/fusion0")` + `close()`
 > directly without `FUSION_ENTER` — MTK's `fusion_mtk` driver hits a kernel
 > Oops on close and wedges DirectFB until reboot. Always let `libdirectfb` open
 > `/dev/fusion0`.
+
+> **Remote input (`EVIOCGRAB`) vs double-Home kill-switch:** the supervisor
+> watches the TV's IR `/dev/input/event*` device for a double-`KEY_HOMEPAGE`
+> press to force-return to Lane 4 if an app hangs. If your native app opens the
+> IR event device directly with `EVIOCGRAB` (e.g. to stop stock services from
+> seeing keys), the kernel delivers events exclusively to your process and the
+> supervisor's double-Home watcher will not see them. Prefer reading without
+> `EVIOCGRAB` — or, if you must grab the device, bind an in-app exit shortcut
+> (such as long-press Back/Menu or a dedicated combo) and handle `SIGTERM`
+> cleanly so the user always has an exit path.
 
 ## Build and install
 
@@ -36,11 +53,16 @@ python3 backends/directfb-launcher/tv-runner/setup-arm-runtime.py \
 python3 backends/directfb-launcher/examples/native-app-starter/build.py \
   --arm-runtime firmware/arm-runtime
 
-# Sideload onto your rooted TV running Lane 4
+# Sideload onto your rooted TV running Lane 4 (installs to /APPS/alvidaa/apps/starter)
 python3 backends/directfb-launcher/tv-runner/install-standalone.py install-app \
   firmware/directfb-launcher/examples/starter \
   --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 \
   --known-hosts ~/.ssh/known_hosts --execute
+
+# Or install through the Homebrew CLI (tracks a receipt + teardown script)
+python3 tools/homebrew/homebrew.py install native-starter \
+  --artifact firmware/directfb-launcher/examples/starter \
+  --host <tv-ip> --port <ssh-port> --key server/keys/tv_root_ed25519 --execute
 ```
 
 Launch **Native Starter** from the Lane 4 Apps grid. Stdout/stderr land in

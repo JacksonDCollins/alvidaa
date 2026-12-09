@@ -175,6 +175,14 @@
         " --url " + (p.default_url || "http://<server>/") +
         " --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
     }
+    if (p.kind === "native-app") {
+      if (p.release_url) {
+        return "python3 tools/homebrew/homebrew.py install " + p.id +
+          " --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
+      }
+      return "python3 tools/homebrew/homebrew.py install " + p.id +
+        " --artifact <app.tar.gz> --sha256 <sha256> --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
+    }
     return "python3 tools/homebrew/homebrew.py install " + p.id +
       " --artifact <binary> --sha256 <sha256> --host <tv-ip> --key server/keys/tv_root_ed25519 --execute";
   }
@@ -187,6 +195,10 @@
     var list = p.requires || [];
     for (var i = 0; i < list.length; i++) reqs += "<li>" + esc(list[i]) + "</li>";
 
+    var socs = Array.isArray(p.testedSocs) && p.testedSocs.length
+      ? '<span class="pill">SoC: ' + esc(p.testedSocs.join(", ")) + '</span>'
+      : "";
+
     el.innerHTML =
       '<h2>' + esc(p.name) + '</h2>' +
       '<div class="pills">' +
@@ -194,6 +206,7 @@
         '<span class="pill">' + esc(p.kind) + '</span>' +
         '<span class="pill">' + esc(p.category) + '</span>' +
         '<span class="pill">arch: ' + esc(p.arch) + '</span>' +
+        socs +
       '</div>' +
       '<div><div class="sec-title">Overview</div><p>' + esc(p.summary) + '</p></div>' +
       '<div><div class="sec-title">Requirements</div><ul>' + reqs + '</ul></div>' +

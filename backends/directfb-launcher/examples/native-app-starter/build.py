@@ -138,13 +138,13 @@ def main() -> int:
         glibc = []
 
     shutil.copyfile(HERE / 'app.json', out_dir / 'app.json')
-    shutil.copyfile(HERE / 'icon.svg', out_dir / 'icon.svg')
+    shutil.copyfile(HERE / 'icon.png', out_dir / 'icon.png')
 
     if args.tarball:
         tb = args.tarball.resolve()
         tb.parent.mkdir(parents=True, exist_ok=True)
         with tarfile.open(tb, 'w:gz') as tf:
-            for rel in ('app.json', 'icon.svg', 'bin/starter'):
+            for rel in ('app.json', 'icon.png', 'bin/starter'):
                 tf.add(out_dir / rel, arcname=rel)
 
     print(json.dumps({

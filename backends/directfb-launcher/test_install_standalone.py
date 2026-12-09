@@ -9,6 +9,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -185,7 +186,12 @@ class InstallStandaloneTests(unittest.TestCase):
         p_us = mod.probe_tv_profile(mod.LocalRootBackend(us_root, guard))
         self.assertEqual(p_us['id'], 'auto-hisenseui')
         self.assertEqual(p_us['procName'], 'hisenseUI')
+        # Without /APPS, falls back to /var/local/alvidaa/directfb; with /APPS present, picks canonical /APPS/alvidaa/directfb.
         self.assertEqual(p_us['installDir'], '/var/local/alvidaa/directfb')
+        (us_root / 'APPS').mkdir()
+        p_us_apps = mod.probe_tv_profile(mod.LocalRootBackend(us_root, guard))
+        self.assertEqual(p_us_apps['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(p_us_apps.get('runtimeDir', ''), '')
         self.assertEqual(p_us['ipcQueue'], 'auto')
         self.assertEqual(p_us['modelRpc'], 'auto')
         self.assertFalse(p_us['pinSecureExec'])
@@ -381,8 +387,8 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(plan['neverTouchVerified'])
         self.assertEqual(plan['hookType'], 'shell')
         planned_paths = {f['tvPath'] for f in plan['files']}
-        self.assertNotIn('/var/local/alvidaa/directfb/assets/image-asset', planned_paths)
-        self.assertIn('/var/local/alvidaa/directfb/assets/font.ttf', planned_paths)
+        self.assertNotIn('/APPS/alvidaa/directfb/assets/image-asset', planned_paths)
+        self.assertIn('/APPS/alvidaa/directfb/assets/font.ttf', planned_paths)
 
         # 2) Install
         inst = subprocess.run(common + ['install', '--hook-script', '/' + hook_rel], check=True, capture_output=True, text=True)
@@ -392,7 +398,7 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertIn(b'BEGIN ALVIDAA_DIRECTFB_LAUNCHER_V1', hook_host.read_bytes())
 
         # Save user prefs to verify --keep-prefs on uninstall.
-        prefs_file = self.local_tv / 'var/local/alvidaa/directfb/state/alvidaa-prefs.json'
+        prefs_file = self.local_tv / 'APPS/alvidaa/directfb/state/alvidaa-prefs.json'
         prefs_file.write_text('{"alvidaa_favorites":["42"]}\n', encoding='utf-8')
 
         # 3) Status
@@ -405,15 +411,15 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(st_res['hookIntact'])
 
         # 4) Disable & Enable (clearing fallback marker)
-        fb_file = self.local_tv / 'var/local/alvidaa/directfb/runtime/fallback.json'
+        fb_file = self.local_tv / 'APPS/alvidaa/directfb/runtime/fallback.json'
         fb_file.write_text('{"bootId":"x"}\n', encoding='utf-8')
         subprocess.run(common + ['disable'], check=True, capture_output=True, text=True)
-        self.assertTrue((self.local_tv / 'var/local/alvidaa/directfb/disabled').exists())
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/enabled').exists())
+        self.assertTrue((self.local_tv / 'APPS/alvidaa/directfb/disabled').exists())
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb/enabled').exists())
 
         subprocess.run(common + ['enable', '--clear-fallback'], check=True, capture_output=True, text=True)
-        self.assertTrue((self.local_tv / 'var/local/alvidaa/directfb/enabled').exists())
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/disabled').exists())
+        self.assertTrue((self.local_tv / 'APPS/alvidaa/directfb/enabled').exists())
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb/disabled').exists())
         self.assertFalse(fb_file.exists())
 
         # 5) Uninstall with --keep-prefs -> exact byte-for-byte hook restoration!
@@ -422,8 +428,8 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(un_res['ok'])
         self.assertTrue(un_res['hookRestored'])
         self.assertEqual(hook_host.read_bytes(), orig_hook)
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb').exists())
-        prefs_bak = self.local_tv / 'var/local/alvidaa/directfb-prefs.backup.json'
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb').exists())
+        prefs_bak = self.local_tv / 'APPS/alvidaa/directfb-prefs.backup.json'
         self.assertTrue(prefs_bak.exists())
         self.assertIn('alvidaa_favorites', prefs_bak.read_text(encoding='utf-8'))
 
@@ -459,7 +465,7 @@ class InstallStandaloneTests(unittest.TestCase):
         subprocess.run(common + ['install', '--ipk-path', '/' + ipk_rel], check=True, capture_output=True, text=True)
         patched = ipk_host.read_bytes()
         ipk_host.write_bytes(patched + b'\n')
-        install = self.local_tv / 'var/local/alvidaa/directfb'
+        install = self.local_tv / 'APPS/alvidaa/directfb'
         refused = subprocess.run(common + ['uninstall'], capture_output=True, text=True)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn('nothing was modified', refused.stderr)
@@ -963,7 +969,7 @@ class InstallStandaloneTests(unittest.TestCase):
         orig_installed_at = inst['manifest']['installedAtUtc']
 
         # Persist user prefs inside state/ to verify upgrade preserves them untouched.
-        prefs_file = self.local_tv / 'var/local/alvidaa/directfb/state/alvidaa-prefs.json'
+        prefs_file = self.local_tv / 'APPS/alvidaa/directfb/state/alvidaa-prefs.json'
         prefs_file.write_text('{"alvidaa_clock_12h":true}\n', encoding='utf-8')
 
         # Build v2 bundle with updated binaries and without stale-old.rgba.
@@ -990,15 +996,15 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(upg['ok'])
         self.assertTrue(upg['enabled'])
         self.assertTrue(upg['keptProfile'])
-        self.assertIn('/var/local/alvidaa/directfb/assets/stale-old.rgba', upg['prunedAssets'])
+        self.assertIn('/APPS/alvidaa/directfb/assets/stale-old.rgba', upg['prunedAssets'])
         self.assertEqual(upg['manifest']['hook'], orig_hook_record)
         self.assertEqual(upg['manifest']['installedAtUtc'], orig_installed_at)
         self.assertIn('upgradedAtUtc', upg['manifest'])
 
         # Verify updated binaries, pruned stale asset, intact prefs, and status check.
-        self.assertEqual((self.local_tv / 'var/local/alvidaa/directfb/bin/alvidaa-ui').read_bytes(), b'\x7fELF-mock-ui-v2')
-        self.assertEqual((self.local_tv / 'var/local/alvidaa/directfb/bin/alvidaa-supervisor').read_bytes(), b'\x7fELF-mock-sup-v2')
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/directfb/assets/stale-old.rgba').exists())
+        self.assertEqual((self.local_tv / 'APPS/alvidaa/directfb/bin/alvidaa-ui').read_bytes(), b'\x7fELF-mock-ui-v2')
+        self.assertEqual((self.local_tv / 'APPS/alvidaa/directfb/bin/alvidaa-supervisor').read_bytes(), b'\x7fELF-mock-sup-v2')
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/directfb/assets/stale-old.rgba').exists())
         self.assertEqual(prefs_file.read_text(encoding='utf-8'), '{"alvidaa_clock_12h":true}\n')
 
         out3 = io.StringIO()
@@ -1013,14 +1019,21 @@ class InstallStandaloneTests(unittest.TestCase):
     def test_install_list_remove_native_app_dir_and_tarball(self) -> None:
         # Minimal valid 32-bit LE ARMv7 ELF header (EI_CLASS=1, EI_DATA=1, e_machine=40=0x28).
         arm_elf = b'\x7fELF\x01\x01\x01' + b'\x00' * 9 + b'\x02\x00\x28\x00' + b'\x00' * 32
+        starter_png = Path(__file__).resolve().parent / 'examples/native-app-starter/icon.png'
 
-        # 1) Install from a directory.
+        # 1) Install from a directory (with dotfile config, PNG icon via stdlib, and skipped .git/.DS_Store).
         app_src = self.root / 'src-demo'
         (app_src / 'bin').mkdir(parents=True)
         (app_src / 'lib').mkdir()
+        (app_src / '.config/demo').mkdir(parents=True)
+        (app_src / '.git').mkdir()
         (app_src / 'bin/demo').write_bytes(arm_elf)
         (app_src / 'bin/demo').chmod(0o755)
         (app_src / 'lib/libfoo.so').write_bytes(b'so-v1')
+        (app_src / '.config/demo/default.ini').write_text('key=val\n', encoding='utf-8')
+        (app_src / '.git/HEAD').write_text('ref: refs/heads/main\n', encoding='utf-8')
+        (app_src / '.DS_Store').write_bytes(b'junk')
+        (app_src / 'icon.png').write_bytes(starter_png.read_bytes())
         (app_src / 'stale.txt').write_text('old\n', encoding='utf-8')
         (app_src / 'app.json').write_text(json.dumps({
             'schema': 1,
@@ -1032,20 +1045,36 @@ class InstallStandaloneTests(unittest.TestCase):
             'env': {'SDL_VIDEODRIVER': 'directfb'},
             'runAs': 'ui',
             'homeKey': 'sigterm',
+            'icon': 'icon.png',
         }), encoding='utf-8')
 
         out = io.StringIO()
-        with patch('sys.stdout', out):
+        with patch.dict(sys.modules, {'PIL': None, 'PIL.Image': None}), \
+             patch.object(self.mod.native_app_pkg.shutil, 'which', return_value=None), \
+             patch('sys.stdout', out):
             rc = self.mod.main(['install-app', str(app_src), '--local-root', str(self.local_tv)])
         self.assertEqual(rc, 0, out.getvalue())
         res = json.loads(out.getvalue())
         self.assertTrue(res['ok'])
         self.assertEqual(res['id'], 'demo')
         self.assertEqual(res['tileId'], 'native_demo')
-        self.assertEqual(res['appDir'], '/var/local/alvidaa/apps/demo')
-        installed_bin = self.local_tv / 'var/local/alvidaa/apps/demo/bin/demo'
+        self.assertEqual(res['appDir'], '/APPS/alvidaa/apps/demo')
+        self.assertEqual(res['appDataDir'], '/APPS/alvidaa/app-data/demo')
+        self.assertTrue(res['iconStaged'])
+        installed_bin = self.local_tv / 'APPS/alvidaa/apps/demo/bin/demo'
         self.assertEqual(installed_bin.read_bytes(), arm_elf)
         self.assertTrue(installed_bin.stat().st_mode & 0o111)
+        self.assertTrue(self.mod.native_app_pkg.is_valid_fra_icon((self.local_tv / 'APPS/alvidaa/apps/demo/icon.rgba').read_bytes()))
+        self.assertEqual(
+            (self.local_tv / 'APPS/alvidaa/apps/demo/.config/demo/default.ini').read_text(encoding='utf-8'),
+            'key=val\n',
+        )
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo/.git').exists())
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo/.DS_Store').exists())
+        app_data_dir = self.local_tv / 'APPS/alvidaa/app-data/demo'
+        self.assertTrue(app_data_dir.is_dir())
+        save_file = app_data_dir / 'save.dat'
+        save_file.write_text('slot1=ok\n', encoding='utf-8')
 
         # 2) list-apps shows demo.
         out_ls = io.StringIO()
@@ -1057,14 +1086,16 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertEqual(ls_res['apps'][0]['id'], 'demo')
         self.assertEqual(ls_res['apps'][0]['tileId'], 'native_demo')
 
-        # 3) Replace atomically from a wrapped .tar.gz archive (<id>/app.json); stale.txt disappears.
+        # 3) Replace atomically from a wrapped .tar.gz archive (./demo/...) with dotfiles; stale.txt disappears, saves stay.
         pkg_tgz = self.root / 'demo-v2.tar.gz'
         with tarfile.open(pkg_tgz, 'w:gz') as tf:
             for rel, data, mode in (
-                ('demo/app.json', json.dumps({
+                ('./demo/app.json', json.dumps({
                     'schema': 1, 'id': 'demo', 'name': 'Demo v2', 'exec': 'run.sh',
                 }).encode('utf-8'), 0o644),
-                ('demo/run.sh', b'#!/bin/sh\necho v2\n', 0o755),
+                ('./demo/run.sh', b'#!/bin/sh\necho v2\n', 0o755),
+                ('./demo/.config/gzdoom/gzdoom.ini', b'[Global]\nvid=1\n', 0o644),
+                ('./demo/.DS_Store', b'junk', 0o644),
             ):
                 ti = tarfile.TarInfo(rel)
                 ti.size = len(data)
@@ -1075,26 +1106,58 @@ class InstallStandaloneTests(unittest.TestCase):
         with patch('sys.stdout', out_v2):
             rc_v2 = self.mod.main(['install-app', str(pkg_tgz), '--local-root', str(self.local_tv)])
         self.assertEqual(rc_v2, 0, out_v2.getvalue())
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/apps/demo/stale.txt').exists())
-        self.assertTrue((self.local_tv / 'var/local/alvidaa/apps/demo/run.sh').is_file())
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo/stale.txt').exists())
+        self.assertTrue((self.local_tv / 'APPS/alvidaa/apps/demo/run.sh').is_file())
+        self.assertEqual(
+            (self.local_tv / 'APPS/alvidaa/apps/demo/.config/gzdoom/gzdoom.ini').read_text(encoding='utf-8'),
+            '[Global]\nvid=1\n',
+        )
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo/config/gzdoom/gzdoom.ini').exists())
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo/.DS_Store').exists())
+        self.assertEqual(save_file.read_text(encoding='utf-8'), 'slot1=ok\n')
         self.assertEqual(json.loads(out_v2.getvalue())['name'], 'Demo v2')
 
-        # 4) remove-app removes demo cleanly, and refuses missing / symlink / non-app dirs.
+        # 4) Default remove-app removes bundle but preserves persistent app-data; --purge-data deletes it.
         out_rm = io.StringIO()
         with patch('sys.stdout', out_rm):
             rc_rm = self.mod.main(['remove-app', 'demo', '--local-root', str(self.local_tv)])
         self.assertEqual(rc_rm, 0, out_rm.getvalue())
-        self.assertFalse((self.local_tv / 'var/local/alvidaa/apps/demo').exists())
+        self.assertFalse(json.loads(out_rm.getvalue())['dataPurged'])
+        self.assertFalse((self.local_tv / 'APPS/alvidaa/apps/demo').exists())
+        self.assertTrue(save_file.is_file())
+
+        out_re = io.StringIO()
+        with patch('sys.stdout', out_re):
+            self.assertEqual(self.mod.main(['install-app', str(pkg_tgz), '--local-root', str(self.local_tv)]), 0)
+        out_purge = io.StringIO()
+        with patch('sys.stdout', out_purge):
+            rc_purge = self.mod.main(['remove-app', 'demo', '--purge-data', '--local-root', str(self.local_tv)])
+        self.assertEqual(rc_purge, 0, out_purge.getvalue())
+        self.assertTrue(json.loads(out_purge.getvalue())['dataPurged'])
+        self.assertFalse(app_data_dir.exists())
 
         with self.assertRaises(SystemExit):
             self.mod.main(['remove-app', 'demo', '--local-root', str(self.local_tv)])
 
-        bogus = self.local_tv / 'var/local/alvidaa/apps/bogus'
+        bogus = self.local_tv / 'APPS/alvidaa/apps/bogus'
         bogus.mkdir(parents=True)
         (bogus / 'keep.txt').write_text('keep', encoding='utf-8')
         with self.assertRaises(SystemExit):
             self.mod.main(['remove-app', 'bogus', '--local-root', str(self.local_tv)])
         self.assertTrue((bogus / 'keep.txt').exists())
+
+        # 5) Explicit --install-dir override still works for legacy /var/local/alvidaa/directfb layouts.
+        out_legacy = io.StringIO()
+        with patch('sys.stdout', out_legacy):
+            rc_leg = self.mod.main([
+                'install-app', str(pkg_tgz),
+                '--install-dir', '/var/local/alvidaa/directfb',
+                '--local-root', str(self.local_tv),
+            ])
+        self.assertEqual(rc_leg, 0, out_legacy.getvalue())
+        leg = json.loads(out_legacy.getvalue())
+        self.assertEqual(leg['appDir'], '/var/local/alvidaa/apps/demo')
+        self.assertEqual(leg['appDataDir'], '/var/local/alvidaa/app-data/demo')
 
     def test_install_app_rejects_bad_manifests_and_arch(self) -> None:
         # x86-64 ELF (EI_CLASS=2, e_machine=62=0x3e) rejected unless --allow-any-arch.
