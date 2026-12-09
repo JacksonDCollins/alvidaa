@@ -487,6 +487,7 @@ public:
     }
     int finish_str_resume(APMResumeReason_t reason) {
         pthread_mutex_lock(&mutex_);
+        const bool entered_resume=str_suspended_;
         const bool was_str=str_suspended_||int(reason)==kStrSuspendReason;
         if(was_str){
             str_suspended_=false;
@@ -494,7 +495,8 @@ public:
         }
         const bool ok=!quit_&&!stopping;
         pthread_mutex_unlock(&mutex_);
-        if(was_str){str_redraw_.store(true);str_boot_resume_.store(true);}
+        if(was_str)str_redraw_.store(true);
+        if(entered_resume)str_boot_resume_.store(true);
         return ok?0:-1;
     }
     int onSTRResume(std::string,APMResumeReason_t reason) override {
@@ -1475,6 +1477,7 @@ static bool native_app_refused=false;
 static void native_app_refusal() {
     if(!native_app_refused||!session)return;
     native_app_refused=false;
+    if(model_service)model_service->clear_airplay_launch();
 #ifdef ALVIDAA_NATIVE_UI
     // The finite app trial still treats a refusal as its failure.
     if(native_ui&&!plex_trial&&!journey_trial&&session->state()==NativeSession::Drawing){alvidaa_ui_app_refused(native_ui);return;}

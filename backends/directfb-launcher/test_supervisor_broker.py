@@ -1401,6 +1401,20 @@ static void test_airplay_bridge_lifecycle(const std::string& tmp) {
     assert(b.handle_line("{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":1,\"detail\":\"AirPlayBridge\"}"));
     assert(b.is_native());
 
+    // 2b) Foreign background daemons emitting stopped/paused must be ignored and must not arm settle.
+    assert(b.handle_line(event_row(++rev, 1, st_json("ambilight", "stopped"))));
+    assert(b.handle_line(event_row(++rev, 1, st_json("phoenix", "paused"))));
+    b.tick(now + 2000);
+    assert(b.is_native() && !b.return_sent() && !b.failed());
+    bool saw_ignored = false;
+    for (size_t i = 0; i < logs.size(); ++i) {
+        if (logs[i].find("\"stage\":\"native-status-ignored\"") != std::string::npos &&
+            logs[i].find("\"statusAppId\":\"ambilight\"") != std::string::npos) {
+            saw_ignored = true;
+        }
+    }
+    assert(saw_ignored);
+
     // 3) Apple device disconnects / cancels PIN -> AirPlayBridge reports "background" while sourceName stays "airplay".
     assert(b.handle_line(event_row(++rev, 1, st_json("AirPlayBridge", "background"))));
     b.tick(now + 999);
@@ -1422,7 +1436,8 @@ static void test_airplay_bridge_lifecycle(const std::string& tmp) {
     }
     assert(saw_ret);
 
-    // 4) Second AirPlay session activates cleanly with sourceName:"AirPlayBridge" and appStatus:"started".
+    // 4) Second AirPlay session activates cleanly with sourceName:"AirPlayBridge" and appStatus:"started",
+    // then enters "background" while Home is pressed during the 1s settle window (pending == "exit" -> "self-return").
     now += 5000;
     sent.clear();
     assert(b.handle_line("{\"stage\":\"session\",\"action\":\"prepare\",\"generation\":2,\"detail\":\"AirPlayBridge\"}"));
@@ -1441,7 +1456,20 @@ static void test_airplay_bridge_lifecycle(const std::string& tmp) {
     assert(b.handle_line(snapshot_row(2, rev, true, cur_json(ts2, "AirPlayBridge"),
                                       st_json("AirPlayApp", "started"))));
     assert(sent.back() == "state 2 AirPlayBridge " + std::to_string(rev) + " 1\n");
-    assert(!b.failed());
+    assert(b.handle_line("{\"stage\":\"session\",\"action\":\"wait-return\",\"generation\":2,\"detail\":\"AirPlayBridge\"}"));
+    assert(b.handle_line(event_row(++rev, 1, st_json("AirPlayBridge", "background"))));
+    b.tick(now + 200);
+    assert(b.app_event_line("{\"callback\":\"key\",\"a\":\"" + hex_encode("1") + "\",\"b\":\"" + hex_encode("61538") + "\",\"c\":\"" + hex_encode("174,62976,761") + "\"}"));
+    assert(b.app_event_line("{\"callback\":\"key\",\"a\":\"" + hex_encode("2") + "\",\"b\":\"" + hex_encode("61538") + "\",\"c\":\"" + hex_encode("174,62976,761") + "\"}"));
+    assert(sent.back() == "model-exit-snapshot 2\n");
+    assert(b.handle_line(snapshot_row(2, rev, true, cur_json(ts2, "AirPlayBridge"),
+                                      st_json("AirPlayBridge", "background"))));
+    assert(sent.back() == "model-self-return-snapshot 2\n");
+    assert(b.handle_line(snapshot_row(2, rev, true, cur_json(ts2, "AirPlayBridge"),
+                                      st_json("AirPlayBridge", "background"))));
+    assert(sent.back() == "model-self-return 2 " + std::to_string(rev) + "\n");
+    assert(b.handle_line("{\"stage\":\"session\",\"action\":\"phase\",\"generation\":3,\"detail\":\"launcher\"}"));
+    assert(b.return_sent() && !b.is_native() && !b.failed());
 }
 
 int main(int argc, char** argv) {

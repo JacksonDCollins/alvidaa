@@ -985,17 +985,24 @@ int main(int argc, char** argv) {
             ui.tick(now + 3500, wall + 53500);
             assert(ctx.switches == 3 && ctx.switched == "HDMI1");
 
-            // Home does not re-arm; onStrResume re-arms for 3500ms.
+            // Home does not re-arm; onStrResume waits for fresh post-wake catalog for alvidaa_auto_switch.
             now += 4000;
             tap(ui, Home, now);
             ui.tick(now + 4000, wall + 60000);
             assert(ctx.switches == 3);
             now += 5000;
             ui.onStrResume(now);
-            ui.tick(now + 3499, wall + 68499);
+            ui.tick(now + 4000, wall + 69000);
             assert(ctx.switches == 3);
-            ui.tick(now + 3500, wall + 68500);
-            assert(ctx.switches == 4 && ctx.switched == "HDMI1");
+            const char* wake_catalog = R"({"apps":[],"inputs":[
+                {"id":"HDMI1","name":"HDMI 1","connected":false},
+                {"id":"HDMI2","name":"HDMI 2","connected":true}
+            ]})";
+            assert(ui.catalog(wake_catalog));
+            ui.tick(now + 4000 + 3499, wall + 72499);
+            assert(ctx.switches == 3);
+            ui.tick(now + 4000 + 3500, wall + 72500);
+            assert(ctx.switches == 4 && ctx.switched == "HDMI2");
 
             // User key before deferred non-snapshot catalog clears pending bootSwitchPending.
             now += 5000;
@@ -1065,6 +1072,65 @@ int main(int argc, char** argv) {
         assert(read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>().empty());
         tap(ui, Up, now);
         assert(ctx.spoken == "Shield Shown");
+
+        close(afd); close(sfd);
+    }
+
+    // 9b. Alias-keyed custom input names (deviceName/portName) show Custom + resolved vendor Reset hint and clear cleanly.
+    {
+        const std::string sdir = state_root + "/input-alias-names";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_custom_names":{"PlayStation 5":"Console One","hdmi 1":"Streamer"}})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        struct Ctx { std::string spoken; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& text) { static_cast<Ctx*>(p)->spoken = text; };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+        const char* catalog = R"({"apps":[],"inputs":[
+            {"id":"HDMI1","name":"HDMI 1","deviceName":"Shield","connected":true},
+            {"id":"HDMI2","name":"HDMI 2","rename":"HDMI2","deviceName":"PlayStation 5","connected":true}
+        ]})";
+        assert(ui.catalog(catalog));
+        tap(ui, Down, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Select, now); // SettingsRoot
+        tap(ui, Down, now); tap(ui, Down, now); tap(ui, Select, now); // SettingsInputs
+        // HDMI1 matched via portName alias "hdmi 1" -> Custom badge, and Reset hint is resolved vendor name "Shield".
+        assert(ctx.spoken == "Streamer Custom");
+        assert(ui.render());
+        assert(has_text("Shield"));
+        assert(ctx.spoken == "Streamer Custom");
+        // Reset HDMI1 -> clears alias key "hdmi 1".
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Reset name ");
+        tap(ui, Select, now);
+        {
+            const picojson::object names = read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>();
+            assert(names.find("hdmi 1") == names.end());
+            assert(names.at("PlayStation 5").get<std::string>() == "Console One");
+        }
+        // Wait: after removing HDMI1's Reset row, index 1 lands directly on HDMI2 ("Console One").
+        tap(ui, Up, now); // index 0: HDMI1 now "Shield Shown"
+        assert(ctx.spoken == "Shield Shown");
+        // Navigate to HDMI2 ("Console One" Custom, Reset hint is "PlayStation 5"), open OSK, type 'A', Save -> canonical "HDMI2" replaces alias "PlayStation 5".
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Console One Custom");
+        assert(ui.render());
+        assert(has_text("PlayStation 5"));
+        tap(ui, Select, now); // Keyboard (kb=0 = 'A')
+        tap(ui, Select, now); // append 'A' -> "Console OneA"
+        for (int i = 0; i < 6; ++i) tap(ui, Down, now); // row 6: kb=36
+        for (int i = 0; i < 3; ++i) tap(ui, Right, now); // Done: kb=39
+        tap(ui, Select, now);
+        {
+            const picojson::object names = read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>();
+            assert(names.find("PlayStation 5") == names.end());
+            assert(names.at("HDMI2").get<std::string>() == "Console OneA");
+        }
 
         close(afd); close(sfd);
     }

@@ -285,8 +285,13 @@ int main(){
   // Set valid AirPlay sessionid -> model-launch invokes action with AirPlayBridge payload.
   assert(api.set_airplay_launch("AirPlayApp","BRIDGE-77.1"));
   assert(api.command(session,"model-launch 1 100"));assert(calls==1);
-  // Consumed after launch.
+  // Active launched generation still reports profileProvided:true on post-launch exit/self-return snapshots.
+  session.launched(1,true,10);
+  session.observation(1,"AirPlayBridge",1,true,11);
+  assert(api.command(session,"model-self-return-snapshot 1"));
+  // Consumed after launch; next generation without set_airplay_launch reports profileProvided:false.
   assert(!api.set_airplay_launch("SwitchInput",""));
+  assert(api.snapshot(2,true,"AirPlayBridge",true));
  }
  close(3);
  std::string out;char buf[512];ssize_t n;
@@ -294,6 +299,9 @@ int main(){
  close(rd);
  assert(out.find("\"stage\":\"native-model-snapshot\",\"generation\":1,\"revision\":0,\"policy\":true,\"profileProvided\":false")!=std::string::npos);
  assert(out.find("\"stage\":\"native-model-submitted\",\"generation\":1")!=std::string::npos);
+ auto p_sub=out.find("\"stage\":\"native-model-submitted\",\"generation\":1");
+ assert(out.find("\"stage\":\"native-model-snapshot\",\"generation\":1,\"revision\":1,\"policy\":false,\"profileProvided\":true",p_sub)!=std::string::npos);
+ assert(out.find("\"stage\":\"native-model-snapshot\",\"generation\":2,\"revision\":1,\"policy\":true,\"profileProvided\":false",p_sub)!=std::string::npos);
 }
 '''
         fixture = (

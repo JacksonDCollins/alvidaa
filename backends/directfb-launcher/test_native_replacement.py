@@ -224,7 +224,7 @@ int main(){
   assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(!app.take_str_reacquire_focus()&&app.take_str_redraw()&&!app.take_str_redraw());
-  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
+  assert(!app.take_str_boot_resume());
   assert(!app.cancelled()&&app.focused());
   // Short standby (IdleState -> WorkingState): onSTRSuspending -> onSTRResuming without onSTRResume.
   assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);

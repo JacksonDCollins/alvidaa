@@ -448,7 +448,8 @@ public:
         std::string extra=route_fields();
         if(browser_)extra+=native_browser::policy_receipt(*browser_,evidence,generation,barrier);
         const bool provided=browser_||(app=="42"?!profile_.empty()&&profile_.size()<=10240:
-            native_browser::is_airplay_route(app)?airplay_.active:native_browser::launch_app_id(app));
+            native_browser::is_airplay_route(app)?(airplay_.active||(submitted_generation_&&!returned_&&generation==submitted_generation_)):
+            native_browser::launch_app_id(app));
         return dprintf(3,"{\"stage\":\"native-model-snapshot\",\"generation\":%u,\"revision\":%u,\"policy\":%s,\"profileProvided\":%s,\"idleAppsStopped\":%s,\"currentHex\":\"%s\",\"statusHex\":\"%s\"%s}\n",generation,barrier,allowed?"true":"false",provided?"true":"false",idle?"true":"false",hex(current).c_str(),hex(status).c_str(),extra.c_str())>=0;
     }
     // catalog==nullptr: Plex with the pinned FD7 profile, or a registered profile.

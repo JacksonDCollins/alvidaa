@@ -385,13 +385,27 @@ private:
 
     // Native status is shared telemetry. Identity comes from the requested source and
     // session; browser routes additionally carry the app ID we submitted.
+    // AirPlayBridge only accepts AirPlay app IDs so unrelated daemons cannot mimic exit.
     bool status_compatible(const std::string& id) const {
+        if (is_airplay_route(route_)) {
+            return id == "AirPlayBridge" || id == "AirPlayApp";
+        }
         return (catalog_app_.valid && catalog_app_.is_native) || id == app_id_;
     }
 
     bool model_left(const std::string& cur_source, const std::string& cur_session,
                     const std::string& st_app_id, const std::string& st_status) const {
         return resting_source(cur_source, cur_session) && status_compatible(st_app_id) && is_left_status(st_status);
+    }
+
+    bool home_left(const std::string& cur_source, const std::string& cur_session,
+                   const std::string& st_app_id, const std::string& st_status) const {
+        if (!current_.valid || !status_.valid || status_.revision <= active_revision_) return false;
+        if (current_.revision > active_revision_ && model_left(cur_source, cur_session, st_app_id, st_status)) {
+            return true;
+        }
+        return is_airplay_route(route_) && own_source(cur_source, cur_session) &&
+               status_compatible(st_app_id) && is_left_status(st_status);
     }
 
     bool own_source(const std::string& cur_source, const std::string& cur_session) const {
@@ -428,7 +442,12 @@ private:
     // moves the current source, and then the record is not foreign any more.
     bool foreign_status(const std::string& st_app_id, const std::string& st_status,
                         const std::string& cur_source, const std::string& cur_session) const {
-        return native_ && !(catalog_app_.valid && catalog_app_.is_native) && status_.valid && status_.has_value &&
+        if (!native_ || !status_.valid || !status_.has_value) return false;
+        if (is_airplay_route(route_)) {
+            return status_compatible(status_.app_id) && !status_compatible(st_app_id) &&
+                   (st_status == "stopped" || own_source(cur_source, cur_session));
+        }
+        return !(catalog_app_.valid && catalog_app_.is_native) &&
                status_.app_id == app_id_ && st_app_id != app_id_ &&
                (st_status == "stopped" || own_source(cur_source, cur_session));
     }
@@ -520,7 +539,8 @@ private:
         if (settle_armed_ && key == settle_key_) return;
         cancel_settle();
         bool holding = own_source(current_.source_name, current_.session_id);
-        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && status_.app_status == "started")) {
+        const bool airplay_running = is_airplay_route(route_) && status_.app_status == "resumed";
+        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && (status_.app_status == "started" || airplay_running))) {
             left_at_ = now_ms();
         }
         if (state_left_current()) {
@@ -1011,9 +1031,7 @@ private:
                 return fail();
             }
             if (home) {
-                if (!idle_apps_stopped || !current_.valid || !status_.valid ||
-                    current_.revision <= active_revision_ || status_.revision <= active_revision_ ||
-                    !model_left(cur_source, cur_session, st_app_id, st_status)) {
+                if (!idle_apps_stopped || !home_left(cur_source, cur_session, st_app_id, st_status)) {
                     return fail();
                 }
             } else {
@@ -1045,9 +1063,7 @@ private:
 
         if (pending == "exit") {
             if (!active && allow_exit_ && native_ && profile_provided && idle_apps_stopped &&
-                qualified_active() && current_.valid && status_.valid &&
-                current_.revision > active_revision_ && status_.revision > active_revision_ &&
-                model_left(cur_source, cur_session, st_app_id, st_status)) {
+                qualified_active() && home_left(cur_source, cur_session, st_app_id, st_status)) {
                 self_returning_ = true;
                 pending_ = "self-return";
                 send_model("self-return-snapshot");
