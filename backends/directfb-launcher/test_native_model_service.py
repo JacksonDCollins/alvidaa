@@ -254,6 +254,71 @@ int main(){
         fixture = fixture.replace('args[0].value==(calls==2?"101":"201")', 'args[0].value=="201"')
         self.run_native_calls(fixture)
 
+    def test_airplay_launch_snapshot_and_command(self):
+        airplay_invoke = r'''
+static void invoke_airplay(void*,unsigned& id,const std::vector<lomodelapi::Argument>& args){
+ ++calls;
+ for(unsigned i=0;i<args.size();++i)assert(args[i].index==int(i)&&args[i].reserved_type==0&&args[i].reserved_flags==0);
+ assert(args.size()==3&&args[0].value=="100"&&args[1].value=="4");
+ assert(args[2].value.find("\"id\":\"AirPlayBridge\"")!=std::string::npos);
+ assert(args[2].value.find("BRIDGE-77.1")!=std::string::npos);
+ puts(args[2].value.c_str());
+ id=6+calls;action_observer->result(id,{});
+}
+extern "C" void* fake_open'''
+        airplay_main = r'''
+int main(){
+ int p[2];assert(pipe(p)==0);int rd=fcntl(p[0],F_DUPFD,4);assert(rd>=4);close(p[0]);
+ assert(dup2(p[1],3)==3);if(p[1]!=3)close(p[1]);
+ {
+  NativeModelService api(nullptr,"");assert(api.healthy());
+  assert(!api.set_airplay_launch("Invalid","BRIDGE-77.1"));
+  assert(!api.set_airplay_launch("AirPlayApp",""));
+  NativeSession session([](const char*,unsigned,const char*){},15000,
+                        [](const std::string& r){return native_browser::is_airplay_route(r);});
+  session.start(true);
+  // Missing set_airplay_launch -> profileProvided:false in snapshot and launch refused.
+  session.select("AirPlayBridge",0);
+  assert(api.snapshot(1));
+  session.admission(1,true,1);session.released(1,true,2);session.observation(1,"none",0,true,3);
+  assert(!api.command(session,"model-launch 1 100"));assert(!calls);
+  // Set valid AirPlay sessionid -> model-launch invokes action with AirPlayBridge payload.
+  assert(api.set_airplay_launch("AirPlayApp","BRIDGE-77.1"));
+  assert(api.command(session,"model-launch 1 100"));assert(calls==1);
+  // Consumed after launch.
+  assert(!api.set_airplay_launch("SwitchInput",""));
+ }
+ close(3);
+ std::string out;char buf[512];ssize_t n;
+ while((n=read(rd,buf,sizeof buf))>0)out.append(buf,size_t(n));
+ close(rd);
+ assert(out.find("\"stage\":\"native-model-snapshot\",\"generation\":1,\"revision\":0,\"policy\":true,\"profileProvided\":false")!=std::string::npos);
+ assert(out.find("\"stage\":\"native-model-submitted\",\"generation\":1")!=std::string::npos);
+}
+'''
+        fixture = (
+            SOURCE[:SOURCE.index('int main(){')]
+            .replace('extern "C" void* fake_open', airplay_invoke)
+            .replace('&invoke', '&invoke_airplay')
+            + airplay_main
+        )
+        compiler = shutil.which('c++')
+        if not compiler:
+            self.skipTest('C++ compiler required')
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'test.cpp'
+            binary = Path(directory) / 'test'
+            source.write_text(fixture)
+            result = subprocess.run([compiler, '-std=c++11', '-Wall', '-Wextra', '-Werror',
+                                     '-Wno-unused-function', '-pthread', '-I' + str(HERE),
+                                     str(source), '-ldl', '-o', str(binary)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            run = subprocess.run([str(binary)], check=True, timeout=5, capture_output=True, text=True)
+            payload = json.loads(run.stdout)
+            self.assertEqual(payload['id'], 'AirPlayBridge')
+            self.assertEqual(json.loads(payload['param'])['sessionid'], 'BRIDGE-77.1')
+
     def run_native_calls(self, fixture):
         compiler = shutil.which('c++')
         if not compiler:

@@ -144,6 +144,8 @@ class NativeModelService {
     uint64_t launch_timestamp_=0,exit_timestamp_=0;
     std::string exit_last_,exit_input_;
     std::function<void(unsigned,const std::string&,const std::string&)> exit_profile_;
+    struct AirPlayLaunch { bool active=false; std::string from,sessionid; };
+    AirPlayLaunch airplay_;
     static const char* current_key(){return "kilby.sl2.str.source.app.current";}
     static const char* status_key(){return "kilby.sl2.str.source.app.status";}
     static const char* action_key(){return "kilby.sl2.action.source.switch";}
@@ -212,6 +214,18 @@ public:
     // Plex (42), a registered profile, or a catalog browser app ID. Catalog apps
     // are admitted by the root broker, which owns the AllAppsData/config reads.
     bool allows_route(const std::string& route) const {return profiles_.allows(route)||native_browser::launch_app_id(route);}
+    bool set_airplay_launch(const std::string& from,const std::string& sessionid) {
+        std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
+        if(!native_browser::valid_airplay_from(from))return false;
+        if((from=="AirPlayApp"||from=="SwitchInput")&&!native_browser::valid_airplay_session_id(sessionid))return false;
+        if(!sessionid.empty()&&!native_browser::valid_airplay_session_id(sessionid))return false;
+        airplay_.active=true;airplay_.from=from;airplay_.sessionid=sessionid;
+        return true;
+    }
+    void clear_airplay_launch() {
+        std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
+        airplay_=AirPlayLaunch();
+    }
     std::string ui_route(const std::string& id) const {
         const std::string route=profiles_.ui_route(id);
         return route.empty()&&native_browser::launch_app_id(id)?id:route;
@@ -433,18 +447,21 @@ public:
          snapshot_current_=current;snapshot_status_=status;}
         std::string extra=route_fields();
         if(browser_)extra+=native_browser::policy_receipt(*browser_,evidence,generation,barrier);
-        const bool provided=browser_||(app=="42"?!profile_.empty()&&profile_.size()<=10240:native_browser::launch_app_id(app));
+        const bool provided=browser_||(app=="42"?!profile_.empty()&&profile_.size()<=10240:
+            native_browser::is_airplay_route(app)?airplay_.active:native_browser::launch_app_id(app));
         return dprintf(3,"{\"stage\":\"native-model-snapshot\",\"generation\":%u,\"revision\":%u,\"policy\":%s,\"profileProvided\":%s,\"idleAppsStopped\":%s,\"currentHex\":\"%s\",\"statusHex\":\"%s\"%s}\n",generation,barrier,allowed?"true":"false",provided?"true":"false",idle?"true":"false",hex(current).c_str(),hex(status).c_str(),extra.c_str())>=0;
     }
     // catalog==nullptr: Plex with the pinned FD7 profile, or a registered profile.
     // native: a native family (finding 142), never together with catalog/profile.
+    // airplay: AirPlayBridge launch triggered by incoming AirPlay APM event.
     bool launch(unsigned generation,uint64_t timestamp,const native_browser::CatalogLaunch* catalog=nullptr,
-                const native_browser::NativeLaunch* native=nullptr) {
+                const native_browser::NativeLaunch* native=nullptr,const AirPlayLaunch* airplay=nullptr) {
         std::lock_guard<std::recursive_mutex> rpc_lock(rpc_mutex_);
-        if(!browser_&&!catalog&&!native&&profile_.empty())return refuse("launch","profile-empty",generation);
-        if(!browser_&&!catalog&&!native&&profile_.size()>10240)return refuse("launch","profile-size",generation);
+        if(!browser_&&!catalog&&!native&&!airplay&&profile_.empty())return refuse("launch","profile-empty",generation);
+        if(!browser_&&!catalog&&!native&&!airplay&&profile_.size()>10240)return refuse("launch","profile-size",generation);
         if(browser_&&catalog)return refuse("launch","browser-and-catalog",generation);
-        if(native&&(browser_||catalog||!native->family))return refuse("launch","native-and-browser",generation);
+        if(native&&(browser_||catalog||airplay||!native->family))return refuse("launch","native-and-browser",generation);
+        if(airplay&&(browser_||catalog||native||!airplay->active))return refuse("launch","airplay-invalid",generation);
         if(!generation)return refuse("launch","generation-zero",generation);
         if(generation<=submitted_generation_)return refuse("launch","generation",generation);
         if(!timestamp)return refuse("launch","timestamp-zero",generation);
@@ -469,12 +486,14 @@ public:
         const uint64_t starttime=uint64_t(uptime.tv_sec)*1000+uint64_t(uptime.tv_nsec)/1000000;
         // pid is the stock protocol's caller identifier, not a request to open
         // app 206 or /Launcher. GUI-independent acceptance remains to be tested.
+        int reason=4;
         std::string payload=catalog?native_browser::launch_payload(catalog->appId,catalog->url,catalog->type,catalog->resolution,catalog->appConfigs,catalog->isGameApp,timestamp,starttime):
             native_browser::launch_payload("42","https://app.plex.tv/tv-vidaa","store","720P",profile_,false,timestamp,starttime);
         if(browser_)payload=native_browser::payload(*browser_,timestamp,starttime);
         if(native)payload=native_browser::native_launch_payload(*native->family,native->url,starttime);
+        if(airplay)payload=native_browser::airplay_launch_payload(airplay->from,airplay->sessionid,starttime,reason);
         if(payload.empty())return refuse("launch","payload-empty",generation);
-        std::vector<lomodelapi::Argument> args={{0,std::to_string(timestamp)},{1,"4"},{2,payload}};
+        std::vector<lomodelapi::Argument> args={{0,std::to_string(timestamp)},{1,std::to_string(reason)},{2,payload}};
         {std::lock_guard<std::mutex> lock(mutex_);launch_revision_=snapshot_revision_;browser_results_.clear();}
         // Policy/root reads above may block while ownership changes. Sample the
         // trial's owner and resource floor immediately before the action call.
@@ -494,6 +513,7 @@ public:
         reply_sequence_=0;reply_snapshot_=exit_snapshot_=exit_submitted_=return_snapshot_=self_return_snapshot_=returned_=false;
         exit_last_.clear();exit_input_.clear();unsigned request=0;
         symbols_.invoke_action(action_,request,args);launch_request_=request;
+        if(airplay)airplay_=AirPlayLaunch();
         return dprintf(3,"{\"stage\":\"native-model-submitted\",\"generation\":%u,\"request\":%u%s}\n",generation,request,route_fields().c_str())>=0;
     }
     bool exit_to_input(unsigned generation,uint64_t timestamp) {
@@ -575,12 +595,19 @@ public:
             if(route!=browser_->route()||route!=session.selection())return deny("selection");
             if(generation!=selected_generation_)return deny("generation");
             op="model-"+op.substr(14);
-        }else if(browser_||(app!="42"&&!native_browser::launch_app_id(app)))return deny("selection");
+        }else if(browser_||(app!="42"&&!native_browser::is_airplay_route(app)&&!native_browser::launch_app_id(app)))return deny("selection");
         if(op=="model-snapshot"&&(session.state()==Session::Preparing||session.state()==Session::Baseline||session.state()==Session::Activating)&&!(input>>extra))return snapshot(unsigned(generation),session.state()==Session::Preparing,app);
         if(op=="model-launch"&&session.state()==Session::Launching&&number(timestamp)){
             if(browser_||app=="42"){
                 if(input>>extra)return deny("fields");
                 return launch(unsigned(generation),timestamp);
+            }
+            if(native_browser::is_airplay_route(app)){
+                if(input>>extra)return deny("fields");
+                if(!airplay_.active){
+                    refuse("launch","airplay-fields",unsigned(generation));return deny("fields");
+                }
+                return launch(unsigned(generation),timestamp,nullptr,nullptr,&airplay_);
             }
             if(native_browser::native_family(app)){
                 // model-launch G T URLHEX|- for the selected native family.
