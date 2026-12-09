@@ -1259,6 +1259,29 @@
         "devtools_forge": "Not tested on this unit.",
         "root": "basic/fetcher fetchFile writes as uid 314; /var/run/superwatch_socket (group 616) accepts uninstall/install from uid 314 and refuses uid 0; the IPK postinst runs as uid 0 (CapEff 000001ffffffffff). Channels: static ARMv7 Dropbear on 2222 (key-only) and Node/phoenix TCP shell on 8008. Persistence: resvc service in tv.vidaa.jsservice.basic/CHA/services re-arms 83/82 at every boot; observed across software reboots, not a mains cycle. Package Architecture must be mtk9603."
       }
+    },
+    {
+      "id": "V0000.09.60W.Q0612 (43E70QEVS)",
+      "model": "43E70QEVS (retail 43Q6Q)",
+      "region": "IND / EM_C",
+      "soc": "MediaTek MTK9603",
+      "vidaa_os": "U09.60",
+      "transport_protocol": "3290",
+      "browser": "Chromium 111.5563.5.1 \"Odin\" (armv7l, UA VIDAA/9.0)",
+      "build_date": "?",
+      "tested_by": [
+        "gh:SayanthD"
+      ],
+      "capabilities": {
+        "pairing": "working",
+        "launcher": "working",
+        "file_bridge_traversal": "untested",
+        "file_bridge_write": "blocked",
+        "identity_gate": "untested",
+        "euladpp_untar": "untested",
+        "root": "untested",
+        "notes": "Retail 43Q6Q (IND / EM_C); read-only fingerprint returned model 43E70QEVS, serial type 43E7QE, firmware V0000.09.60W.Q0612, chipset MTK9603, VIDAA U09.60, API 3.0.1, panel 3840x2160, Chromium 111 Odin armv7l; SSDP (:18400/MediaServer/rendererdevicedesc.xml) reports transport_protocol=3290, region=6; :3366/dd.xml reports modelName 43E7QE. Pairing with TV Wi-Fi MAC + external Lane 1 launcher (/api/open, /ws, icons) verified. Direct HiUtils fileWrite / INSTALL AS APP returned 503 'client request permission check error, please check appconfig'; http://localhost:9009 returned 503 sdkVersion 1.5.0, wss://localhost:9888 open. basic/fetcher write + FaaS exec as uid 314 verified (/APPS/websdk/ existed with only hasgamehub.json; Appinfo.json absent ENOENT until created as uid 314, chmod 664 -> Home tile verified working after cold reboot). Root not attempted."
+      }
     }
   ]
 }
