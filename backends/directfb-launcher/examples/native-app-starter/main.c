@@ -8,10 +8,9 @@
  *  - Verified DirectFB slave-process init flags:
  *      session=0, force-slave, no-init-layer, no-sighandler
  *  - Fullscreen 1920x1080 DSPF_ARGB window on display layer 1.
- *  - Remote input from whichever source delivers it first: the DirectFB window
- *    or global key buffers, or the Linux input devices read directly (MTK9655
- *    routes remote keys to the APM-focused app only, so DirectFB delivers none
- *    to a sideloaded app there).
+ *  - Remote input read straight from the Linux input devices (/dev/input/event*),
+ *    without EVIOCGRAB, the one route that works on every tested TV (DirectFB
+ *    delivers no keys at all to a sideloaded app on MTK9655).
  *  - Optional ALSA chime via dlopen("libasound.so.2") under runAs="ui".
  *  - Clean SIGTERM / Back exit so alvidaa-supervisor resumes Lane 4 cleanly.
  *
@@ -23,7 +22,6 @@
 
 #include "directfb.h"
 
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -239,48 +237,52 @@ static int handle_symbol(DFBInputDeviceKeySymbol sym, int *cx, int *cy,
     }
 }
 
-/* Remote keys can reach this app by three routes, and which ones work depends on
- * the model:
- *  - DirectFB window key events (55A7KAU / MTK9602);
- *  - the global DirectFB key buffer (DICAPS_KEYS);
- *  - the Linux input devices themselves (/dev/input/event*).
- * On 100U7SAU (MTK9655) the TV's app manager (APM) routes remote keys to the app
- * it has focused, which stays the launcher UI while a sideloaded app runs, so
- * neither DirectFB buffer receives a single key; only the input devices do. All
- * three are opened, and keys are taken from the first one that delivers a key,
- * so a TV that reports each key through more than one route does not count it
- * twice. The input devices are read without EVIOCGRAB so the supervisor's
- * double-Home kill switch keeps working. */
-enum { KEYS_UNDECIDED = 0, KEYS_WINDOW, KEYS_GLOBAL, KEYS_EVDEV };
-static const char *const key_route_name[] = {"undecided", "DirectFB window", "DirectFB global",
-                                             "Linux input device"};
-static int g_key_route = KEYS_UNDECIDED;
+/* Remote keys are read straight from the Linux input devices (/dev/input/event*):
+ * the IR receiver, a Bluetooth remote, a USB keyboard. This is the one route that
+ * works on every TV tested so far. DirectFB key events are not used: on 100U7SAU
+ * (MTK9655) the TV's app manager sends remote keys only to the app it has focused,
+ * which stays the launcher UI while a sideloaded app runs, so neither the window
+ * nor the global DirectFB key buffer receives a single key there.
+ *
+ * The devices are read without EVIOCGRAB: the supervisor watches for Home through
+ * the TV's own key route, so taking the remote would disable its double-Home kill
+ * switch, and the supervisor already keeps the launcher UI from acting on keys
+ * while an app runs.
+ *
+ * Set STARTER_TRACE_KEYS=1 (app.json "env") to log every key and its device. */
+#define MAX_KEY_DEVICES 8
+#define RESCAN_MS 2000 /* look again for devices while one is missing */
+#define SAME_PRESS_MS 50 /* one press reported by two devices */
+
+static struct {
+    int fd;
+    int number; /* N of /dev/input/eventN */
+} g_dev[MAX_KEY_DEVICES];
+static int g_dev_count = 0;
 static int g_trace = 0;
 
-static int key_from(int route, unsigned sym, int code) {
-    if (g_trace)
-        fprintf(stdout, "input: %s key symbol=0x%x code=%d%s\n", key_route_name[route], sym,
-                code, g_key_route && g_key_route != route ? " (ignored)" : "");
-    if (!g_key_route) {
-        g_key_route = route;
-        fprintf(stdout, "input: remote keys arrive through the %s route\n", key_route_name[route]);
-    }
-    return g_key_route == route;
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
-
-#define MAX_KEY_DEVICES 8
-static int g_key_fds[MAX_KEY_DEVICES];
-static int g_key_fd_count = 0;
 
 static int test_bit(const unsigned char *bits, int bit) {
     return (bits[bit / 8] >> (bit % 8)) & 1;
 }
 
-/* Opens every input device that has remote-style keys (arrows and OK/Enter):
- * the IR receiver, a Bluetooth remote or a keyboard. Sensors and pads without
- * those keys are left alone. */
-static void open_key_devices(void) {
-    for (int n = 0; n < 32 && g_key_fd_count < MAX_KEY_DEVICES; ++n) {
+static int device_open(int number) {
+    for (int i = 0; i < g_dev_count; ++i)
+        if (g_dev[i].number == number) return 1;
+    return 0;
+}
+
+/* Opens every input device with remote-style keys (arrows and OK/Enter) that is
+ * not open already. Sensors, pads and the like without those keys are left alone.
+ * Returns how many devices are open. */
+static int open_key_devices(void) {
+    for (int n = 0; n < 32 && g_dev_count < MAX_KEY_DEVICES; ++n) {
+        if (device_open(n)) continue;
         char path[32];
         snprintf(path, sizeof(path), "/dev/input/event%d", n);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -296,13 +298,21 @@ static void open_key_devices(void) {
         }
         (void)ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name);
         fprintf(stdout, "input: reading %s \"%s\"\n", path, name);
-        g_key_fds[g_key_fd_count++] = fd;
+        g_dev[g_dev_count].fd = fd;
+        g_dev[g_dev_count].number = n;
+        ++g_dev_count;
     }
+    return g_dev_count;
+}
+
+static void close_key_device(int i) {
+    fprintf(stdout, "input: /dev/input/event%d went away\n", g_dev[i].number);
+    close(g_dev[i].fd);
+    g_dev[i] = g_dev[--g_dev_count];
 }
 
 static void close_key_devices(void) {
-    for (int i = 0; i < g_key_fd_count; ++i) close(g_key_fds[i]);
-    g_key_fd_count = 0;
+    while (g_dev_count) close(g_dev[--g_dev_count].fd);
 }
 
 /* dfb_abi/include/directfb.h has no DIKS_NULL */
@@ -316,65 +326,48 @@ static DFBInputDeviceKeySymbol symbol_for_linux_key(int code) {
     case KEY_RIGHT: return DIKS_CURSOR_RIGHT;
     case KEY_ENTER: case KEY_KPENTER: case KEY_OK: case KEY_SELECT: return DIKS_ENTER;
     case KEY_BACK: case KEY_ESC: case KEY_EXIT: return DIKS_BACK;
+    case KEY_BACKSPACE: return DIKS_BACKSPACE;
     case KEY_HOME: case KEY_HOMEPAGE: return DIKS_HOME;
     default: return NO_KEY;
     }
 }
 
+/* Reads every open device. Returns 1 when a key asks the app to exit. A device
+ * that has gone (a Bluetooth remote switched off) is closed and *lost is set, so
+ * the caller can look for it again. */
 static int drain_key_devices(int *cx, int *cy, unsigned *accent, unsigned *presses,
-                             int *dirty) {
-    for (int i = 0; i < g_key_fd_count; ++i) {
+                             int *dirty, int *lost) {
+    static int last_code = -1, last_device = -1;
+    static long long last_at = 0;
+    for (int i = 0; i < g_dev_count; ++i) {
         struct input_event ev[16];
         ssize_t got;
-        while ((got = read(g_key_fds[i], ev, sizeof(ev))) > 0) {
+        while ((got = read(g_dev[i].fd, ev, sizeof(ev))) > 0) {
             for (size_t k = 0; k < (size_t)got / sizeof(ev[0]); ++k) {
-                /* value 1 is a press, 2 an auto-repeat (arrows only), 0 a release */
+                /* value 1 is a press, 2 an auto-repeat, 0 a release */
                 if (ev[k].type != EV_KEY || ev[k].value == 0) continue;
                 DFBInputDeviceKeySymbol sym = symbol_for_linux_key(ev[k].code);
+                if (g_trace)
+                    fprintf(stdout, "input: event%d key code=%d value=%d symbol=0x%x\n",
+                            g_dev[i].number, ev[k].code, ev[k].value, (unsigned)sym);
+                if (sym == NO_KEY) continue; /* volume, mute, menu: not this app's */
                 if (ev[k].value == 2 && (sym < DIKS_CURSOR_LEFT || sym > DIKS_CURSOR_DOWN)) continue;
-                if (!key_from(KEYS_EVDEV, (unsigned)sym, ev[k].code)) continue;
-                if (sym != NO_KEY && handle_symbol(sym, cx, cy, accent, presses, dirty)) {
-                    return 1;
+                long long t = now_ms();
+                if (ev[k].value == 1 && ev[k].code == last_code && g_dev[i].number != last_device &&
+                    t - last_at < SAME_PRESS_MS) {
+                    continue; /* the same press, reported by a second device */
                 }
+                if (ev[k].value == 1) {
+                    last_code = ev[k].code;
+                    last_device = g_dev[i].number;
+                    last_at = t;
+                }
+                if (handle_symbol(sym, cx, cy, accent, presses, dirty)) return 1;
             }
         }
-    }
-    return 0;
-}
-
-static int drain_buffer(IDirectFBEventBuffer *buf, int route, int *cx, int *cy,
-                        unsigned *accent, unsigned *presses, int *dirty) {
-    if (!buf) return 0;
-    for (int i = 0; i < 32; ++i) {
-        DFBEvent ev;
-        DFBResult r = buf->GetEvent(buf, &ev);
-        if (r == DFB_BUFFEREMPTY) return 0;
-        if (r != DFB_OK) return 0;
-        if (ev.clazz == DFEC_WINDOW) {
-            if (ev.window.type == DWET_CLOSE || ev.window.type == DWET_DESTROYED) {
-                return 1;
-            }
-            if (ev.window.type == DWET_KEYDOWN) {
-                if (!key_from(route, (unsigned)ev.window.key_symbol, ev.window.key_code)) continue;
-                DFBInputDeviceKeySymbol sym = ev.window.key_symbol;
-                if (sym == 0 && ev.window.key_code == 28) {
-                    sym = DIKS_ENTER;
-                }
-                if (handle_symbol(sym, cx, cy, accent, presses, dirty)) {
-                    return 1;
-                }
-            }
-        } else if (ev.clazz == DFEC_INPUT) {
-            if (ev.input.type == DIET_KEYPRESS) {
-                if (!key_from(route, (unsigned)ev.input.key_symbol, ev.input.key_code)) continue;
-                DFBInputDeviceKeySymbol sym = ev.input.key_symbol;
-                if (sym == 0 && (ev.input.flags & DIEF_KEYCODE) && ev.input.key_code == 28) {
-                    sym = DIKS_ENTER;
-                }
-                if (handle_symbol(sym, cx, cy, accent, presses, dirty)) {
-                    return 1;
-                }
-            }
+        if (got < 0 && errno != EAGAIN && errno != EINTR) {
+            close_key_device(i--); /* ENODEV: unplugged or switched off */
+            *lost = 1;
         }
     }
     return 0;
@@ -417,8 +410,6 @@ int main(int argc, char **argv) {
     IDirectFBDisplayLayer *layer = NULL;
     IDirectFBWindow *window = NULL;
     IDirectFBSurface *surface = NULL;
-    IDirectFBEventBuffer *win_events = NULL;
-    IDirectFBEventBuffer *key_events = NULL;
 
     if (dfb_init(&argc, &argv) != DFB_OK) {
         fprintf(stderr, "DirectFBInit failed\n");
@@ -467,16 +458,11 @@ int main(int argc, char **argv) {
     }
     int width = 1920, height = 1080;
     (void)surface->GetSize(surface, &width, &height);
-    if (window->CreateEventBuffer(window, &win_events) != DFB_OK) {
-        win_events = NULL;
+    int lost = !open_key_devices();
+    if (lost) {
+        fprintf(stderr, "no input device with remote keys yet: still looking\n");
     }
-    if (dfb->CreateInputEventBuffer(dfb, DICAPS_KEYS, DFB_TRUE, &key_events) != DFB_OK) {
-        key_events = NULL;
-    }
-    open_key_devices();
-    if (!win_events && !key_events && !g_key_fd_count) {
-        fprintf(stderr, "no DirectFB event buffer or input device: remote input unavailable\n");
-    }
+    long long last_scan = now_ms();
 
     (void)window->SetOptions(window, DWOP_NONE);
     int cx = (width - 360 - 140) / 2;
@@ -491,10 +477,15 @@ int main(int argc, char **argv) {
 
     while (!g_stop) {
         int dirty = 0;
-        if (drain_buffer(win_events, KEYS_WINDOW, &cx, &cy, &accent, &presses, &dirty) ||
-            drain_buffer(key_events, KEYS_GLOBAL, &cx, &cy, &accent, &presses, &dirty) ||
-            drain_key_devices(&cx, &cy, &accent, &presses, &dirty)) {
+        if (drain_key_devices(&cx, &cy, &accent, &presses, &dirty, &lost)) {
             break;
+        }
+        if (lost && now_ms() - last_scan >= RESCAN_MS) {
+            /* a remote went away (or none was found): pick it up when it is back */
+            last_scan = now_ms();
+            int before = g_dev_count;
+            open_key_devices();
+            if (g_dev_count > before) lost = 0;
         }
         if (cx < 16) cx = 16;
         if (cy < 16) cy = 16;
@@ -511,8 +502,6 @@ int main(int argc, char **argv) {
 
 cleanup:
     close_key_devices();
-    if (key_events) key_events->Release(key_events);
-    if (win_events) win_events->Release(win_events);
     if (surface) surface->Release(surface);
     if (window) {
         window->SetOpacity(window, 0);
