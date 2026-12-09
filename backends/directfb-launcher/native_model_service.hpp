@@ -394,15 +394,19 @@ public:
             {"kilby.sl2.i32.basic.settings.eula.dpp.general",1},
             {"kilby.sl2.i32.basic.settings.eula.dpp.eula",1},
             {"kilby.sl2.i32.parental.lock.switch.mode",0},
-            {"kilby.sl2.hdr.player.state",0},
-            {"kilby.sl2.hdr.recorder.permanent.expand",0},
             {"kilby.sl2.i32.local.network.available",1},
             {"kilby.sl2.i32.hotelmode.hotel.mode",0}
         };
         if(!healthy())return false;
         for(const auto& check:checks){int value=-1;if(!integer(check.key,value)||value!=check.value)return false;}
-        const char* zod="kilby.sl2.vint.tvservice.askRelease";
-        if(type_(root_,zod)!=0){int value=-1;if(!integer(zod,value)||value!=0)return false;}
+        const char* optional_zero[]={
+            "kilby.sl2.hdr.player.state",
+            "kilby.sl2.hdr.recorder.permanent.expand",
+            "kilby.sl2.vint.tvservice.askRelease"
+        };
+        for(const char* key:optional_zero){
+            if(type_(root_,key)!=0){int value=-1;if(!integer(key,value)||value!=0)return false;}
+        }
         return healthy();
     }
     void set_idle_apps(std::function<bool()> query){idle_apps_=std::move(query);}

@@ -172,6 +172,29 @@ class NativeModelServiceTests(unittest.TestCase):
     def test_native_calls_policy_and_local_release_guard(self):
         self.run_native_calls(SOURCE)
 
+    def test_absent_optional_pvr_hdr_policy_keys(self):
+        absent_hdr = (
+            SOURCE
+            .replace(
+                'static int type(void*,const std::string& key){',
+                'static bool hdr_present=false;\n'
+                'static int type(void*,const std::string& key){'
+                'if(!hdr_present&&(key=="kilby.sl2.hdr.player.state"||key=="kilby.sl2.hdr.recorder.permanent.expand"))return 0;',
+            )
+            .replace(
+                'denied=key;assert(!api.policy());assert(!api.launch(1,100));',
+                'if(strcmp(key,"kilby.sl2.hdr.player.state")!=0&&strcmp(key,"kilby.sl2.hdr.recorder.permanent.expand")!=0){'
+                'denied=key;assert(!api.policy());assert(!api.launch(1,100));}',
+            )
+            .replace(
+                'denied.clear();assert(api.snapshot(1));',
+                'hdr_present=true;for(const char* key:{"kilby.sl2.hdr.player.state","kilby.sl2.hdr.recorder.permanent.expand"}){'
+                'denied=key;assert(!api.policy());assert(!api.launch(1,100));}'
+                'hdr_present=false;denied.clear();assert(api.snapshot(1));',
+            )
+        )
+        self.run_native_calls(absent_hdr)
+
     def test_self_return_snapshot_retry_and_gen2_timestamp_guard(self):
         self_return_main = r'''
 int main(){
