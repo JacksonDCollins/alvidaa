@@ -996,6 +996,15 @@ int main(int argc, char** argv) {
             assert(ctx.switches == 3);
             ui.tick(now + 3500, wall + 68500);
             assert(ctx.switches == 4 && ctx.switched == "HDMI1");
+
+            // User key before deferred non-snapshot catalog clears pending bootSwitchPending.
+            now += 5000;
+            assert(ui.catalog(R"({"snapshot":true,"apps":[],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":true}]})"));
+            ui.onStrResume(now);
+            tap(ui, Down, now);
+            assert(ui.catalog(catalog));
+            ui.tick(now + 5000, wall + 78500);
+            assert(ctx.switches == 4);
         }
         close(afd); close(sfd);
     }
