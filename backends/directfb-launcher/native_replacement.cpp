@@ -3,6 +3,7 @@
 #include "native_app_interface.hpp"
 #include "native_hotkeys.hpp"
 #include "native_session_protocol.hpp"
+#include "model_record.hpp"
 extern "C" {
 #include "launcher.h"
 #ifdef ALVIDAA_FMTV
@@ -249,6 +250,25 @@ template<class T> static T load_symbol(const char* name) {
     return reinterpret_cast<T>(p);
 }
 
+static bool parse_airplay_event(const std::string& src,const std::string& payload,
+                                std::string& from_out,std::string& sid_out) {
+    if(src!="AirPlayBridge")return false;
+    std::map<std::string,std::string> fields;
+    if(!alvidaa_model_record::decode(payload,{"type","cmd","sessionid"},fields))return false;
+    if(fields["type"]!="AirPlayMessage"||fields["sessionid"].empty())return false;
+    if(fields["cmd"]=="startAirPlay"){
+        from_out="AirPlayApp";sid_out=fields["sessionid"];return true;
+    }
+    if(fields["cmd"]=="switchInput"){
+        std::map<std::string,std::string> sw;
+        if(!alvidaa_model_record::decode(payload,{"type","cmd","sessionid","to"},sw))return false;
+        if(sw["to"]=="AirPlay"){
+            from_out="SwitchInput";sid_out=sw["sessionid"];return true;
+        }
+    }
+    return false;
+}
+
 enum class KeyPath { DirectFB=0, Apm=1 };
 class TrialApplication final : public AppInterface {
     pthread_mutex_t mutex_;
@@ -257,6 +277,7 @@ class TrialApplication final : public AppInterface {
     bool str_suspended_=false, str_focus_lost_=false;
     std::atomic<bool> str_reacquire_focus_{false};
     std::atomic<bool> str_redraw_{false};
+    std::atomic<bool> str_boot_resume_{false};
     using NotifyStatusFn = int(*)(void*,const std::string&,int);
     void* apm_client_=nullptr;
     NotifyStatusFn notify_status_=nullptr;
@@ -268,6 +289,9 @@ class TrialApplication final : public AppInterface {
     int hotkeys_[16]={};
     unsigned hotkey_head_=0, hotkey_count_=0;
     std::atomic<int> cec_vol_delta_{0};
+    bool airplay_pending_=false;
+    std::string airplay_from_,airplay_sessionid_;
+    uint64_t airplay_at_=0;
     // Every physical key reaches input() twice: the APM callback (immediate)
     // and the polled DirectFB buffer (batched), e.g. D(apm) U(apm) D(dfb) U(dfb).
     // Admit one press per physical key: the first path to report a press owns
@@ -360,7 +384,7 @@ public:
     bool resume_owned() {
         pthread_mutex_lock(&mutex_);
         bool ok=!quit_&&!stopping&&!active_&&clean_;
-        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);head_=0;count_=0;reset_press_paths();}
+        if(ok){paused_=false;focused_=false;str_suspended_=false;str_focus_lost_=false;str_reacquire_focus_.store(false);str_boot_resume_.store(false);head_=0;count_=0;reset_press_paths();}
         pthread_mutex_unlock(&mutex_);return ok;
     }
     void set_apm_status_client(void* client,NotifyStatusFn fn) {
@@ -368,6 +392,7 @@ public:
     }
     bool take_str_reacquire_focus() { return str_reacquire_focus_.exchange(false); }
     bool take_str_redraw() { return str_redraw_.exchange(false); }
+    bool take_str_boot_resume() { return str_boot_resume_.exchange(false); }
     bool alive() { pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;pthread_mutex_unlock(&mutex_);return ok; }
     int stop_graphics(bool terminal=false) {
         pthread_mutex_lock(&mutex_);paused_=true;if(terminal)quit_=true;focused_=false;count_=0;hotkey_count_=0;
@@ -397,6 +422,25 @@ public:
         cec_vol_delta_.store(0);
     }
     int take_cec_vol_delta() { return cec_vol_delta_.exchange(0); }
+    bool peek_airplay(std::string& from,std::string& sid,uint64_t& at) {
+        pthread_mutex_lock(&mutex_);
+        const bool ok=airplay_pending_;
+        if(ok){from=airplay_from_;sid=airplay_sessionid_;at=airplay_at_;}
+        pthread_mutex_unlock(&mutex_);
+        return ok;
+    }
+    bool take_airplay(std::string& from,std::string& sid) {
+        pthread_mutex_lock(&mutex_);
+        const bool ok=airplay_pending_;
+        if(ok){from=airplay_from_;sid=airplay_sessionid_;airplay_pending_=false;}
+        pthread_mutex_unlock(&mutex_);
+        return ok;
+    }
+    void clear_airplay() {
+        pthread_mutex_lock(&mutex_);
+        airplay_pending_=false;airplay_from_.clear();airplay_sessionid_.clear();airplay_at_=0;
+        pthread_mutex_unlock(&mutex_);
+    }
     int onRunning(std::string a,std::string b) override { capture_route("running",a,b);report("running-notification");return alive()?0:-1; }
     int onGetFocus() override {
         pthread_mutex_lock(&mutex_);bool ok=!quit_&&!stopping;
@@ -443,6 +487,7 @@ public:
     }
     int finish_str_resume(APMResumeReason_t reason) {
         pthread_mutex_lock(&mutex_);
+        const bool entered_resume=str_suspended_;
         const bool was_str=str_suspended_||int(reason)==kStrSuspendReason;
         if(was_str){
             str_suspended_=false;
@@ -451,6 +496,7 @@ public:
         const bool ok=!quit_&&!stopping;
         pthread_mutex_unlock(&mutex_);
         if(was_str)str_redraw_.store(true);
+        if(entered_resume)str_boot_resume_.store(true);
         return ok?0:-1;
     }
     int onSTRResume(std::string,APMResumeReason_t reason) override {
@@ -469,6 +515,13 @@ public:
             if(c.find("\"VOL_UP\"")!=std::string::npos)cec_vol_delta_.store(1);
             else if(c.find("\"VOL_DOWN\"")!=std::string::npos)cec_vol_delta_.store(-1);
             else if(c.find("\"MUTE\"")!=std::string::npos)cec_vol_delta_.store(2);
+        }
+        std::string ap_from,ap_sid;
+        if(!navigation_only&&parse_airplay_event(a,c,ap_from,ap_sid)){
+            pthread_mutex_lock(&mutex_);
+            airplay_pending_=true;airplay_from_=ap_from;airplay_sessionid_=ap_sid;airplay_at_=now_ms();
+            pthread_mutex_unlock(&mutex_);
+            report("airplay-event-latched");
         }
         report(event=="register_ok"?"registration-notification":"app-notification");return 0;
     }
@@ -1294,6 +1347,11 @@ static int source_osd_poll(void* context) {
         if(!application->accept_launcher_focus(focus))return -1;
     }
     const bool wake_redraw=application&&application->take_str_redraw();
+    if(application&&application->take_str_boot_resume()&&native_ui&&!navigation_only&&!plex_trial&&!settings_trial&&!source_trial&&!journey_trial){
+        if(!source_osd_hold()&&session&&session->state()==NativeSession::Drawing&&application->focused()&&!application->cancelled()){
+            alvidaa_ui_str_resume(native_ui);
+        }
+    }
     const int changed=source_osd_launcher.poll(context);
     if(changed<0||changed>1)return changed;
     if(!source_osd_hold())return (wake_redraw||source_osd.shown)?(session&&session->state()==NativeSession::Drawing?1:0):changed; // Home or STR wake: redraw the launcher.
@@ -1419,6 +1477,7 @@ static bool native_app_refused=false;
 static void native_app_refusal() {
     if(!native_app_refused||!session)return;
     native_app_refused=false;
+    if(model_service)model_service->clear_airplay_launch();
 #ifdef ALVIDAA_NATIVE_UI
     // The finite app trial still treats a refusal as its failure.
     if(native_ui&&!plex_trial&&!journey_trial&&session->state()==NativeSession::Drawing){alvidaa_ui_app_refused(native_ui);return;}
@@ -1475,6 +1534,43 @@ static void native_dispatch_hotkeys() {
         alvidaa_ui_notify(native_ui,cec_vol>1?"Mute":cec_vol>0?"Volume +":"Volume -");
     }
 }
+static void native_dispatch_airplay(uint64_t now) {
+    if(stopping||!session||!model_service||navigation_only||plex_trial||settings_trial||source_trial||journey_trial)return;
+    std::string from,sid;uint64_t at=0;
+    if(!application||!application->peek_airplay(from,sid,at))return;
+    if(now>=at&&now-at>15000){application->clear_airplay();return;}
+    if(session->state()==NativeSession::Native&&native_browser::is_airplay_route(session->selection())){
+        application->clear_airplay();return;
+    }
+    if(source_home_armed.load()&&source_supervisor&&source_supervisor->active()&&session->state()==NativeSession::Native){
+        source_home("airplay-request");return;
+    }
+    static std::string airplay_switch_sid;
+    if(app_hotkey_armed.load()&&session->state()==NativeSession::Native){
+        if(airplay_switch_sid!=sid){
+            airplay_switch_sid=sid;
+            capture_route("app-switch",std::to_string(app_hotkey_generation.load()),"AirPlayBridge");
+        }
+        return;
+    }
+    if(session->state()==NativeSession::Drawing&&!source_osd.shown&&application->active()&&application->focused()&&!application->cancelled()){
+        if(native_ui&&(!native_settings_ownership()||!alvidaa_ui_suspend(native_ui)))return;
+        if(!application->take_airplay(from,sid)){
+            if(native_ui)alvidaa_ui_resume(native_ui);
+            return;
+        }
+        if(model_service->set_airplay_launch(from,sid)){
+            if(dprintf(3,"{\"stage\":\"airplay-launch-select\",\"generation\":%u,\"from\":\"%s\"}\n",session->generation(),from.c_str())<0)stopping=1;
+            session->select("AirPlayBridge",now);
+            if(session->state()!=NativeSession::Preparing){
+                model_service->clear_airplay_launch();
+                if(native_ui)alvidaa_ui_resume(native_ui);
+            }
+        }else if(native_ui){
+            alvidaa_ui_resume(native_ui);
+        }
+    }
+}
 #endif
 static int wait_ms(unsigned ms) {
     char beats[64];ssize_t count=read(4,beats,sizeof(beats));
@@ -1522,7 +1618,10 @@ static int wait_ms(unsigned ms) {
         if(event.clazz==DFEC_INPUT&&(event.input.type==DIET_KEYPRESS||event.input.type==DIET_KEYRELEASE))application->input(&event.input);
     }
 #ifdef ALVIDAA_NATIVE_UI
-    if(!stopping)native_dispatch_hotkeys();
+    if(!stopping){
+        native_dispatch_hotkeys();
+        native_dispatch_airplay(now_ms());
+    }
 #endif
     timespec t={time_t(ms/1000),long(ms%1000)*1000000};
     while(nanosleep(&t,&t)&&errno==EINTR){if(stopping)return 0;}return 0;
@@ -1756,7 +1855,7 @@ int main(int argc,char** argv) {
         // Source routes exist only with the installed source supervisor.
         if(source_supervisor&&!native_source::source_id(route).empty())return true;
 #endif
-        return is_native_app_route(route)||browser_profiles.allows(route)||native_browser::launch_app_id(route);
+        return is_native_app_route(route)||native_browser::is_airplay_route(route)||browser_profiles.allows(route)||native_browser::launch_app_id(route);
     });
     std::unique_ptr<NativeModelService> service_owner;
     if(firmware_mode){

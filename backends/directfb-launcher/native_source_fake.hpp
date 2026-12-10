@@ -23,4 +23,5 @@ void fake_release_getter();
 void fake_forbid_reads(bool);
 int fake_reads();
 void fake_invoke_mode(int);
+void fake_hdr_policy(bool present,int value);
 }

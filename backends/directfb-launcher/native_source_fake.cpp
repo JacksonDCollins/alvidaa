@@ -18,13 +18,15 @@ struct Root {bool alive=true;};
 std::ptrdiff_t table[]={0,0,0},badTable[]={1,0,0};
 struct Access {const std::ptrdiff_t* vtable=table+2;Root* root;std::string key;lomodelapi::Observer* observer;};
 std::vector<lomodelapi::Observer*> observers;
-int connects=0,failAt=0,failMode=0,readEvent=0,invokeMode=0;
+int connects=0,failAt=0,failMode=0,readEvent=0,invokeMode=0,hdrValue=0;
+bool hdrPresent=true;
 std::atomic<int> reads{0};std::atomic<bool> forbidReads{false};
 void (*lastGetterHook)()=nullptr;void (*invokeHook)()=nullptr;
 void reading(){assert(!forbidReads.load());++reads;}
 std::mutex waitMutex;std::condition_variable waitCV;bool blockInvoke=false,entered=false,blockGetter=false,getterEntered=false;
 int objectType(const std::string& key){
     if(key=="kilby.sl2.vint.tvservice.askRelease")return 0;
+    if(!hdrPresent&&(key=="kilby.sl2.hdr.player.state"||key=="kilby.sl2.hdr.recorder.permanent.expand"))return 0;
     if(key.find("action.")!=std::string::npos)return 5;
     if(key.find("vstr.")!=std::string::npos)return 4;
     if(key.find("str.")!=std::string::npos)return 2;
@@ -52,6 +54,7 @@ extern "C" void fake_read_event(int kind){readEvent=kind;}
 extern "C" void fake_last_getter_hook(void (*hook)()){lastGetterHook=hook;}
 extern "C" void fake_invoke_hook(void (*hook)()){invokeHook=hook;}
 extern "C" void fake_invoke_mode(int mode){invokeMode=mode;}
+extern "C" void fake_hdr_policy(bool present,int value){hdrPresent=present;hdrValue=value;}
 extern "C" void fake_forbid_reads(bool value){forbidReads=value;}
 extern "C" int fake_reads(){return reads;}
 extern "C" void fake_block_getter(){std::lock_guard<std::mutex> lock(waitMutex);blockGetter=true;getterEntered=false;}
@@ -94,7 +97,11 @@ extern "C" void get_string(void* p,std::string& out){
     if(readEvent&&a->observer){int kind=readEvent;readEvent=0;emit(a->observer,kind==1?0:1);}
 }
 extern "C" int get_integer(void*) asm("_ZN10lomodelrpc24AccessNumericIntegerImpl8getValueEv");
-extern "C" int get_integer(void* p){Call call;reading();auto* a=static_cast<Access*>(p);assert(a->root->alive);return a->key.find("eula.dpp.")!=std::string::npos?1:0;}
+extern "C" int get_integer(void* p){
+    Call call;reading();auto* a=static_cast<Access*>(p);assert(a->root->alive);
+    if(a->key=="kilby.sl2.hdr.player.state"||a->key=="kilby.sl2.hdr.recorder.permanent.expand")return hdrValue;
+    return a->key.find("eula.dpp.")!=std::string::npos?1:0;
+}
 extern "C" void get_size(void*,int&) asm("_ZN10lomodelrpc22AccessVectorStringImpl7getSizeERi");
 extern "C" void get_size(void* p,int& size){Call call;reading();assert(static_cast<Access*>(p)->root->alive);size=8;}
 extern "C" void get_vector(void*,std::vector<std::string>&) asm("_ZN10lomodelrpc22AccessVectorStringImpl9getVectorERSt6vectorINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESaIS7_EE");

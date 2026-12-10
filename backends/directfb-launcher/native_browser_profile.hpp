@@ -220,4 +220,25 @@ inline bool pair(const std::string& json,const std::string& key1,const std::stri
     std::map<std::string,std::string> fields;
     return alvidaa_model_record::decode(json,{key1,key2},fields)&&fields[key1]==value1&&fields[key2]==value2;
 }
+inline bool is_airplay_route(const std::string& id) { return id=="AirPlayBridge"; }
+inline bool valid_airplay_from(const std::string& from) {
+    return from=="AirPlayApp"||from=="SwitchInput"||from=="TVInput"||from=="Setting"||from=="HomeKitSetting";
+}
+inline bool valid_airplay_session_id(const std::string& sid) {
+    return !sid.empty()&&alvidaa_model_record::simple_value(sid);
+}
+// Stock system-ui/apps/air-play/js/app.js (R/O) + sdk.js::sendCMD payload for
+// launching AirPlayApp via AirPlayBridge on MTK9602/VIDAA when AirPlay starts.
+inline std::string airplay_launch_payload(const std::string& from,const std::string& sessionid,
+                                          uint64_t starttime,int& reason_out) {
+    if(!valid_airplay_from(from))return {};
+    if((from=="AirPlayApp"||from=="SwitchInput")&&!valid_airplay_session_id(sessionid))return {};
+    if(!sessionid.empty()&&!valid_airplay_session_id(sessionid))return {};
+    reason_out=(from=="AirPlayApp"||from=="Setting"||from=="HomeKitSetting")?4:16;
+    const std::string param="{\"type\":\"AirPlayMessage\",\"source\":\"launcher\",\"cmd\":\"start\",\"from\":"+
+        quote(from)+",\"sessionid\":"+quote(sessionid)+"}";
+    return "{\"id\":\"AirPlayBridge\",\"name\":\"AirPlayBridge\",\"pid\":\"\",\"appType\":\"nativeType\",\"type\":null,\"param\":"+
+        quote(param)+",\"reason\":"+std::to_string(reason_out)+",\"multiviewMsg\":{},\"reloadTV\":\"1\",\"starttime\":"+
+        std::to_string(starttime)+"}";
+}
 }

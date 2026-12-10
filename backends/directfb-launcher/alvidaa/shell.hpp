@@ -65,6 +65,8 @@ public:
     // or any caller releases graphics/resources; adapter context stays alive until then.
     bool suspend();
     void resume(uint64_t monotonicMs,int64_t wallMs);
+    // STR standby wake: re-arms boot input / auto-switch without firing on ordinary Home.
+    void onStrResume(uint64_t monotonicMs);
     // After resume(): the integration refused an app admission before any release or request.
     void appLaunchRefused();
     // Physical-input "No signal" overlay mode (burn-in-safe drifting card over dark background).

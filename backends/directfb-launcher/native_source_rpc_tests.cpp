@@ -238,6 +238,20 @@ static void transaction_serialization(){
     fake_forbid_reads(false);fake_release_invoke();
     assert(transaction.get().status==SubmitResult::Submitted);assert(competing.get());assert(fake_overlaps()==0);
 }
+static void optional_hdr_policy(){
+    NativeModelService owner(nullptr);Rpc rpc(owner,resources);
+    fake_hdr_policy(false,1);
+    native_source::Snapshot snapshot;
+    assert(rpc.read(1,10,snapshot)&&snapshot.player==0&&snapshot.permanent_shift==0);
+    native_source::Model model(rpc);
+    assert(model.prepare(1,"source:HDMI1",11));
+    fake_hdr_policy(true,1);
+    assert(rpc.read(1,12,snapshot)&&snapshot.player==1&&snapshot.permanent_shift==1);
+    native_source::Model rejected(rpc);
+    assert(!rejected.prepare(1,"source:HDMI1",13));
+    fake_hdr_policy(true,0);
+    assert(rpc.read(1,14,snapshot)&&snapshot.player==0&&snapshot.permanent_shift==0);
+}
 int main(int argc,char** argv){
     assert(argc==3);fakeLibrary=argv[1];const std::string test=argv[2];
     if(test=="adapter-first")borrowed_lifetime(false);
@@ -257,6 +271,7 @@ int main(int argc,char** argv){
     else if(test=="reentrancy")reentrancy();
     else if(test=="transaction-serialization")transaction_serialization();
     else if(test=="model-transport-transaction")model_transport_transaction();
+    else if(test=="optional-hdr-policy")optional_hdr_policy();
     else assert(false);
     std::cout<<"native_source_rpc: "<<test<<" passed (host fake DSO only)\n";
 }

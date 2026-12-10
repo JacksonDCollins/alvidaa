@@ -210,7 +210,7 @@ int main(){
   assert(app.accept_launcher_focus(0));assert(app.begin());
   // Non-STR reason (1) does not send FINISH_SUSPEND or cancel graphics.
   assert(app.onSTRSuspend("launcher",hs::appmanager::APMSuspendReason_t(1))==0);
-  assert(cap.calls==0&&!app.cancelled()&&app.focused());
+  assert(cap.calls==0&&!app.cancelled()&&app.focused()&&!app.take_str_boot_resume());
   // Deep STR (reason 2): suspending -> lost focus -> suspend -> resume -> resuming.
   assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
   assert(!app.cancelled()&&app.focused());
@@ -221,8 +221,10 @@ int main(){
   assert(app.onSTRResume("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
   assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(!app.take_str_reacquire_focus()&&app.take_str_redraw()&&!app.take_str_redraw());
+  assert(!app.take_str_boot_resume());
   assert(!app.cancelled()&&app.focused());
   // Short standby (IdleState -> WorkingState): onSTRSuspending -> onSTRResuming without onSTRResume.
   assert(app.onSTRSuspending("launcher",hs::appmanager::APMSuspendReason_t(2))==0);
@@ -230,6 +232,7 @@ int main(){
   assert(app.onSTRResuming("launcher",hs::appmanager::APMResumeReason_t(2))==0);
   assert(app.take_str_reacquire_focus()&&!app.take_str_reacquire_focus());
   assert(app.take_str_redraw()&&!app.take_str_redraw());
+  assert(app.take_str_boot_resume()&&!app.take_str_boot_resume());
   // Immediately after short standby wake, ordinary onLostFocus must tear down graphics again.
   auto lost_worker=[](void* p)->void*{auto* r=static_cast<Release*>(p);r->result=r->app->onLostFocus();r->done=true;return nullptr;};
   Release lost;lost.app=&app;pthread_t thread;assert(!pthread_create(&thread,nullptr,lost_worker,&lost));
@@ -241,6 +244,33 @@ int main(){
   Release release;release.app=&app;assert(!pthread_create(&thread,nullptr,release_worker,&release));
   while(!app.cancelled())usleep(1000);
   app.released();assert(!pthread_join(thread,nullptr));assert(release.result==0);
+ }
+ {
+  // Incoming AirPlayBridge APM event latches sessionid cleanly and consumes once.
+  TrialApplication app;
+  std::string from,sid;uint64_t at=0;
+  assert(!app.peek_airplay(from,sid,at));
+  // Unrelated / malformed AirPlay events are ignored.
+  assert(app.notifyAppEventMessage("other","launcher","{\"type\":\"AirPlayMessage\",\"cmd\":\"startAirPlay\",\"sessionid\":\"BRIDGE-1\"}")==0);
+  assert(!app.peek_airplay(from,sid,at));
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayKeyStatus\",\"status\":\"OK\"}")==0);
+  assert(!app.peek_airplay(from,sid,at));
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayMessage\",\"cmd\":\"switchInput\",\"to\":\"HDMI1\",\"sessionid\":\"BRIDGE-2\"}")==0);
+  assert(!app.peek_airplay(from,sid,at));
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayMessage\",\"cmd\":\"startAirPlay\",\"sessionid\":\"\"}")==0);
+  assert(!app.peek_airplay(from,sid,at));
+  // Valid startAirPlay latches with AirPlayApp.
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayMessage\",\"source\":\"AirPlayBridge\",\"cmd\":\"startAirPlay\",\"sessionid\":\"BRIDGE-123.4\"}")==0);
+  assert(app.peek_airplay(from,sid,at)&&from=="AirPlayApp"&&sid=="BRIDGE-123.4");
+  assert(app.take_airplay(from,sid)&&from=="AirPlayApp"&&sid=="BRIDGE-123.4");
+  assert(!app.peek_airplay(from,sid,at)&&!app.take_airplay(from,sid));
+  // Valid switchInput to AirPlay latches with SwitchInput and navigation_only ignores it.
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayMessage\",\"cmd\":\"switchInput\",\"to\":\"AirPlay\",\"sessionid\":\"BRIDGE-567\"}")==0);
+  assert(app.take_airplay(from,sid)&&from=="SwitchInput"&&sid=="BRIDGE-567");
+  navigation_only=true;
+  assert(app.notifyAppEventMessage("AirPlayBridge","launcher","{\"type\":\"AirPlayMessage\",\"cmd\":\"startAirPlay\",\"sessionid\":\"BRIDGE-999\"}")==0);
+  assert(!app.peek_airplay(from,sid,at));
+  navigation_only=false;
  }
  stopping=0;{TrialApplication app;stop_signal(SIGTERM);assert(app.cancelled());assert(!app.begin());}stopping=0;
 }

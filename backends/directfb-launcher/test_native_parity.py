@@ -659,8 +659,19 @@ int main(int argc, char** argv) {
         tap(ui, Select, now);
         assert(ui.status().find("\"page\":2") != std::string::npos);
 
-        // Focused app 0 = Netflix (0xb20710): verify Apps ambient gradient tint matches Netflix RGB.
+        // Focused app 0 = Netflix (0xb20710): verify Apps ambient gradient tint matches Netflix RGB,
+        // focused-app header subtitle, and vertical scrollbar indicator on overflow.
         assert(ui.render());
+        assert(has_text_substr("Netflix  ·  1 of 35"));
+        auto has_apps_scrollbar = [&]() -> bool {
+            bool track = false, thumb = false;
+            for (const auto& r : g_rects) {
+                if (r.x == 1828 && r.w == 4 && r.y == 208 && r.h == 744) track = true;
+                if (r.x == 1828 && r.w == 4 && r.y >= 208 && r.h >= 36 && r.h < 744) thumb = true;
+            }
+            return track && thumb;
+        };
+        assert(has_apps_scrollbar());
         auto find_ambient_rgb = [&]() -> uint32_t {
             for (const auto& g : g_grads) {
                 if (g.x == 64 && g.y == 64 && g.w == 1792 && g.h == 420 && g.bottom == 0x00000000) {
@@ -910,6 +921,397 @@ int main(int argc, char** argv) {
         assert(ui.restoreView(sfd));
         assert(ui.status().find("\"page\":3") != std::string::npos);
 
+        close(afd); close(sfd);
+    }
+
+    // 8. STR standby resume boot-input re-trigger vs ordinary Home/resume.
+    {
+        const std::string sdir = state_root + "/str-resume";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_boot_input":"HDMI2"})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        struct Ctx { std::string switched; int switches = 0; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.action = [](void* p, Action what, const std::string& id, bool) {
+            if (what == Input) { auto* c = static_cast<Ctx*>(p); c->switched = id; ++c->switches; return true; }
+            return false;
+        };
+        const char* catalog = R"({"apps":[],"inputs":[
+            {"id":"HDMI1","name":"HDMI 1","connected":true},
+            {"id":"HDMI2","name":"HDMI 2","connected":false}
+        ]})";
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        {
+            Shell ui(afd, sfd, hooks);
+            ui.resume(now, wall);
+            assert(ui.catalog(catalog));
+            // Initial boot arms 3000ms boot-input switch.
+            ui.tick(now + 3000, wall + 3000);
+            assert(ctx.switches == 1 && ctx.switched == "HDMI2");
+
+            // Ordinary Home press and normal Shell::resume must NOT re-arm boot input.
+            now += 4000;
+            tap(ui, Left, now); // move focus away from HDMI2 to HDMI1
+            tap(ui, Home, now);
+            ui.tick(now + 5000, wall + 9000);
+            assert(ctx.switches == 1);
+            assert(ui.suspend());
+            now += 6000;
+            ui.resume(now, wall + 15000);
+            ui.tick(now + 5000, wall + 20000);
+            assert(ctx.switches == 1);
+
+            // STR standby resume DOES re-arm alvidaa_boot_input cleanly.
+            now += 6000;
+            ui.onStrResume(now);
+            ui.tick(now + 2999, wall + 28999);
+            assert(ctx.switches == 1);
+            ui.tick(now + 3000, wall + 29000);
+            assert(ctx.switches == 2 && ctx.switched == "HDMI2");
+        }
+
+        // Also test alvidaa_auto_switch (no boot_input) re-arm on STR resume (3500ms).
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_auto_switch":true})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        {
+            Shell ui(afd, sfd, hooks);
+            now = 50000;
+            ui.resume(now, wall + 50000);
+            assert(ui.catalog(catalog));
+            ui.tick(now + 3500, wall + 53500);
+            assert(ctx.switches == 3 && ctx.switched == "HDMI1");
+
+            // Home does not re-arm; onStrResume waits for fresh post-wake catalog for alvidaa_auto_switch.
+            now += 4000;
+            tap(ui, Home, now);
+            ui.tick(now + 4000, wall + 60000);
+            assert(ctx.switches == 3);
+            now += 5000;
+            ui.onStrResume(now);
+            ui.tick(now + 4000, wall + 69000);
+            assert(ctx.switches == 3);
+            const char* wake_catalog = R"({"apps":[],"inputs":[
+                {"id":"HDMI1","name":"HDMI 1","connected":false},
+                {"id":"HDMI2","name":"HDMI 2","connected":true}
+            ]})";
+            assert(ui.catalog(wake_catalog));
+            ui.tick(now + 4000 + 3499, wall + 72499);
+            assert(ctx.switches == 3);
+            ui.tick(now + 4000 + 3500, wall + 72500);
+            assert(ctx.switches == 4 && ctx.switched == "HDMI2");
+
+            // User key before deferred non-snapshot catalog clears pending bootSwitchPending.
+            now += 5000;
+            assert(ui.catalog(R"({"snapshot":true,"apps":[],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":true}]})"));
+            ui.onStrResume(now);
+            tap(ui, Down, now);
+            assert(ui.catalog(catalog));
+            ui.tick(now + 5000, wall + 78500);
+            assert(ctx.switches == 4);
+        }
+        // On the TV the input list comes from the once-a-second native poll, which is byte-identical
+        // across a wake when no device changed. The deferred auto-switch must still arm from it.
+        {
+            Shell ui(afd, sfd, hooks);
+            const char* native_inputs = R"([{"id":"HDMI1","name":"HDMI 1","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":false}])";
+            now = 100000;
+            ui.resume(now, wall + 100000);
+            assert(ui.catalog(R"({"apps":[],"inputs":[]})"));
+            assert(ui.deviceInputs(native_inputs));
+            ui.tick(now + 3500, wall + 103500);
+            assert(ctx.switches == 5 && ctx.switched == "HDMI1");
+            now += 4000;
+            tap(ui, Home, now);
+            now += 5000;
+            ui.onStrResume(now);
+            assert(ui.deviceInputs(native_inputs));
+            ui.tick(now + 3499, wall + 112499);
+            assert(ctx.switches == 5);
+            ui.tick(now + 3500, wall + 112500);
+            assert(ctx.switches == 6 && ctx.switched == "HDMI1");
+        }
+        close(afd); close(sfd);
+    }
+
+    // 9. Smarter CEC / custom input label resolution + case-insensitive sourceId + isMeaningful().
+    {
+        const std::string sdir = state_root + "/input-labels";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_custom_names":{"hdmi1":"Cinema Deck"}})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        struct Ctx { std::string spoken; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& text) { static_cast<Ctx*>(p)->spoken = text; };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+        const char* catalog = R"({"apps":[],"inputs":[
+            {"id":"HDMI1","name":"HDMI 1","deviceName":"Shield","connected":true},
+            {"id":"HDMI2","name":"HDMI 2","rename":"HDMI2","deviceName":"PlayStation 5","connected":true},
+            {"id":"HDMI3","name":"HDMI 3","displayname2":"LA0042","displayName":"Apple TV 4K","connected":false},
+            {"id":"HDMI4","name":"HDMI 4","displayname2":"LA1234","connected":false},
+            {"id":"AV1","name":"AV","rename":"Retro Box","deviceName":"HDMI","displayname":"Composite","connected":false},
+            {"id":"USB1","name":"USB 1","displayname":"Media Drive","connected":false}
+        ]})";
+        assert(ui.catalog(catalog));
+        assert(ui.render());
+        // HDMI1 uses case-insensitive custom name ("hdmi1" -> "Cinema Deck") + hero port tag "HDMI 1".
+        assert(has_text("Cinema Deck"));
+        assert(has_text_substr("connected  ·  HDMI 1  ·  OK to switch"));
+
+        // HDMI2: generic port echo rename "HDMI2" is skipped in favor of CEC deviceName "PlayStation 5".
+        tap(ui, Right, now);
+        assert(ctx.spoken == "PlayStation 5");
+        // HDMI3: raw LA0042 in displayname2 is skipped in favor of displayName "Apple TV 4K".
+        tap(ui, Right, now);
+        assert(ctx.spoken == "Apple TV 4K");
+        // HDMI4: raw LA1234 in displayname2 falls back to port name "HDMI 4", not "LA1234".
+        tap(ui, Right, now);
+        assert(ctx.spoken == "HDMI 4");
+        // AV1: meaningful rename "Retro Box" beats deviceName & displayname.
+        tap(ui, Right, now);
+        assert(ctx.spoken == "Retro Box");
+        // USB1: lowercase displayname "Media Drive" is parsed and displayed.
+        tap(ui, Right, now);
+        assert(ctx.spoken == "Media Drive");
+
+        // Reset custom name for HDMI1 clears case-insensitive key "hdmi1".
+        tap(ui, Down, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Select, now); // SettingsRoot
+        tap(ui, Down, now); tap(ui, Down, now); tap(ui, Select, now); // SettingsInputs
+        assert(ctx.spoken == "Cinema Deck Custom");
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Reset name ");
+        tap(ui, Select, now);
+        assert(read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>().empty());
+        tap(ui, Up, now);
+        assert(ctx.spoken == "Shield Shown");
+
+        close(afd); close(sfd);
+    }
+
+    // 9b. Alias-keyed custom input names (deviceName/portName) show Custom + resolved vendor Reset hint and clear cleanly.
+    {
+        const std::string sdir = state_root + "/input-alias-names";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_custom_names":{"PlayStation 5":"Console One","hdmi 1":"Streamer"}})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        struct Ctx { std::string spoken; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.announce = [](void* p, const std::string& text) { static_cast<Ctx*>(p)->spoken = text; };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+        const char* catalog = R"({"apps":[],"inputs":[
+            {"id":"HDMI1","name":"HDMI 1","deviceName":"Shield","connected":true},
+            {"id":"HDMI2","name":"HDMI 2","rename":"HDMI2","deviceName":"PlayStation 5","connected":true}
+        ]})";
+        assert(ui.catalog(catalog));
+        tap(ui, Down, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Select, now); // SettingsRoot
+        tap(ui, Down, now); tap(ui, Down, now); tap(ui, Select, now); // SettingsInputs
+        // HDMI1 matched via portName alias "hdmi 1" -> Custom badge, and Reset hint is resolved vendor name "Shield".
+        assert(ctx.spoken == "Streamer Custom");
+        assert(ui.render());
+        assert(has_text("Shield"));
+        assert(ctx.spoken == "Streamer Custom");
+        // Reset HDMI1 -> clears alias key "hdmi 1".
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Reset name ");
+        tap(ui, Select, now);
+        {
+            const picojson::object names = read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>();
+            assert(names.find("hdmi 1") == names.end());
+            assert(names.at("PlayStation 5").get<std::string>() == "Console One");
+        }
+        // Wait: after removing HDMI1's Reset row, index 1 lands directly on HDMI2 ("Console One").
+        tap(ui, Up, now); // index 0: HDMI1 now "Shield Shown"
+        assert(ctx.spoken == "Shield Shown");
+        // Navigate to HDMI2 ("Console One" Custom, Reset hint is "PlayStation 5"), open OSK, type 'A', Save -> canonical "HDMI2" replaces alias "PlayStation 5".
+        tap(ui, Down, now);
+        assert(ctx.spoken == "Console One Custom");
+        assert(ui.render());
+        assert(has_text("PlayStation 5"));
+        tap(ui, Select, now); // Keyboard (kb=0 = 'A')
+        tap(ui, Select, now); // append 'A' -> "Console OneA"
+        for (int i = 0; i < 6; ++i) tap(ui, Down, now); // row 6: kb=36
+        for (int i = 0; i < 3; ++i) tap(ui, Right, now); // Done: kb=39
+        tap(ui, Select, now);
+        {
+            const picojson::object names = read_prefs(sdir).get("alvidaa_custom_names").get<picojson::object>();
+            assert(names.find("PlayStation 5") == names.end());
+            assert(names.at("HDMI2").get<std::string>() == "Console OneA");
+        }
+
+        close(afd); close(sfd);
+    }
+
+    // 10. Idle-screen wake hygiene: cosmetic catalog updates do not wake or delay idle; live-source set change does.
+    {
+        const std::string sdir = state_root + "/idle-hygiene";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_idle_minutes":1})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        Shell ui(afd, sfd);
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+        assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"}],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":false}]})"));
+
+        // 30s later: cosmetic catalog change (same live set {"HDMI1"}) must NOT delay idle.
+        now += 30000;
+        assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"},{"id":"yt","name":"YouTube"}],"inputs":[{"id":"HDMI1","name":"HDMI 1","deviceName":"PS5","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":false}]})"));
+        now += 30000;
+        assert(ui.tick(now, wall + 60000));
+        assert(ui.status().find("\"idle\":true") != std::string::npos);
+
+        // While idle, another cosmetic catalog update must NOT wake idle screen.
+        now += 5000;
+        assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"}],"inputs":[{"id":"HDMI1","name":"HDMI 1","deviceName":"PlayStation 5","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":false}]})"));
+        assert(ui.status().find("\"idle\":true") != std::string::npos);
+
+        // Live-source set change (HDMI2 becomes connected) DOES wake idle screen.
+        now += 5000;
+        assert(ui.catalog(R"({"apps":[{"id":"42","name":"Plex"}],"inputs":[{"id":"HDMI1","name":"HDMI 1","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":true}]})"));
+        assert(ui.status().find("\"idle\":false") != std::string::npos);
+
+        close(afd); close(sfd);
+    }
+
+    // 11. First-frame favorite placeholders + View-2 horizontal paging + View-1/View-2 hero cues + non-overflowing Apps (no scrollbar).
+    {
+        const std::string sdir = state_root + "/shortcuts-ux";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_favorites":["a1","a2"]})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        struct Ctx { int launches = 0; std::string last; } ctx;
+        Hooks hooks;
+        hooks.context = &ctx;
+        hooks.action = [](void* p, Action what, const std::string& id, bool) {
+            if (what == Launch) { auto* c = static_cast<Ctx*>(p); ++c->launches; c->last = id; return true; }
+            return false;
+        };
+        Shell ui(afd, sfd, hooks);
+        uint64_t now = 1000;
+        const int64_t wall = 1796216700000LL;
+        ui.resume(now, wall);
+
+        // Before catalog arrives (!payload), Shortcuts shows 2 placeholder slots so TV settings & Home settings don't shift.
+        tap(ui, Down, now);
+        now += 350; ui.tick(now, wall + 350);
+        assert(ui.render());
+        auto text_x = [&](const std::string& needle) -> int {
+            for (const auto& t : g_texts) if (t.text == needle) return t.x;
+            return -1;
+        };
+        const int tv_x_before = text_x("TV settings");
+        const int home_x_before = text_x("Home settings");
+        assert(tv_x_before == 112 + 3 * 284 + 8);
+        assert(home_x_before == 112 + 4 * 284 + 8);
+
+        // Placeholder slot is non-launchable while !payload.
+        tap(ui, Right, now);
+        tap(ui, Select, now);
+        assert(ctx.launches == 0);
+
+        // Once catalog arrives, TV settings & Home settings stay at the exact same x coordinates and favorites launch.
+        assert(ui.catalog(R"({"apps":[
+            {"id":"a1","name":"Netflix","launchable":true},
+            {"id":"a2","name":"YouTube","launchable":true},
+            {"id":"a3","name":"Stan","launchable":true},
+            {"id":"a4","name":"Kayo","launchable":true},
+            {"id":"a5","name":"Plex","launchable":true}
+        ],"inputs":[
+            {"id":"HDMI2","name":"HDMI 2","deviceName":"PlayStation 5","connected":true},
+            {"id":"TV1","name":"Antenna TV","connected":true}
+        ]})"));
+        assert(ui.render());
+        assert(text_x("TV settings") == tv_x_before);
+        assert(text_x("Home settings") == home_x_before);
+        assert(has_text_substr("Pinned favorite  ·  OK to open"));
+        tap(ui, Select, now);
+        assert(ctx.launches == 1 && ctx.last == "a1");
+
+        // View 1 hero okCue + port tag, and "OK to watch" on Antenna TV.
+        tap(ui, Home, now);
+        now += 350; ui.tick(now, wall + 700);
+        assert(ui.render());
+        assert(has_text_substr("connected  ·  HDMI 2  ·  OK to switch"));
+        tap(ui, Right, now);
+        assert(ui.render());
+        assert(has_text_substr("connected  ·  OK to watch"));
+
+        // Non-overflowing Apps grid (5 apps) shows header subtitle and NO vertical scrollbar.
+        tap(ui, Down, now);
+        tap(ui, Left, now);
+        tap(ui, Select, now);
+        assert(ui.render());
+        assert(has_text_substr("1 of 5"));
+        for (const auto& r : g_rects) assert(!(r.x == 1828 && r.w == 4 && r.y == 208 && r.h == 744));
+
+        // Pin 3 more apps (total 5 favorites -> 8 shortcut tiles) and verify View-2 horizontal paging keeps 264x180 tiles.
+        tap(ui, Back, now);
+        tap(ui, Right, now); tap(ui, Right, now); tap(ui, Right, now); tap(ui, Right, now);
+        tap(ui, Select, now); // SettingsRoot
+        tap(ui, Down, now); tap(ui, Select, now); // SettingsApps
+        tap(ui, Down, now); tap(ui, Down, now); tap(ui, Right, now); // a3
+        tap(ui, Down, now); tap(ui, Right, now); // a4
+        tap(ui, Down, now); tap(ui, Right, now); // a5
+        assert(read_prefs(sdir).get("alvidaa_favorites").get<picojson::array>().size() == 5);
+
+        tap(ui, Back, now); tap(ui, Back, now); // Shortcuts
+        for (int i = 0; i < 6; ++i) tap(ui, Left, now); // Ensure shortcut == 0 (page 1)
+        now += 350; ui.tick(now, wall + 700);
+        assert(ui.render());
+        assert(has_text("›") && !has_text("‹"));
+        assert(has_text_substr("1–6 of 8"));
+        // Tile gradients all have w == 264 and h == 180 (not shrunk!).
+        int tile264 = 0;
+        for (const auto& g : g_grads) if (g.w == 264 && g.h == 180) ++tile264;
+        assert(tile264 == 6);
+
+        // Move right 6 times to TV settings (index 6) -> flips to page 2 with ‹ arrow and 264x180 tiles.
+        for (int i = 0; i < 6; ++i) tap(ui, Right, now);
+        assert(ui.render());
+        assert(has_text("‹") && !has_text("›"));
+        assert(has_text_substr("7–8 of 8"));
+        assert(has_text("TV settings"));
+        assert(has_text_substr("Picture, audio & system  ·  OK to open"));
+        tile264 = 0;
+        for (const auto& g : g_grads) if (g.w == 264 && g.h == 180) ++tile264;
+        assert(tile264 == 2);
+
+        close(afd); close(sfd);
+    }
+
+    // 12. View 1 hero BOOT pill when boot input is focused.
+    {
+        const std::string sdir = state_root + "/hero-boot";
+        assert(mkdir(sdir.c_str(), 0700) == 0);
+        std::ofstream(sdir + "/alvidaa-prefs.json") << R"({"alvidaa_boot_input":"HDMI2"})";
+        assert(chmod((sdir + "/alvidaa-prefs.json").c_str(), 0600) == 0);
+        int afd = open(assets_dir.c_str(), O_RDONLY | O_DIRECTORY);
+        int sfd = open(sdir.c_str(), O_RDONLY | O_DIRECTORY);
+        Shell ui(afd, sfd);
+        ui.resume(1000, 1796216700000LL);
+        assert(ui.catalog(R"({"apps":[],"inputs":[{"id":"HDMI2","name":"HDMI 2","deviceName":"PlayStation 5","connected":true}]})"));
+        assert(ui.render());
+        assert(has_text("BOOT"));
+        assert(has_text_substr("connected  ·  HDMI 2  ·  OK to switch"));
         close(afd); close(sfd);
     }
 

@@ -859,8 +859,11 @@ static void run_counts_tests(const char *assets_path, const char *state_path, co
     /* Cold first draw uploads the static IBO once in init_gl() plus the frame VBO. */
     assert(r1.second.buffer_uploads - r1.first.buffer_uploads == 2);
 
+    /* Warm app #1's 20px header-subtitle glyphs once before asserting steady-state zero uploads. */
+    press(alvidaa::Right);
+    assert(ui.render(nullptr));
     auto r2 = measure_counts("focus-move", [&]() {
-        press(alvidaa::Right);
+        press(alvidaa::Left);
         assert(ui.render(nullptr));
     });
     assert(r2.second.tex_uploads - r2.first.tex_uploads == 0);

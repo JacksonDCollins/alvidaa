@@ -69,5 +69,28 @@ int main(int argc,char** argv){assert(argc==3);int count=0;
  std::cout<<"16 Catalog reorder preserves visibility-edit identity passed\n";
  {Fixture f(argv[1],argv[2],++count,R"({"alvidaa_groups":[{"name":"Group","apps":["b"]}]})");f.groups();f.detail();f.members();f.key(Down);assert(f.ui->catalog(R"({"apps":[{"id":"a","name":"Alpha"},{"id":"c","name":"Gamma"}],"inputs":[]})"));f.key(Select);assert(f.savedGroups()[0].get("apps").get<A>().empty());}
  std::cout<<"17 Removed app retains focus in the saved-membership rows passed\n";
+ {std::string init=R"({"alvidaa_groups":[{"name":"Stream","apps":[)";std::string cat=R"({"apps":[)";
+  for(int i=0;i<10;++i){if(i){init+=",";cat+=",";}init+="\"g"+std::to_string(i)+"\"";cat+="{\"id\":\"g"+std::to_string(i)+"\",\"name\":\"G"+std::to_string(i)+"\"}";}
+  init+=R"(]}]})";
+  for(int i=0;i<10;++i){cat+=",{\"id\":\"o"+std::to_string(i)+"\",\"name\":\"O"+std::to_string(i)+"\"}";}
+  cat+=R"(],"inputs":[{"id":"9","name":"HDMI"}]})";
+  Fixture f(argv[1],argv[2],++count,init);assert(f.ui->catalog(cat));
+  f.key(Down);f.key(Select);assert(f.page()==2&&f.spoken=="G0");
+  f.key(Right,6);assert(f.spoken=="G6");f.key(Right);assert(f.spoken=="G7");f.key(Left);assert(f.spoken=="G6");
+  f.key(Down);assert(f.spoken=="G9");f.key(Right);assert(f.spoken=="G9");
+  f.key(Up);assert(f.spoken=="G2");
+  f.key(Down);assert(f.spoken=="G9");
+  f.key(Down);assert(f.spoken=="O2");
+  f.key(Right,4);assert(f.spoken=="O6");
+  f.key(Up);assert(f.spoken=="G9");
+  f.key(Down);assert(f.spoken=="O2");
+  f.key(Down);assert(f.spoken=="O9");
+  f.key(Down);assert(f.spoken=="O9");
+  f.key(Up);assert(f.spoken=="O2");
+  f.key(Up);assert(f.spoken=="G9");
+  f.key(Up);assert(f.spoken=="G2");
+  f.key(Up);assert(f.spoken=="G2");
+ }
+ std::cout<<"18 Multi-row group navigation within and across groups passed\n";
  std::cout<<count<<" native app configuration scenarios passed\n";
 }

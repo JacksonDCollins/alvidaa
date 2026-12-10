@@ -1429,6 +1429,7 @@ int run_supervisor(const CliOptions& opt) {
             }
             ProcIdentity cur = read_proc_identity(opt.guard.proc_root, ui_pid);
             if (!same_identity(cur, ui_id)) return "ui-identity";
+            if (route == "AirPlayBridge") return "";
             return ((route == "42") ? browser_apps.check_plex_profile() : browser_apps.check_browser_firmware())
                        ? "" : "firmware-pins";
         };
@@ -1750,7 +1751,8 @@ int run_supervisor(const CliOptions& opt) {
                                 native_drawing = false;
                             }
                         } else if ((stage == "focus-gained" || stage == "focus-lost" ||
-                                    stage.compare(0, 4, "str-") == 0) &&
+                                    stage.compare(0, 4, "str-") == 0 ||
+                                    stage.compare(0, 8, "airplay-") == 0) &&
                                    stage.size() <= 48 && ui_lifecycle_logs < kMaxUiLifecycleLogs) {
                             ++ui_lifecycle_logs;
                             picojson::object ev_out;

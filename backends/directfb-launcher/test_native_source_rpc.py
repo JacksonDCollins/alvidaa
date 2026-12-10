@@ -11,7 +11,8 @@ CASES = ['adapter-first', 'owner-first', *['fail-' + str(i) for i in range(1, 5)
          'serialization', 'revoke-inflight', 'callback-race', 'final-getter-owner-loss',
          *['admission-' + str(i) for i in range(5)], 'preadmission-shutdown',
          *['attempted-' + str(i) for i in range(1, 5)], 'duplicate-request',
-         'reentrancy', 'transaction-serialization', 'model-transport-transaction']
+         'reentrancy', 'transaction-serialization', 'model-transport-transaction',
+         'optional-hdr-policy']
 
 
 class NativeSourceRpc(unittest.TestCase):

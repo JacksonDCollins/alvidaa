@@ -184,3 +184,55 @@ int main(){
                         '-pthread', '-fsyntax-only', '-I' + directory, '-I' + str(HERE),
                         *defines, str(root / 'entry.cpp')], capture_output=True, text=True, timeout=30)
                     self.assertEqual(build.returncode, 0, build.stderr)
+
+    def test_airplay_route_and_payload(self):
+        compiler = shutil.which('c++')
+        if not compiler:
+            self.skipTest('C++ compiler required')
+        fixture = r'''
+#include "native_browser_profile.hpp"
+#include <cassert>
+#include <cstdio>
+using namespace native_browser;
+int main(){
+  assert(is_airplay_route("AirPlayBridge"));
+  assert(!is_airplay_route("42")&&!is_airplay_route("AirPlay"));
+  assert(!launch_app_id("AirPlayBridge")); // Tile/catalog paths stay separate.
+  int reason=0;
+  std::string p1=airplay_launch_payload("AirPlayApp","BRIDGE-123.45",77,reason);
+  assert(reason==4&&!p1.empty());
+  std::string p2=airplay_launch_payload("SwitchInput","BRIDGE-99.1",88,reason);
+  assert(reason==16&&!p2.empty());
+  assert(airplay_launch_payload("BadFrom","BRIDGE-1",77,reason).empty());
+  assert(airplay_launch_payload("AirPlayApp","",77,reason).empty());
+  assert(airplay_launch_payload("SwitchInput","",77,reason).empty());
+  assert(airplay_launch_payload("AirPlayApp","bad\"sid",77,reason).empty());
+  printf("%s\n%s\n",p1.c_str(),p2.c_str());
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            cpp = Path(directory) / 'airplay.cpp'
+            binary = Path(directory) / 'airplay'
+            cpp.write_text(fixture)
+            build = subprocess.run([compiler, '-std=c++11', '-Wall', '-Wextra', '-Werror', '-I', str(HERE),
+                                    str(cpp), '-o', str(binary)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=5)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            lines = run.stdout.splitlines()
+            self.assertEqual(len(lines), 2)
+            o1 = json.loads(lines[0])
+            self.assertEqual(o1['id'], 'AirPlayBridge')
+            self.assertEqual(o1['name'], 'AirPlayBridge')
+            self.assertEqual(o1['appType'], 'nativeType')
+            self.assertIsNone(o1['type'])
+            self.assertEqual(o1['reason'], 4)
+            self.assertEqual(o1['multiviewMsg'], {})
+            self.assertEqual(o1['reloadTV'], '1')
+            self.assertEqual(o1['starttime'], 77)
+            self.assertEqual(json.loads(o1['param']), {
+                'type': 'AirPlayMessage', 'source': 'launcher',
+                'cmd': 'start', 'from': 'AirPlayApp', 'sessionid': 'BRIDGE-123.45'})
+            o2 = json.loads(lines[1])
+            self.assertEqual(o2['reason'], 16)
+            self.assertEqual(json.loads(o2['param'])['from'], 'SwitchInput')

@@ -368,14 +368,28 @@ private:
         return cb_.now_ms ? cb_.now_ms() : 0;
     }
 
+    bool is_airplay_route(const std::string& r) const { return r == "AirPlayBridge"; }
+
+    bool source_matches(const std::string& cur_source) const {
+        if (is_airplay_route(route_)) {
+            return cur_source == "AirPlayBridge" || cur_source == "airplay";
+        }
+        return cur_source == source_name_;
+    }
+
     bool is_left_status(const std::string& app_status) const {
         return app_status == "stopped" ||
-               (catalog_app_.valid && catalog_app_.is_native && app_status == "paused");
+               (catalog_app_.valid && catalog_app_.is_native && app_status == "paused") ||
+               (is_airplay_route(route_) && app_status == "background");
     }
 
     // Native status is shared telemetry. Identity comes from the requested source and
     // session; browser routes additionally carry the app ID we submitted.
+    // AirPlayBridge only accepts AirPlay app IDs so unrelated daemons cannot mimic exit.
     bool status_compatible(const std::string& id) const {
+        if (is_airplay_route(route_)) {
+            return id == "AirPlayBridge" || id == "AirPlayApp";
+        }
         return (catalog_app_.valid && catalog_app_.is_native) || id == app_id_;
     }
 
@@ -384,8 +398,18 @@ private:
         return resting_source(cur_source, cur_session) && status_compatible(st_app_id) && is_left_status(st_status);
     }
 
+    bool home_left(const std::string& cur_source, const std::string& cur_session,
+                   const std::string& st_app_id, const std::string& st_status) const {
+        if (!current_.valid || !status_.valid || status_.revision <= active_revision_) return false;
+        if (current_.revision > active_revision_ && model_left(cur_source, cur_session, st_app_id, st_status)) {
+            return true;
+        }
+        return is_airplay_route(route_) && own_source(cur_source, cur_session) &&
+               status_compatible(st_app_id) && is_left_status(st_status);
+    }
+
     bool own_source(const std::string& cur_source, const std::string& cur_session) const {
-        return cur_source == source_name_ && cur_session == std::to_string(timestamp_);
+        return source_matches(cur_source) && cur_session == std::to_string(timestamp_);
     }
 
     bool resting_source(const std::string& cur_source, const std::string& cur_session) const {
@@ -403,6 +427,7 @@ private:
             return false;
         }
         if (current_.revision > active_revision_ && resting_source(cur_source, cur_session)) return true;
+        if (is_airplay_route(route_) && own_source(cur_source, cur_session)) return true;
         // A browser app that closed itself (window.close(), exitByUser) reports "stopped", but
         // without the stock home screen nothing moves the current source off our launch
         // (MTK9655, rtype-cpu). The source still being our own launch is then a rest state.
@@ -417,7 +442,12 @@ private:
     // moves the current source, and then the record is not foreign any more.
     bool foreign_status(const std::string& st_app_id, const std::string& st_status,
                         const std::string& cur_source, const std::string& cur_session) const {
-        return native_ && !(catalog_app_.valid && catalog_app_.is_native) && status_.valid && status_.has_value &&
+        if (!native_ || !status_.valid || !status_.has_value) return false;
+        if (is_airplay_route(route_)) {
+            return status_compatible(status_.app_id) && !status_compatible(st_app_id) &&
+                   (st_status == "stopped" || own_source(cur_source, cur_session));
+        }
+        return !(catalog_app_.valid && catalog_app_.is_native) &&
                status_.app_id == app_id_ && st_app_id != app_id_ &&
                (st_status == "stopped" || own_source(cur_source, cur_session));
     }
@@ -509,7 +539,8 @@ private:
         if (settle_armed_ && key == settle_key_) return;
         cancel_settle();
         bool holding = own_source(current_.source_name, current_.session_id);
-        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && status_.app_status == "started")) {
+        const bool airplay_running = is_airplay_route(route_) && status_.app_status == "resumed";
+        if (left_at_ == 0 && !(holding && status_compatible(status_.app_id) && (status_.app_status == "started" || airplay_running))) {
             left_at_ = now_ms();
         }
         if (state_left_current()) {
@@ -671,9 +702,10 @@ private:
         }
 
         if (action == "prepare") {
-            bool catalog_route = (browser_apps_ != nullptr) && detail != "42" &&
+            bool airplay_route = is_airplay_route(detail);
+            bool catalog_route = (browser_apps_ != nullptr) && detail != "42" && !airplay_route &&
                                  (is_decimal_digits(detail, 1, 16, false) || is_side_loaded_tile_id(detail));
-            if (!has_gen || gen == 0 || (detail != route_ && !catalog_route && detail != "42")) {
+            if (!has_gen || gen == 0 || (detail != route_ && !catalog_route && !airplay_route && detail != "42")) {
                 return fail();
             }
             if (generation_ != 0) {
@@ -686,15 +718,24 @@ private:
             }
             route_ = detail;
             app_id_ = detail;
-            if (catalog_route) {
-                catalog_app_ = browser_apps_->resolve(detail);
-            } else {
+            if (airplay_route) {
                 catalog_app_ = ResolvedApp();
-            }
-            if (catalog_app_.valid && catalog_app_.is_native) {
-                source_name_ = catalog_app_.source_name;
+                catalog_app_.valid = true;
+                catalog_app_.is_native = true;
+                catalog_app_.app_id = "AirPlayBridge";
+                catalog_app_.source_name = "AirPlayBridge";
+                source_name_ = "AirPlayBridge";
             } else {
-                source_name_ = "browser";
+                if (catalog_route) {
+                    catalog_app_ = browser_apps_->resolve(detail);
+                } else {
+                    catalog_app_ = ResolvedApp();
+                }
+                if (catalog_app_.valid && catalog_app_.is_native) {
+                    source_name_ = catalog_app_.source_name;
+                } else {
+                    source_name_ = "browser";
+                }
             }
             generation_ = gen;
             pending_ = "prepare";
@@ -722,7 +763,7 @@ private:
             }
             if (timestamp_ == 0 || (has_continuation_ && timestamp_ <= prev_ts)) return fail();
             pending_ = "submission";
-            if (!catalog_app_.valid) {
+            if (!catalog_app_.valid || is_airplay_route(route_)) {
                 send_model("launch", std::to_string(timestamp_));
                 return true;
             }
@@ -838,7 +879,7 @@ private:
         }
         if (native_ && exit_requested_ && !self_returning_ && kind == 0) {
             if (!current_.has_value) return fail();
-            bool still_app = (current_.source_name == source_name_ &&
+            bool still_app = (source_matches(current_.source_name) &&
                               current_.session_id == std::to_string(timestamp_));
             bool moved_none = (current_.source_name == "None" &&
                                current_.session_id == std::to_string(exit_timestamp_));
@@ -900,6 +941,8 @@ private:
                               // launcher and was seen as the last status app (rtype-cpu).
                               (st_id == "ai_manager" && st_st == "registered") ||
                               (st_id == "AirPlayDaemon" && st_st == "started") ||
+                              (st_id == "AirPlayBridge" && (st_st == "paused" || st_st == "background" || st_st == "stopped")) ||
+                              (st_id == "AirPlayApp" && (st_st == "paused" || st_st == "stopped")) ||
                               // MTK9655 light standby wake: background phoenix service writes started (rtype-cpu).
                               (st_id == "phoenix" && st_st == "started") ||
                               // P1015 boot Home: the shared status retains paused QDA while dmp is current.
@@ -908,7 +951,7 @@ private:
                               (st_st == "paused" && browser_apps_ != nullptr && is_native_family_status_id(st_id));
             }
             admitted_ = decoded_ok && policy && profile_provided && idle_apps_stopped &&
-                        cur_map["sourceName"] != source_name_ && idle_status &&
+                        (!source_matches(cur_map["sourceName"]) || is_airplay_route(route_)) && idle_status &&
                         (route_ == "42" || catalog_app_.valid) && qualified();
             if (admitted_) {
                 has_prepared_ = true;
@@ -928,7 +971,7 @@ private:
                 o["profileProvided"] = picojson::value(bool(profile_provided));
                 o["idleAppsStopped"] = picojson::value(idle_apps_stopped);
                 o["idleStatus"] = picojson::value(idle_status);
-                o["sourceFree"] = picojson::value(cur_map["sourceName"] != source_name_);
+                o["sourceFree"] = picojson::value(!source_matches(cur_map["sourceName"]) || is_airplay_route(route_));
                 o["catalogApp"] = picojson::value(route_ == "42" || catalog_app_.valid);
                 o["qualified"] = picojson::value(qualified());
                 o["sourceName"] = picojson::value(cur_map["sourceName"]);
@@ -988,9 +1031,7 @@ private:
                 return fail();
             }
             if (home) {
-                if (!idle_apps_stopped || !current_.valid || !status_.valid ||
-                    current_.revision <= active_revision_ || status_.revision <= active_revision_ ||
-                    !model_left(cur_source, cur_session, st_app_id, st_status)) {
+                if (!idle_apps_stopped || !home_left(cur_source, cur_session, st_app_id, st_status)) {
                     return fail();
                 }
             } else {
@@ -1014,16 +1055,15 @@ private:
         // activation / exit / app-message
         bool active = current_.valid && current_.has_value && status_.valid && status_.has_value &&
                       current_.revision > baseline_ && status_.revision > baseline_ &&
-                      cur_session == std::to_string(timestamp_) && cur_source == source_name_ &&
-                      status_compatible(st_app_id) && st_status == "started" &&
-                      current_.session_id == cur_session && current_.source_name == cur_source &&
+                      cur_session == std::to_string(timestamp_) && source_matches(cur_source) &&
+                      status_compatible(st_app_id) &&
+                      (st_status == "started" || (is_airplay_route(route_) && st_status == "resumed")) &&
+                      current_.session_id == cur_session && source_matches(current_.source_name) &&
                       status_compatible(status_.app_id) && status_.app_status == st_status;
 
         if (pending == "exit") {
             if (!active && allow_exit_ && native_ && profile_provided && idle_apps_stopped &&
-                qualified_active() && current_.valid && status_.valid &&
-                current_.revision > active_revision_ && status_.revision > active_revision_ &&
-                model_left(cur_source, cur_session, st_app_id, st_status)) {
+                qualified_active() && home_left(cur_source, cur_session, st_app_id, st_status)) {
                 self_returning_ = true;
                 pending_ = "self-return";
                 send_model("self-return-snapshot");

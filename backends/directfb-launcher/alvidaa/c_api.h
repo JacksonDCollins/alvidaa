@@ -38,6 +38,7 @@ int alvidaa_ui_app_trial(struct alvidaa_ui *,const char *id);
 int alvidaa_ui_close(struct alvidaa_ui *);
 int alvidaa_ui_suspend(struct alvidaa_ui *);
 void alvidaa_ui_resume(struct alvidaa_ui *);
+void alvidaa_ui_str_resume(struct alvidaa_ui *);
 // Resume after a refused app admission (graphics never released) with a short notice.
 void alvidaa_ui_app_refused(struct alvidaa_ui *);
 void alvidaa_ui_set_no_signal(struct alvidaa_ui *,int active,const char *input_id,const char *label,unsigned step);

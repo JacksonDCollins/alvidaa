@@ -156,10 +156,14 @@ private:
            !integer("kilby.sl2.i32.hotelmode.hotel.mode",s.hotel)||
            !integer("kilby.sl2.i32.basic.settings.eula.dpp.general",s.consent)||
            !integer("kilby.sl2.i32.basic.settings.eula.dpp.eula",s.eula)||
-           !integer("kilby.sl2.hdr.player.state",s.player)||
-           !integer("kilby.sl2.hdr.recorder.permanent.expand",s.permanent_shift)||
            !string("kilby.sl2.str.parental.lock.inputSource",s.parental_sources)||
            !string("kilby.sl2.str.hotelmode.source.lock",s.hotel_sources))return false;
+        const char* player_key="kilby.sl2.hdr.player.state";
+        s.player=0;
+        if(a.type(a.root,player_key)!=0&&!integer(player_key,s.player))return false;
+        const char* shift_key="kilby.sl2.hdr.recorder.permanent.expand";
+        s.permanent_shift=0;
+        if(a.type(a.root,shift_key)!=0&&!integer(shift_key,s.permanent_shift))return false;
         const char* release="kilby.sl2.vint.tvservice.askRelease";
         s.release_supported=a.type(a.root,release)!=0;
         if(s.release_supported&&!integer(release,s.release_request))return false;
