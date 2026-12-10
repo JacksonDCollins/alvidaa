@@ -634,6 +634,8 @@ void Shell::resume(uint64_t now,int64_t wall){p->active=true;p->held=0;p->lastAc
 void Shell::onStrResume(uint64_t now){
  if(p->hooks.navigationOnly||p->hooks.plexTrial||p->hooks.settingsTrial||p->hooks.journeyTrial||!p->active)return;
  p->now=now;p->lastActivity=now;p->idle=false;p->idleStep=0;p->nextCatalog=0;p->autoAt=0;p->autoBoot=false;p->dirty=true;
+ // The next native input poll is usually byte-identical across a wake; reload it anyway so a deferred switch arms.
+ p->nativeInputBytes.clear();
  if(p->resolveBootInput()&&p->sourceReady&&!p->snapshot){p->bootSwitchPending=false;p->armBootSwitch();}
  else p->bootSwitchPending=true;
 }

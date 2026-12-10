@@ -1013,6 +1013,27 @@ int main(int argc, char** argv) {
             ui.tick(now + 5000, wall + 78500);
             assert(ctx.switches == 4);
         }
+        // On the TV the input list comes from the once-a-second native poll, which is byte-identical
+        // across a wake when no device changed. The deferred auto-switch must still arm from it.
+        {
+            Shell ui(afd, sfd, hooks);
+            const char* native_inputs = R"([{"id":"HDMI1","name":"HDMI 1","connected":true},{"id":"HDMI2","name":"HDMI 2","connected":false}])";
+            now = 100000;
+            ui.resume(now, wall + 100000);
+            assert(ui.catalog(R"({"apps":[],"inputs":[]})"));
+            assert(ui.deviceInputs(native_inputs));
+            ui.tick(now + 3500, wall + 103500);
+            assert(ctx.switches == 5 && ctx.switched == "HDMI1");
+            now += 4000;
+            tap(ui, Home, now);
+            now += 5000;
+            ui.onStrResume(now);
+            assert(ui.deviceInputs(native_inputs));
+            ui.tick(now + 3499, wall + 112499);
+            assert(ctx.switches == 5);
+            ui.tick(now + 3500, wall + 112500);
+            assert(ctx.switches == 6 && ctx.switched == "HDMI1");
+        }
         close(afd); close(sfd);
     }
 
