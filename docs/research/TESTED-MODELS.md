@@ -61,6 +61,7 @@ builds.
 | 55U77SL (internal 55U73SEVS_26, serial type 55U7SE) | EU_B (RUS) | MTK9618 (mt5879; aarch64 kernel 5.4.302, armhf userland) | U09.60 | V0000.09.60B.Q0516 | ? | Chromium 111 "odin" (armv7l; UA PageReader/5.2.1) | working | achieved | [@Malifer1](https://github.com/Malifer1) |
 | VS1140FE2_0407 (Toshiba-Vestel, brand tve) | EU (tve) | Novatek NT72690 (aarch64 kernel, armhf userland) | U09.09 | V0000.09.09R.Q0107 | 2140 | Chromium (armv7l) | untested | achieved | [@jasimancas](https://github.com/jasimancas) |
 | 43Q60QUV (retail 43Q6QV) | BRA / AM | MediaTek MTK9603 (opkg arch mtk9603; device tree mt5896 / mt5873, armv7l) | U09.60 | V0000.09.60L.Q0623 (43Q60QUV) | ? (SSDP M-SEARCH gave no response) | Chromium 111.5563.5.1 "Odin" (armv7l, UA VIDAA/9.0) | working | achieved | [@lhenr1que](https://github.com/lhenr1que) |
+| 43E70QEVS (retail 43Q6Q) | IND / EM_C | MediaTek MTK9603 | U09.60 | V0000.09.60W.Q0612 (43E70QEVS) | 3290 | Chromium 111.5563.5.1 "Odin" (armv7l, UA VIDAA/9.0) | working | untested | [@SayanthD](https://github.com/SayanthD) |
 <!-- INVENTORY:END -->
 
 ## What each token means on each unit

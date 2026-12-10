@@ -15,16 +15,16 @@ This is specific to that model and firmware. Read the model guide first:
 | Path | Contents |
 |---|---|
 | [`scripts/build_dropbear_a7k.sh`](scripts/build_dropbear_a7k.sh) | Builds the key-only Dropbear (U7Q recipe, see findings §6) into `bin/`. |
-| [`scripts/pair.sh`](scripts/pair.sh) | Pair this machine with the TV through a `sidee` checkout; checks that sidee has its own client certificate and starts the PIN flow. |
-| [`scripts/install.sh`](scripts/install.sh) | Build the installer IPK, copy the artifacts into `web/pub/`, serve the page, optionally launch a tile, and wait for the TV to report back. |
-| [`scripts/trigger.sh`](scripts/trigger.sh) | Serve the re-arm page and optionally launch it; used after a reboot. |
-| [`scripts/make_installer.py`](scripts/make_installer.py) | Build the IPK from your two binaries and your public key. The `postinst` runs as root. |
-| [`scripts/launch_tile.py`](scripts/launch_tile.py) | Launch a tile over MQTT using the sidee session. The only step that needs a paired session. |
+| [`scripts/pair.sh`](scripts/pair.sh) | Thin wrapper for [`../common/scripts/pair.sh`](../common/scripts/pair.sh): pair this machine with the TV through a `sidee` checkout. |
+| [`scripts/install.sh`](scripts/install.sh) | Thin wrapper for [`../common/scripts/install.sh`](../common/scripts/install.sh): build the installer IPK, copy the artifacts into `web/pub/`, serve the page, optionally launch a tile, and wait for the TV to report back. |
+| [`scripts/trigger.sh`](scripts/trigger.sh) | Thin wrapper for [`../common/scripts/trigger.sh`](../common/scripts/trigger.sh): serve the re-arm page and optionally launch it; used after a reboot. |
+| [`scripts/make_installer.py`](scripts/make_installer.py) | Build the IPK from your two binaries, `sftp-server`/`sftp-srvr.sh`, and your public key. The `postinst` runs as root (adds the `/APPS/.re_sshd/sh` profile wrapper and `dropbear.log` stderr redirect compared to `u7q`). |
+| [`scripts/launch_tile.py`](scripts/launch_tile.py) | Thin wrapper for [`../common/scripts/launch_tile.py`](../common/scripts/launch_tile.py): launch a tile over MQTT using the sidee session. The only step that needs a paired session. |
 | [`scripts/pull_localization.sh`](scripts/pull_localization.sh) | Read-only pull of the five localization packages (code + bundle files for `--src`/`--tgt`, default `eng`/`cze`) over the root SSH lane, into `/tmp/ur9s-loc` (pass `--out` for a persistent location). |
 | [`scripts/build_localization.py`](scripts/build_localization.py) | Build the localization string tables (per-package markdown + index README + `strings.json`) from a pulled tree, into an output dir you choose (e.g. `/tmp/ur9s-loc/tables`); `--src`/`--tgt` select the language pair (default `eng`/`cze`). |
 | [`web/install.html`](web/install.html) | TV-side installer page: start `fetcher`, write `sw2.js` and the IPK, trigger the install, read the log. |
 | [`web/trigger.html`](web/trigger.html) | TV-side re-arm page: send uninstall `83` then install `82`. |
-| [`web/server.py`](web/server.py) | Plain HTTP server for the pages and `web/pub/`; stores TV POSTs under `web/captures/`. |
+| [`web/server.py`](web/server.py) | Thin wrapper for [`../common/web/server.py`](../common/web/server.py) configured with the `ur9s` route table (`/`, `/install.html`, `/trigger.html`); stores TV POSTs under `web/captures/`. |
 | [`faas/sw2.js`](faas/sw2.js) | FaaS module that connects to `/var/run/superwatch_socket` and sends length-prefixed commands. |
 | [`bin/`](bin/) | Build output for `dropbear-root` and `dropbearkey`. Ships only a README. |
 
@@ -142,6 +142,7 @@ the canonical evidence index.
 
 ## Related
 
+- Shared host scripts and HTTP server: [`../common/README.md`](../common/README.md)
 - OTA signing primitive and firmware format helpers: [`../fw/ota/sign/README.md`](../fw/ota/sign/README.md)
 - Secret/PII scanner used before publishing this tree: [`../sanitize/README.md`](../sanitize/README.md)
 - Tree overview and directory contract: [`../README.md`](../README.md)
