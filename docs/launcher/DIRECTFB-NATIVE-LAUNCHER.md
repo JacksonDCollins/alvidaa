@@ -119,7 +119,11 @@ Installs made before `/APPS/alvidaa/directfb` became the default live in
 location, every command except `install` keeps using it and says so. Running
 `install` moves it: the old install is uninstalled (stock UI and the original
 boot hook restored), the new one is installed with the same boot hook, and
-saved preferences and sideloaded apps are carried over. Lane 4 then starts from
+saved preferences and sideloaded apps are carried over. The move is refused,
+with nothing changed, if it would leave less than 65 MiB free on the new
+filesystem. An app that would leave
+less than 65 MiB free on the new filesystem stays where it was and is listed
+under `appsLeft`. Lane 4 then starts from
 the new location on the next power cycle. If the install step fails, the TV is
 left on stock and running `install` again picks up the saved preferences and
 apps.

@@ -46,6 +46,8 @@ DEFAULT_INSTALL_DIR = native_app_pkg.CANONICAL_DIRECTFB_DIR
 LEGACY_INSTALL_DIR = '/var/local/alvidaa/directfb'
 # Siblings of the install directory that app installs and the supervisor create entries in.
 SHARED_DIR_NAMES = ('apps', 'app-data', 'homebrew')
+# Free space a migration must leave on the target filesystem (the launcher's own /APPS floor).
+MIGRATION_FREE_RESERVE_KIB = 65 * 1024
 DEFAULT_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-candidate'
 LEGACY_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7'
 DEFAULT_SUPERVISOR_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-candidate'
@@ -862,6 +864,13 @@ class LocalRootBackend:
     def copy_tree(self, src: str, dst: str) -> None:
         shutil.copytree(self._host_path(src, for_write=False), self._host_path(dst, for_write=True), symlinks=True)
 
+    def free_kib(self, path: str) -> int | None:
+        return shutil.disk_usage(self._host_path(path, for_write=False)).free // 1024
+
+    def tree_kib(self, path: str) -> int | None:
+        root = self._host_path(path, for_write=False)
+        return sum(f.lstat().st_size for f in root.rglob('*')) // 1024 + 1
+
     def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
         _ = (supervisor_tv_path, args)
         return {'skipped': True, 'reason': 'offline local-root backend'}
@@ -1195,6 +1204,19 @@ class SshBackend:
         dirs = ' '.join(shlex.quote(self.guard.assert_allowed(path)) for path in paths)
         self._run(remote_applet('rmdir') + f'for d in {dirs}; do '
                   '[ -d "$d" ] && [ ! -L "$d" ] && tv_rmdir "$d" 2>/dev/null; done; true', check=False)
+
+    def _first_kib(self, applet: str, args: str, path: str, column: int) -> int | None:
+        r = self._run(remote_applet(applet) + f'tv_{applet} {args} {shlex.quote(self.guard.normalize_tv_path(path))}',
+                      check=False)
+        lines = r.stdout.decode('ascii', 'replace').strip().splitlines()
+        fields = lines[-1].split() if r.returncode == 0 and lines else []
+        return int(fields[column]) if len(fields) > column and fields[column].isdigit() else None
+
+    def free_kib(self, path: str) -> int | None:
+        return self._first_kib('df', '-k', path, 3)
+
+    def tree_kib(self, path: str) -> int | None:
+        return self._first_kib('du', '-sk', path, 0)
 
     def copy_tree(self, src: str, dst: str) -> None:
         """Copy one directory to a new place (possibly another filesystem); never onto an existing entry."""
@@ -1777,13 +1799,34 @@ def legacy_install_present(install_dir: str, backend) -> bool:
             and not backend.exists(f'{install_dir}/manifest.json'))
 
 
+def free_kib_at(path: str, backend) -> int | None:
+    """Free space on the filesystem that will hold `path` (which may not exist yet)."""
+    while path not in ('', '/'):
+        if backend.exists(path):
+            return backend.free_kib(path)
+        path = posixpath.dirname(path)
+    return None
+
+
+def require_migration_space(plan: dict, backend) -> None:
+    """Checked before the old install is touched: a move that cannot fit must change nothing."""
+    free = free_kib_at(plan['installDir'], backend)
+    need = plan['totalBytes'] // 1024 + 1
+    if free is None or free - need < MIGRATION_FREE_RESERVE_KIB:
+        shown = 'unknown' if free is None else f'{free // 1024} MiB'
+        raise SystemExit(
+            f'Not moving the install to {plan["installDir"]}: it needs {need // 1024 + 1} MiB and must leave '
+            f'{MIGRATION_FREE_RESERVE_KIB // 1024} MiB free, but only {shown} is free there. '
+            f'The existing install at {LEGACY_INSTALL_DIR} is unchanged and every other command keeps using it.')
+
+
 def adopt_legacy_leftovers(install_dir: str, backend, profile: dict) -> dict:
     """Bring saved preferences and sideloaded apps over from the old default location.
 
     Safe to repeat: an install that failed after the old one was removed picks them up on the next run.
     """
     legacy_base = posixpath.dirname(LEGACY_INSTALL_DIR)
-    out: dict = {'prefsRestored': False, 'appsMoved': []}
+    out: dict = {'prefsRestored': False, 'appsMoved': [], 'appsLeft': []}
     backup = f'{legacy_base}/directfb-prefs.backup.json'
     prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
     if backend.exists(backup) and not backend.exists(prefs_path):
@@ -1801,6 +1844,11 @@ def adopt_legacy_leftovers(install_dir: str, backend, profile: dict) -> dict:
         for name in backend.list_subdirs(old_apps):
             src, dst = f'{old_apps}/{name}', f'{new_apps}/{name}'
             if not NATIVE_APP_ID_RE.match(name) or not backend.exists(f'{src}/app.json') or backend.exists(dst):
+                continue
+            free, need = free_kib_at(new_apps, backend), backend.tree_kib(src)
+            if free is None or need is None or free - need < MIGRATION_FREE_RESERVE_KIB:
+                # Never fill the new filesystem: the app stays where it was and is reported.
+                out['appsLeft'].append(name)
                 continue
             backend.copy_tree(src, dst)
             backend.remove_tree(src)
@@ -2444,6 +2492,7 @@ def main(argv: list[str] | None = None) -> int:
             plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
                                       args.hook_script, args.ipk_path, guard, model_profile=profile)
             if migrating:
+                require_migration_space(plan, backend)
                 # The plan is already validated, so the old install is only removed once the new one can go on.
                 print(f'Moving the existing install from {LEGACY_INSTALL_DIR} to {install_dir}', file=sys.stderr)
                 do_uninstall(LEGACY_INSTALL_DIR, backend, keep_prefs=True, profile=profile,
@@ -2451,7 +2500,7 @@ def main(argv: list[str] | None = None) -> int:
             res = do_install(plan, backend, enable=not args.no_enable)
             if args.install_dir is None and install_dir == DEFAULT_INSTALL_DIR:
                 adopted = adopt_legacy_leftovers(install_dir, backend, profile)
-                if migrating or adopted['prefsRestored'] or adopted['appsMoved']:
+                if migrating or adopted['prefsRestored'] or adopted['appsMoved'] or adopted['appsLeft']:
                     res['migratedFrom'] = {'installDir': LEGACY_INSTALL_DIR, **adopted}
         elif args.action == 'upgrade':
             res = do_upgrade(

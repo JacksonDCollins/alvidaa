@@ -1050,8 +1050,16 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertEqual(run('list-apps')['appsDir'], '/var/local/alvidaa/apps')
         self.assertFalse((self.local_tv / 'APPS/alvidaa').exists())
 
+        # Too little room at the new place: refused before anything is touched.
+        with patch.object(self.mod.LocalRootBackend, 'free_kib', return_value=self.mod.MIGRATION_FREE_RESERVE_KIB), \
+                patch('sys.stdout', io.StringIO()), self.assertRaisesRegex(SystemExit, 'unchanged'):
+            self.mod.main(['install', '--bundle', str(bundle), '--local-root', str(self.local_tv)])
+        self.assertTrue(run('status')['filesIntact'])
+        self.assertFalse((self.local_tv / 'APPS/alvidaa').exists())
+
         res = run('install', '--bundle', str(bundle))
-        self.assertEqual(res['migratedFrom'], {'installDir': legacy, 'prefsRestored': True, 'appsMoved': ['demo']})
+        self.assertEqual(res['migratedFrom'],
+                         {'installDir': legacy, 'prefsRestored': True, 'appsMoved': ['demo'], 'appsLeft': []})
         self.assertEqual(res['manifest']['installDir'], '/APPS/alvidaa/directfb')
         self.assertEqual(res['manifest']['hook']['target'], '/APPS/installer.ipk')
         new_root = self.local_tv / 'APPS/alvidaa'
@@ -1065,6 +1073,16 @@ class InstallStandaloneTests(unittest.TestCase):
         st = run('status')
         self.assertEqual(st['installDir'], '/APPS/alvidaa/directfb')
         self.assertTrue(st['filesIntact'] and st['hookIntact'])
+
+        # An app that would eat into the free-space reserve stays where it was.
+        (old_root / 'apps/big').mkdir(parents=True)
+        (old_root / 'apps/big/app.json').write_text('{"schema":1,"id":"big"}\n', encoding='utf-8')
+        backend = self.mod.LocalRootBackend(self.local_tv, self.mod.NeverTouchGuard())
+        with patch.object(self.mod.LocalRootBackend, 'free_kib', return_value=self.mod.MIGRATION_FREE_RESERVE_KIB):
+            left = self.mod.adopt_legacy_leftovers('/APPS/alvidaa/directfb', backend, {})
+        self.assertEqual((left['appsMoved'], left['appsLeft']), ([], ['big']))
+        self.assertTrue((old_root / 'apps/big/app.json').is_file())
+        self.assertFalse((new_root / 'apps/big').exists())
 
         # Uninstall puts the hook back and leaves the app, but not the empty shared folders.
         run('uninstall')
