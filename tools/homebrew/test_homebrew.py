@@ -4,6 +4,7 @@
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -337,6 +338,66 @@ class HomebrewLifecycleTests(unittest.TestCase):
         self.assertTrue(un_purge["ok"])
         self.assertTrue(un_purge["data_purged"])
         self.assertFalse(self.target.exists("/APPS/alvidaa/app-data/starter"))
+
+    def test_native_app_uninstall_refuses_a_directory_without_app_json(self):
+        pkg = homebrew.find_package(self.catalog, "native-starter")
+        src = self.root / "starter-src"
+        (src / "bin").mkdir(parents=True)
+        (src / "bin/starter").write_bytes(ARM_ELF_STUB)
+        (src / "bin/starter").chmod(0o755)
+        (src / "app.json").write_text(json.dumps({
+            "schema": 1, "id": "starter", "name": "Starter", "exec": "bin/starter",
+        }), encoding="utf-8")
+        res = homebrew.install_package(self.target, self.catalog, pkg, self.guard, artifact=src)
+        self.assertTrue(res["ok"])
+        teardown = self.target.read_text(res["receipt"]["teardown_script"])
+        self.assertIn("/app.json ]", teardown)
+        self.assertIn("refusing to remove", teardown)
+
+        self.target.remove_file("/APPS/alvidaa/apps/starter/app.json")
+        with self.assertRaises(homebrew.SafetyRefusal):
+            homebrew.uninstall_package(self.target, self.catalog, "native-starter", self.guard)
+        self.assertTrue(self.target.exists("/APPS/alvidaa/apps/starter/bin/starter"))
+        with self.assertRaises(homebrew.SafetyRefusal):
+            self.target.remove_tree("/APPS/alvidaa/apps")
+
+    def test_shared_dirs_script_unlocks_and_relocks_an_immutable_base(self):
+        # Stub lsattr/chattr/mkdir: "immutable" is a marker file, and mkdir fails while it exists.
+        work = self.root / "lock"
+        stubs = work / "bin"
+        stubs.mkdir(parents=True)
+        lock = work / "locked"
+        base = work / "alvidaa"
+        base.mkdir()
+        for name, body in (
+            ("lsattr", 'if [ -f "$LOCK" ]; then echo "----i--------- $2"; else echo "-------------- $2"; fi'),
+            ("chattr", 'case "$1" in +i) : > "$LOCK";; -i) rm -f "$LOCK";; esac'),
+            ("mkdir", '[ -f "$LOCK" ] && exit 1; exec /bin/mkdir "$@"'),
+        ):
+            (stubs / name).write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+            (stubs / name).chmod(0o755)
+        env = {"PATH": f"{stubs}:/usr/bin:/bin", "LOCK": str(lock)}
+        dirs = [str(base / "apps"), str(base / "app-data"), str(base / "homebrew")]
+
+        def run(paths):
+            return subprocess.run(["sh", "-c", homebrew.shared_dirs_script(str(base), paths)],
+                                  env=env, capture_output=True, text=True)
+
+        lock.write_text("")
+        done = run(dirs)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(all(Path(d).is_dir() for d in dirs))
+        self.assertTrue(lock.exists(), "the immutable flag must be put back")
+
+        lock.unlink()
+        self.assertEqual(run(dirs + [str(base / "extra")]).returncode, 0)
+        self.assertTrue((base / "extra").is_dir())
+        self.assertFalse(lock.exists(), "an unlocked base must stay unlocked")
+
+        (base / "linked").symlink_to(base / "apps")
+        refused = run([str(base / "linked")])
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(lock.exists())
 
     def test_dry_run_install_does_not_write(self):
         rc = homebrew.main([

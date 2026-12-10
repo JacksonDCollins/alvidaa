@@ -112,6 +112,18 @@ python3 backends/directfb-launcher/tv-runner/install-standalone.py upgrade \
   --known-hosts ~/.ssh/known_hosts
 ```
 
+### Moving an older install to `/APPS/alvidaa`
+
+Installs made before `/APPS/alvidaa/directfb` became the default live in
+`/var/local/alvidaa/directfb`. While one is present and nothing is at the new
+location, every command except `install` keeps using it and says so. Running
+`install` moves it: the old install is uninstalled (stock UI and the original
+boot hook restored), the new one is installed with the same boot hook, and
+saved preferences and sideloaded apps are carried over. Lane 4 then starts from
+the new location on the next power cycle. If the install step fails, the TV is
+left on stock and running `install` again picks up the saved preferences and
+apps.
+
 ### Sideloading native ARMv7 apps (experimental, `lane4-dev`)
 
 Native ARMv7 binaries (or `#!` wrapper scripts) packaged with an `app.json`

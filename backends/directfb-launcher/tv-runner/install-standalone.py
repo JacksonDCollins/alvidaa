@@ -42,6 +42,10 @@ HOOK_FRAGMENT_SRC = HERE / 'alvidaa-directfb-hook.sh'
 
 DEFAULT_MODEL_PROFILE = 'mtk9602-hisenseui'
 DEFAULT_INSTALL_DIR = native_app_pkg.CANONICAL_DIRECTFB_DIR
+# Default before /APPS/alvidaa became the one layout for every TV.
+LEGACY_INSTALL_DIR = '/var/local/alvidaa/directfb'
+# Siblings of the install directory that app installs and the supervisor create entries in.
+SHARED_DIR_NAMES = ('apps', 'app-data', 'homebrew')
 DEFAULT_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-candidate'
 LEGACY_UI_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-gpu-armv7'
 DEFAULT_SUPERVISOR_DIR = ROOT / 'firmware/directfb-launcher/alvidaa-supervisor-candidate'
@@ -850,6 +854,14 @@ class LocalRootBackend:
         if hp.exists():
             shutil.rmtree(hp)
 
+    def remove_empty_dirs(self, paths: list[str]) -> None:
+        for path in paths:
+            with contextlib.suppress(OSError):
+                self._host_path(path, for_write=True).rmdir()
+
+    def copy_tree(self, src: str, dst: str) -> None:
+        shutil.copytree(self._host_path(src, for_write=False), self._host_path(dst, for_write=True), symlinks=True)
+
     def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
         _ = (supervisor_tv_path, args)
         return {'skipped': True, 'reason': 'offline local-root backend'}
@@ -1147,12 +1159,12 @@ class SshBackend:
         q_stage = shlex.quote(stage)
         q_backup = shlex.quote(backup)
         q_dst = shlex.quote(norm)
-        cmd = (
+        cmd = remote_applet('tar') + (
             f'set -e; umask 022; '
             f'parent={q_parent}; stage={q_stage}; backup={q_backup}; dst={q_dst}; '
             f'mkdir -p "$parent" && mkdir "$stage"; '
             f'trap \'rm -rf "$stage"\' EXIT; '
-            f'tar -C "$stage" -xf - && chown -R 0:0 "$stage" && chmod 755 "$stage"; '
+            f'tv_tar -C "$stage" -xf - && chown -R 0:0 "$stage" && chmod 755 "$stage"; '
             f'had_old=0; if [ -e "$dst" ]; then mv "$dst" "$backup"; had_old=1; fi; '
             f'if mv "$stage" "$dst"; then '
             f'  trap - EXIT; [ "$had_old" = 1 ] && rm -rf "$backup" || true; '
@@ -1178,6 +1190,27 @@ class SshBackend:
             remote_applet('stat') + f'[ ! -L {q} ] && [ -d {q} ] && '
             f'id=$(tv_stat -c "%d:%i" {q}) && [ "$id" = {shlex.quote(expected_identity)} ] || exit 1; ')
         self._run(verify + f'rm -rf {q}')
+
+    def remove_empty_dirs(self, paths: list[str]) -> None:
+        dirs = ' '.join(shlex.quote(self.guard.assert_allowed(path)) for path in paths)
+        self._run(remote_applet('rmdir') + f'for d in {dirs}; do '
+                  '[ -d "$d" ] && [ ! -L "$d" ] && tv_rmdir "$d" 2>/dev/null; done; true', check=False)
+
+    def copy_tree(self, src: str, dst: str) -> None:
+        """Copy one directory to a new place (possibly another filesystem); never onto an existing entry."""
+        norm = self.guard.assert_allowed(dst)
+        stage = f'{posixpath.dirname(norm)}/.alvidaa-move-{secrets.token_hex(8)}'
+        self._run(
+            remote_applet('tar') +
+            f'set -e; umask 022; src={shlex.quote(self.guard.normalize_tv_path(src))}; '
+            f'dst={shlex.quote(norm)}; stage={shlex.quote(stage)}; '
+            '[ -d "$src" ] && [ ! -L "$src" ] && [ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1; mkdir "$stage"; '
+            'trap \'rm -rf "$stage" "$stage.failed"\' EXIT; '
+            # sh has no pipefail: a failed read leaves a marker, so a short copy is never moved into place.
+            '(cd "$src" && tv_tar -cf - . || : > "$stage.failed") | tv_tar -C "$stage" -xf -; '
+            '[ ! -e "$stage.failed" ] || exit 1; '
+            'chown -R 0:0 "$stage"; chmod 755 "$stage"; mv "$stage" "$dst"; trap - EXIT',
+            timeout=180)
 
     def run_supervisor_cmd(self, supervisor_tv_path: str, args: list[str]) -> dict:
         norm = self.guard.normalize_tv_path(supervisor_tv_path)
@@ -1381,6 +1414,9 @@ def do_install(plan: dict, backend, enable: bool) -> dict:
         raise RuntimeError(f'Cannot clear the immutable flag on {anchor}; nothing installed')
     try:
         res = _install_files(plan, backend, enable, anchor, bool(was_immutable))
+        # Created now, while the folder is unlocked: once it is immutable nothing can add them.
+        for name in SHARED_DIR_NAMES:
+            backend.mkdir(f'{posixpath.dirname(install_dir)}/{name}', 0o755, '0:0')
     except BaseException:
         if was_immutable:
             backend.set_dir_immutable(anchor, True, supervisor_path=sup_path)
@@ -1719,6 +1755,8 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
             backend.write_bytes(prefs_backup, prefs, 0o600)
 
     backend.remove_tree(install_dir)
+    # Installed apps and their data stay; only empty leftovers go.
+    backend.remove_empty_dirs([f'{posixpath.dirname(install_dir)}/{name}' for name in SHARED_DIR_NAMES])
     protected = manifest.get('protectedDir') or {}
     if anchor and protected.get('path') == anchor and protected.get('wasImmutable'):
         backend.set_dir_immutable(anchor, True)  # It was immutable before we installed: put that back.
@@ -1730,6 +1768,45 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
         'prefsBackup': prefs_backup,
         'manualPowerCycleRequired': result.get('rebootRequired') is True,
     }
+
+
+def legacy_install_present(install_dir: str, backend) -> bool:
+    """An install at the old default location, with nothing at the new default yet."""
+    return (install_dir == DEFAULT_INSTALL_DIR
+            and backend.exists(f'{LEGACY_INSTALL_DIR}/manifest.json')
+            and not backend.exists(f'{install_dir}/manifest.json'))
+
+
+def adopt_legacy_leftovers(install_dir: str, backend, profile: dict) -> dict:
+    """Bring saved preferences and sideloaded apps over from the old default location.
+
+    Safe to repeat: an install that failed after the old one was removed picks them up on the next run.
+    """
+    legacy_base = posixpath.dirname(LEGACY_INSTALL_DIR)
+    out: dict = {'prefsRestored': False, 'appsMoved': []}
+    backup = f'{legacy_base}/directfb-prefs.backup.json'
+    prefs_path = f'{install_dir}/state/alvidaa-prefs.json'
+    if backend.exists(backup) and not backend.exists(prefs_path):
+        ui_uid = int(profile.get('uiUid', 311))
+        data = backend.read_bytes(backup)
+        backend.write_bytes(prefs_path, data, 0o600, owner=f'{ui_uid}:{ui_uid}')
+        if backend.read_bytes(prefs_path) != data:
+            raise RuntimeError(f'Preferences copy failed verification; backup kept at {backup}')
+        with contextlib.suppress(Exception):
+            backend.remove_file(backup)
+        out['prefsRestored'] = True
+    old_apps = f'{legacy_base}/apps'
+    new_apps = default_apps_dir(install_dir, profile)
+    if new_apps != old_apps:
+        for name in backend.list_subdirs(old_apps):
+            src, dst = f'{old_apps}/{name}', f'{new_apps}/{name}'
+            if not NATIVE_APP_ID_RE.match(name) or not backend.exists(f'{src}/app.json') or backend.exists(dst):
+                continue
+            backend.copy_tree(src, dst)
+            backend.remove_tree(src)
+            out['appsMoved'].append(name)
+        backend.remove_empty_dirs([f'{legacy_base}/{name}' for name in SHARED_DIR_NAMES])
+    return out
 
 
 def do_status(install_dir: str, backend) -> dict:
@@ -2320,6 +2397,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         backend = backend or make_backend(args, guard)
+        migrating = args.install_dir is None and legacy_install_present(install_dir, backend)
+        if migrating and args.action != 'install':
+            install_dir = LEGACY_INSTALL_DIR
+            print(f'Using the existing install at {LEGACY_INSTALL_DIR}. '
+                  f'Run `install` to move it to {DEFAULT_INSTALL_DIR}.', file=sys.stderr)
         if args.action == 'trial':
             trial_dir = args.trial_dir or default_trial_dir(profile)
             apps_dir = args.apps_dir or default_apps_dir(install_dir, profile)
@@ -2342,6 +2424,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 3
             return 0 if res['ok'] else 1
         if args.action == 'install':
+            if migrating and not args.hook_script and args.ipk_path in (None, 'auto'):
+                # Keep booting the same way: hook the target the old install used.
+                old_hook = json.loads(backend.read_bytes(f'{LEGACY_INSTALL_DIR}/manifest.json')).get('hook') or {}
+                if old_hook.get('type') in ('shell', 'ipk') and old_hook.get('target'):
+                    args.auto_hook = False
+                    args.hook_script = old_hook['target'] if old_hook['type'] == 'shell' else None
+                    args.ipk_path = old_hook['target'] if old_hook['type'] == 'ipk' else None
             if args.auto_hook or args.ipk_path == 'auto':
                 if args.hook_script or (args.ipk_path and args.ipk_path != 'auto'):
                     raise SystemExit('Do not combine --auto-hook with an explicit --hook-script or --ipk-path')
@@ -2354,7 +2443,16 @@ def main(argv: list[str] | None = None) -> int:
                     print('Auto-hook: no unhooked boot entry found on TV; staging without boot hook', file=sys.stderr)
             plan = build_install_plan(install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,
                                       args.hook_script, args.ipk_path, guard, model_profile=profile)
+            if migrating:
+                # The plan is already validated, so the old install is only removed once the new one can go on.
+                print(f'Moving the existing install from {LEGACY_INSTALL_DIR} to {install_dir}', file=sys.stderr)
+                do_uninstall(LEGACY_INSTALL_DIR, backend, keep_prefs=True, profile=profile,
+                             allow_reboot=args.allow_reboot)
             res = do_install(plan, backend, enable=not args.no_enable)
+            if args.install_dir is None and install_dir == DEFAULT_INSTALL_DIR:
+                adopted = adopt_legacy_leftovers(install_dir, backend, profile)
+                if migrating or adopted['prefsRestored'] or adopted['appsMoved']:
+                    res['migratedFrom'] = {'installDir': LEGACY_INSTALL_DIR, **adopted}
         elif args.action == 'upgrade':
             res = do_upgrade(
                 install_dir, args.ui_dir, args.supervisor_dir, args.assets_dir,

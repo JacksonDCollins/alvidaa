@@ -1016,6 +1016,62 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertTrue(st['hookIntact'])
         self.assertTrue(st['enabled'])
 
+    def test_install_migrates_an_existing_install_from_the_old_default_dir(self) -> None:
+        bundle = self.root / 'bundle.tar.gz'
+        self.mod.package_bundle(self.ui_dir, self.sup_dir, self.assets_dir, bundle)
+        ipk_postinst = (
+            b'#!/bin/sh\nif [ "$1" = "configure" ]; then\n'
+            b'  ' + self.mod.IPK_ANCHOR + b'dropbear -p 8008 &\nfi\n'
+        )
+        ipk_host = self.local_tv / 'APPS/installer.ipk'
+        ipk_host.parent.mkdir(parents=True, exist_ok=True)
+        ipk_host.write_bytes(make_synthetic_ipk(ipk_postinst))
+        original_ipk = ipk_host.read_bytes()
+        legacy = self.mod.LEGACY_INSTALL_DIR
+
+        def run(*argv):
+            out = io.StringIO()
+            with patch('sys.stdout', out), patch('sys.stderr', io.StringIO()):
+                rc = self.mod.main([*argv, '--local-root', str(self.local_tv)])
+            self.assertEqual(rc, 0, out.getvalue())
+            return json.loads(out.getvalue())
+
+        run('install', '--bundle', str(bundle), '--ipk-path', '/APPS/installer.ipk', '--install-dir', legacy)
+        old_root = self.local_tv / 'var/local/alvidaa'
+        (old_root / 'directfb/state/alvidaa-prefs.json').write_text('{"alvidaa_clock_12h":true}\n', encoding='utf-8')
+        (old_root / 'apps/demo/bin').mkdir(parents=True)
+        (old_root / 'apps/demo/app.json').write_text('{"schema":1,"id":"demo"}\n', encoding='utf-8')
+        (old_root / 'apps/demo/bin/demo').write_bytes(b'#!/bin/sh\n')
+
+        # Everything except `install` keeps working on the install that is really there.
+        st = run('status')
+        self.assertEqual(st['installDir'], legacy)
+        self.assertTrue(st['filesIntact'])
+        self.assertEqual(run('list-apps')['appsDir'], '/var/local/alvidaa/apps')
+        self.assertFalse((self.local_tv / 'APPS/alvidaa').exists())
+
+        res = run('install', '--bundle', str(bundle))
+        self.assertEqual(res['migratedFrom'], {'installDir': legacy, 'prefsRestored': True, 'appsMoved': ['demo']})
+        self.assertEqual(res['manifest']['installDir'], '/APPS/alvidaa/directfb')
+        self.assertEqual(res['manifest']['hook']['target'], '/APPS/installer.ipk')
+        new_root = self.local_tv / 'APPS/alvidaa'
+        self.assertEqual((new_root / 'directfb/state/alvidaa-prefs.json').read_text(encoding='utf-8'),
+                         '{"alvidaa_clock_12h":true}\n')
+        self.assertEqual((new_root / 'apps/demo/bin/demo').read_bytes(), b'#!/bin/sh\n')
+        self.assertTrue((new_root / 'app-data').is_dir() and (new_root / 'homebrew').is_dir())
+        for gone in ('directfb', 'apps', 'directfb-prefs.backup.json'):
+            self.assertFalse((old_root / gone).exists(), gone)
+
+        st = run('status')
+        self.assertEqual(st['installDir'], '/APPS/alvidaa/directfb')
+        self.assertTrue(st['filesIntact'] and st['hookIntact'])
+
+        # Uninstall puts the hook back and leaves the app, but not the empty shared folders.
+        run('uninstall')
+        self.assertEqual(ipk_host.read_bytes(), original_ipk)
+        self.assertTrue((new_root / 'apps/demo/app.json').is_file())
+        self.assertFalse((new_root / 'app-data').exists() or (new_root / 'homebrew').exists())
+
     def test_install_list_remove_native_app_dir_and_tarball(self) -> None:
         # Minimal valid 32-bit LE ARMv7 ELF header (EI_CLASS=1, EI_DATA=1, e_machine=40=0x28).
         arm_elf = b'\x7fELF\x01\x01\x01' + b'\x00' * 9 + b'\x02\x00\x28\x00' + b'\x00' * 32
@@ -1567,6 +1623,20 @@ fi
         self.assertTrue((apps_dir / 'hello/app.json').is_file())
         self.assertTrue((apps_dir / 'hello/run.sh').is_file())
         self.assertEqual(self.backend.list_subdirs(str(apps_dir)), ['hello'])
+
+        # Moving an app to another base copies it whole, never onto an existing entry, and
+        # empty shared folders can then be dropped without touching ones still in use.
+        moved = self.root / 'new/apps/hello'
+        moved.parent.mkdir(parents=True)
+        self.backend.copy_tree(str(apps_dir / 'hello'), str(moved))
+        self.assertEqual((moved / 'run.sh').read_bytes(), (apps_dir / 'hello/run.sh').read_bytes())
+        self.assertEqual([p.name for p in moved.parent.iterdir()], ['hello'])
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.backend.copy_tree(str(apps_dir / 'hello'), str(moved))
+        (self.root / 'new/empty').mkdir()
+        self.backend.remove_empty_dirs([str(self.root / 'new/empty'), str(moved.parent)])
+        self.assertFalse((self.root / 'new/empty').exists())
+        self.assertTrue(moved.is_dir())
 
     def test_native_app_icon_staging_and_validation(self):
         import struct

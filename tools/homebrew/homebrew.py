@@ -293,9 +293,59 @@ def render_teardown_script(pkg: dict, install_dir: str, receipt_path: str) -> st
         lines.append("fi")
         lines.append(f"rm -rf {shlex.quote(install_dir)}")
     elif pkg["kind"] == "native-app":
-        lines.append(f"rm -rf {shlex.quote(install_dir)}")
+        d = shlex.quote(install_dir)
+        lines.append(f'if [ -d {d} ] && [ ! -L {d} ] && [ -f {d}/app.json ] && [ ! -L {d}/app.json ]; then')
+        lines.append(f"  rm -rf {d}")
+        lines.append(f"elif [ -e {d} ] || [ -L {d} ]; then")
+        lines.append(f'  echo "refusing to remove {d}: not a native app directory" >&2; exit 1')
+        lines.append("fi")
     lines.append(f"rm -f {shlex.quote(receipt_path)}")
     return "\n".join(lines) + "\n"
+
+
+BUSYBOX_PATHS = ("/usr/local/bin/busybox", "/var/local/tvtools/busybox")
+# Never removed recursively, whatever a receipt says.
+BROAD_DELETE_REFUSED = frozenset({
+    "/", "/APPS", "/var", "/var/local", "/var/local/alvidaa",
+    native_app_pkg.CANONICAL_BASE_DIR, native_app_pkg.CANONICAL_DIRECTFB_DIR, native_app_pkg.CANONICAL_APPS_DIR,
+    native_app_pkg.CANONICAL_APP_DATA_DIR, native_app_pkg.CANONICAL_HOMEBREW_DIR,
+})
+
+
+def remote_applet(name: str) -> str:
+    """Shell function tv_<name>: the TV's own tool when present, else a BusyBox applet."""
+    fallbacks = " ".join(f'elif [ -x {b} ]; then {b} {name} "$@";' for b in BUSYBOX_PATHS)
+    return (
+        f'tv_{name}() {{ if command -v {name} >/dev/null 2>&1; then {name} "$@"; '
+        f"{fallbacks} else return 127; fi; }}; "
+    )
+
+
+def shared_dirs_script(anchor: str, dirs: list[str]) -> str:
+    """Create `dirs` directly inside `anchor`, which a Lane 4 install may have made immutable (chattr +i).
+
+    The lock is lifted only when it is really set and is put back before returning.
+    """
+    base = shlex.quote(anchor)
+    quoted = " ".join(shlex.quote(d) for d in dirs)
+    return (
+        remote_applet("lsattr") + remote_applet("chattr") +
+        f"umask 022; base={base}; sup=\"$base/directfb/bin/alvidaa-supervisor\"; "
+        f"mk() {{ for d in {quoted}; do "
+        '[ -d "$d" ] && [ ! -L "$d" ] && continue; '
+        '[ ! -e "$d" ] && [ ! -L "$d" ] && mkdir -p "$d" || return 1; done; }; '
+        'locked() { if f=$(tv_lsattr -d "$base" 2>/dev/null); then '
+        'case "${f%% *}" in *i*) return 0;; esac; return 1; fi; '
+        '[ -x "$sup" ] && "$sup" --dir-immutable "$base" 2>/dev/null | grep -q \'"immutable": *true\'; }; '
+        'setlock() { tv_chattr "$1" "$base" 2>/dev/null && return 0; '
+        '[ -x "$sup" ] && "$sup" --dir-immutable "$base" --set "$2" >/dev/null 2>&1; }; '
+        "mk 2>/dev/null && exit 0; "
+        'locked || { echo "cannot create directories in $base" >&2; exit 1; }; '
+        'setlock -i off || { echo "cannot unlock $base" >&2; exit 1; }; '
+        "mk; rc=$?; "
+        'setlock +i on || { echo "could not relock $base" >&2; rc=1; }; '
+        "exit $rc"
+    )
 
 
 class LocalTarget:
@@ -343,6 +393,16 @@ class LocalTarget:
         dst.mkdir(parents=True, exist_ok=True)
         os.chmod(dst, mode)
 
+    def ensure_shared_dirs(self, dirs: list[str]):
+        for d in dirs:
+            self._map(d).mkdir(parents=True, exist_ok=True)
+
+    def is_native_app_dir(self, tv_dir: str) -> bool:
+        clean = self.guard.assert_allowed(tv_dir)
+        host = self.root / clean.lstrip("/")
+        manifest = host / "app.json"
+        return host.is_dir() and not host.is_symlink() and manifest.is_file() and not manifest.is_symlink()
+
     def write_app_tree(self, tv_app_dir: str, files: list[dict]):
         clean_dir = self.guard.assert_allowed(tv_app_dir)
         dst = self._map(clean_dir)
@@ -384,6 +444,8 @@ class LocalTarget:
             mapped.unlink()
 
     def remove_tree(self, tv_dir: str):
+        if self.guard.assert_allowed(tv_dir) in BROAD_DELETE_REFUSED:
+            raise SafetyRefusal(f"Refusing broad recursive delete of {tv_dir!r}")
         mapped = self._map(tv_dir)
         if mapped.exists():
             shutil.rmtree(mapped)
@@ -472,14 +534,31 @@ class SshTarget:
     def ensure_dir(self, tv_path: str, mode: int = 0o755, owner: str | None = None):
         p = self.guard.assert_allowed(tv_path)
         octal = f"{mode:04o}"
-        parts = [f"mkdir -p {shlex.quote(p)}", f"chmod {octal} {shlex.quote(p)}"]
+        q = shlex.quote(p)
+        # chmod/chown follow links: never apply them to one.
+        parts = [f"mkdir -p {q}", f"[ -d {q} ]", f"[ ! -L {q} ]", f"chmod {octal} {q}"]
         if owner is not None:
             if not re.fullmatch(r"\d+:\d+", owner):
                 raise ValueError(f"Invalid numeric owner: {owner!r}")
-            parts.append(f"chown {owner} {shlex.quote(p)}")
+            parts.append(f"chown {owner} {q}")
         res = self._run(" && ".join(parts))
         if res.returncode != 0:
             raise RuntimeError(f"Remote ensure_dir failed for {p}: {res.stderr.decode(errors='replace')}")
+
+    def ensure_shared_dirs(self, dirs: list[str]):
+        clean = [self.guard.assert_allowed(d) for d in dirs]
+        for anchor in sorted({posixpath.dirname(d) for d in clean}):
+            group = [d for d in clean if posixpath.dirname(d) == anchor]
+            res = self._run(shared_dirs_script(anchor, group))
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Cannot prepare {', '.join(group)}: {res.stderr.decode(errors='replace').strip()}"
+                )
+
+    def is_native_app_dir(self, tv_dir: str) -> bool:
+        d = shlex.quote(self.guard.assert_allowed(tv_dir))
+        res = self._run(f"[ -d {d} ] && [ ! -L {d} ] && [ -f {d}/app.json ] && [ ! -L {d}/app.json ]")
+        return res.returncode == 0
 
     def write_app_tree(self, tv_app_dir: str, files: list[dict]):
         clean_dir = self.guard.assert_allowed(tv_app_dir)
@@ -489,12 +568,16 @@ class SshTarget:
         tmp_dir = self.guard.assert_allowed(posixpath.join(parent, f".{name}.tmp.{token}"))
         old_dir = self.guard.assert_allowed(posixpath.join(parent, f".{name}.old.{token}"))
         tar_bytes = native_app_pkg.build_app_tree_tar_bytes(files, guard=self.guard, tv_app_dir=clean_dir)
-        cmd = (
+        cmd = remote_applet("tar") + (
             f"set -e; "
             f"mkdir -p {shlex.quote(parent)}; "
+            # The apps directory and the app entry must be real directories, never links to somewhere else.
+            f"[ -d {shlex.quote(parent)} ] && [ ! -L {shlex.quote(parent)} ] || exit 1; "
+            f"if [ -L {shlex.quote(clean_dir)} ] || {{ [ -e {shlex.quote(clean_dir)} ] && [ ! -d {shlex.quote(clean_dir)} ]; }}; "
+            f"then echo 'target is not a plain directory' >&2; exit 1; fi; "
             f"rm -rf {shlex.quote(tmp_dir)} {shlex.quote(old_dir)}; "
-            f"mkdir -p {shlex.quote(tmp_dir)}; "
-            f"tar -xf - -C {shlex.quote(tmp_dir)}; "
+            f"mkdir {shlex.quote(tmp_dir)}; "
+            f"tv_tar -xf - -C {shlex.quote(tmp_dir)}; "
             f"chown -R 0:0 {shlex.quote(tmp_dir)} 2>/dev/null || true; "
             f"chmod 0755 {shlex.quote(tmp_dir)}; "
             f"if [ -e {shlex.quote(clean_dir)} ]; then mv {shlex.quote(clean_dir)} {shlex.quote(old_dir)}; fi; "
@@ -529,7 +612,7 @@ class SshTarget:
 
     def remove_tree(self, tv_dir: str):
         p = self.guard.assert_allowed(tv_dir)
-        if p in ("/", "/APPS", "/var", "/var/local"):
+        if p in BROAD_DELETE_REFUSED:
             raise SafetyRefusal(f"Refusing broad recursive delete of {p!r}")
         self._run(f"rm -rf {shlex.quote(p)}")
 
@@ -667,6 +750,12 @@ def install_package(
     )
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # A Lane 4 install locks the shared base folder; these are created (and the lock restored) up front.
+    shared = [plan["base_dir"]]
+    if pkg["kind"] == "native-app":
+        shared += [plan["apps_dir"], posixpath.dirname(plan["app_data_dir"])]
+    target.ensure_shared_dirs(shared)
 
     if pkg["kind"] == "tile":
         appinfo_path = plan["appinfo_path"]
@@ -874,7 +963,12 @@ def uninstall_package(
                 raise RuntimeError(f"Tile {pkg_id!r} still present after uninstall")
     elif receipt.get("kind") == "native-app":
         install_dir = guard.assert_allowed(receipt["install_dir"])
-        target.remove_tree(install_dir)
+        if target.exists(install_dir):
+            if not target.is_native_app_dir(install_dir):
+                raise SafetyRefusal(
+                    f"{install_dir} is not a native app directory (no app.json, or a link); nothing removed"
+                )
+            target.remove_tree(install_dir)
         teardown_script = receipt.get("teardown_script")
         if teardown_script:
             target.remove_file(guard.assert_allowed(teardown_script))
