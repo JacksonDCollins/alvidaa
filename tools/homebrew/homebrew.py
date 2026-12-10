@@ -18,20 +18,28 @@ import json
 import os
 import posixpath
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.homebrew import native_app_pkg  # noqa: E402
+
 CATALOG_PATH = HERE / "catalog.json"
 NEVER_TOUCH_PATH = REPO_ROOT / "tools" / "launcher-host" / "never-touch.json"
 
 VALID_CATEGORIES = {"utility", "media", "gaming", "ambilight", "daemon"}
-VALID_KINDS = {"tile", "binary", "daemon"}
+VALID_KINDS = {"tile", "binary", "daemon", "native-app"}
 VALID_EVIDENCE = {"verified", "community-reported", "experimental", "hypothesis", "untested"}
 VALID_ARCH = {"any", "armv7", "aarch64"}
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
@@ -133,6 +141,14 @@ def validate_catalog(catalog: dict, guard: NeverTouchGuard) -> list[str]:
         except SafetyRefusal as exc:
             errors.append(f"{key}: {exc}")
 
+    apps_dir = catalog.get("apps_dir", native_app_pkg.CANONICAL_APPS_DIR)
+    app_data_dir = catalog.get("app_data_dir", native_app_pkg.CANONICAL_APP_DATA_DIR)
+    for key, val in (("apps_dir", apps_dir), ("app_data_dir", app_data_dir)):
+        try:
+            guard.assert_allowed(val)
+        except SafetyRefusal as exc:
+            errors.append(f"{key}: {exc}")
+
     packages = catalog.get("packages")
     if not isinstance(packages, list) or not packages:
         errors.append("packages must be a non-empty list")
@@ -160,11 +176,39 @@ def validate_catalog(catalog: dict, guard: NeverTouchGuard) -> list[str]:
             errors.append(f"{pid}: invalid evidence {pkg.get('evidence')!r}")
         if pkg.get("arch") not in VALID_ARCH:
             errors.append(f"{pid}: invalid arch {pkg.get('arch')!r}")
+        tested_socs = pkg.get("testedSocs")
+        if tested_socs is not None:
+            if (
+                not isinstance(tested_socs, list)
+                or not tested_socs
+                or not all(isinstance(s, str) and bool(s.strip()) for s in tested_socs)
+            ):
+                errors.append(f"{pid}: testedSocs must be a non-empty list of SoC strings")
 
-        if pkg.get("kind") == "tile":
+        kind = pkg.get("kind")
+        if kind == "tile":
             url = pkg.get("default_url", "")
             if not isinstance(url, str) or not URL_RE.match(url):
                 errors.append(f"{pid}: invalid default_url {url!r}")
+        elif kind == "native-app":
+            app_id = pkg.get("app_id", pid)
+            if not isinstance(app_id, str) or not native_app_pkg.NATIVE_APP_ID_RE.fullmatch(app_id):
+                errors.append(f"{pid}: invalid app_id {app_id!r}")
+            rel_url = pkg.get("release_url")
+            pinned_sha = pkg.get("sha256")
+            if rel_url is not None:
+                if not isinstance(rel_url, str) or not URL_RE.match(rel_url):
+                    errors.append(f"{pid}: invalid release_url {rel_url!r}")
+                if not isinstance(pinned_sha, str) or not SHA256_RE.match(pinned_sha.lower()):
+                    errors.append(f"{pid}: release_url requires a pinned 64-hex sha256")
+            elif pinned_sha is not None and (not isinstance(pinned_sha, str) or not SHA256_RE.match(pinned_sha.lower())):
+                errors.append(f"{pid}: invalid sha256 {pinned_sha!r}")
+            if isinstance(apps_dir, str) and apps_dir.startswith("/") and isinstance(app_id, str):
+                try:
+                    guard.assert_allowed(posixpath.join(apps_dir, app_id))
+                    guard.assert_allowed(posixpath.join(app_data_dir, app_id))
+                except SafetyRefusal as exc:
+                    errors.append(f"{pid} (native-app): {exc}")
         else:
             bname = pkg.get("binary_name", "")
             if not isinstance(bname, str) or not SAFE_FILENAME_RE.match(bname):
@@ -192,6 +236,14 @@ def find_package(catalog: dict, pkg_id: str) -> dict:
 def resolve_base_dir(catalog: dict, selinux: bool, guard: NeverTouchGuard) -> str:
     base = catalog["selinux_base_dir"] if selinux else catalog["default_base_dir"]
     return guard.assert_allowed(base)
+
+
+def resolve_apps_dir(catalog: dict, guard: NeverTouchGuard) -> str:
+    return guard.assert_allowed(catalog.get("apps_dir") or native_app_pkg.CANONICAL_APPS_DIR)
+
+
+def resolve_app_data_dir(catalog: dict, guard: NeverTouchGuard) -> str:
+    return guard.assert_allowed(catalog.get("app_data_dir") or native_app_pkg.CANONICAL_APP_DATA_DIR)
 
 
 def build_tile_entry(pkg: dict, tile_url: str, icon_url: str) -> dict:
@@ -240,8 +292,60 @@ def render_teardown_script(pkg: dict, install_dir: str, receipt_path: str) -> st
         lines.append(f'  kill "$(cat {shlex.quote(pidfile)})" 2>/dev/null || true')
         lines.append("fi")
         lines.append(f"rm -rf {shlex.quote(install_dir)}")
+    elif pkg["kind"] == "native-app":
+        d = shlex.quote(install_dir)
+        lines.append(f'if [ -d {d} ] && [ ! -L {d} ] && [ -f {d}/app.json ] && [ ! -L {d}/app.json ]; then')
+        lines.append(f"  rm -rf {d}")
+        lines.append(f"elif [ -e {d} ] || [ -L {d} ]; then")
+        lines.append(f'  echo "refusing to remove {d}: not a native app directory" >&2; exit 1')
+        lines.append("fi")
     lines.append(f"rm -f {shlex.quote(receipt_path)}")
     return "\n".join(lines) + "\n"
+
+
+BUSYBOX_PATHS = ("/usr/local/bin/busybox", "/var/local/tvtools/busybox")
+# Never removed recursively, whatever a receipt says.
+BROAD_DELETE_REFUSED = frozenset({
+    "/", "/APPS", "/var", "/var/local", "/var/local/alvidaa",
+    native_app_pkg.CANONICAL_BASE_DIR, native_app_pkg.CANONICAL_DIRECTFB_DIR, native_app_pkg.CANONICAL_APPS_DIR,
+    native_app_pkg.CANONICAL_APP_DATA_DIR, native_app_pkg.CANONICAL_HOMEBREW_DIR,
+})
+
+
+def remote_applet(name: str) -> str:
+    """Shell function tv_<name>: the TV's own tool when present, else a BusyBox applet."""
+    fallbacks = " ".join(f'elif [ -x {b} ]; then {b} {name} "$@";' for b in BUSYBOX_PATHS)
+    return (
+        f'tv_{name}() {{ if command -v {name} >/dev/null 2>&1; then {name} "$@"; '
+        f"{fallbacks} else return 127; fi; }}; "
+    )
+
+
+def shared_dirs_script(anchor: str, dirs: list[str]) -> str:
+    """Create `dirs` directly inside `anchor`, which a Lane 4 install may have made immutable (chattr +i).
+
+    The lock is lifted only when it is really set and is put back before returning.
+    """
+    base = shlex.quote(anchor)
+    quoted = " ".join(shlex.quote(d) for d in dirs)
+    return (
+        remote_applet("lsattr") + remote_applet("chattr") +
+        f"umask 022; base={base}; sup=\"$base/directfb/bin/alvidaa-supervisor\"; "
+        f"mk() {{ for d in {quoted}; do "
+        '[ -d "$d" ] && [ ! -L "$d" ] && continue; '
+        '[ ! -e "$d" ] && [ ! -L "$d" ] && mkdir -p "$d" || return 1; done; }; '
+        'locked() { if f=$(tv_lsattr -d "$base" 2>/dev/null); then '
+        'case "${f%% *}" in *i*) return 0;; esac; return 1; fi; '
+        '[ -x "$sup" ] && "$sup" --dir-immutable "$base" 2>/dev/null | grep -q \'"immutable": *true\'; }; '
+        'setlock() { tv_chattr "$1" "$base" 2>/dev/null && return 0; '
+        '[ -x "$sup" ] && "$sup" --dir-immutable "$base" --set "$2" >/dev/null 2>&1; }; '
+        "mk 2>/dev/null && exit 0; "
+        'locked || { echo "cannot create directories in $base" >&2; exit 1; }; '
+        'setlock -i off || { echo "cannot unlock $base" >&2; exit 1; }; '
+        "mk; rc=$?; "
+        'setlock +i on || { echo "could not relock $base" >&2; rc=1; }; '
+        "exit $rc"
+    )
 
 
 class LocalTarget:
@@ -265,6 +369,9 @@ class LocalTarget:
     def read_text(self, tv_path: str) -> str:
         return self._map(tv_path).read_text(encoding="utf-8")
 
+    def read_bytes(self, tv_path: str) -> bytes:
+        return self._map(tv_path).read_bytes()
+
     def write_text(self, tv_path: str, content: str, mode: int = 0o644):
         dst = self._map(tv_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -281,6 +388,47 @@ class LocalTarget:
         os.chmod(tmp, mode)
         tmp.replace(dst)
 
+    def ensure_dir(self, tv_path: str, mode: int = 0o755, owner: str | None = None):
+        dst = self._map(tv_path)
+        dst.mkdir(parents=True, exist_ok=True)
+        os.chmod(dst, mode)
+
+    def ensure_shared_dirs(self, dirs: list[str]):
+        for d in dirs:
+            self._map(d).mkdir(parents=True, exist_ok=True)
+
+    def is_native_app_dir(self, tv_dir: str) -> bool:
+        clean = self.guard.assert_allowed(tv_dir)
+        host = self.root / clean.lstrip("/")
+        manifest = host / "app.json"
+        return host.is_dir() and not host.is_symlink() and manifest.is_file() and not manifest.is_symlink()
+
+    def write_app_tree(self, tv_app_dir: str, files: list[dict]):
+        clean_dir = self.guard.assert_allowed(tv_app_dir)
+        dst = self._map(clean_dir)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            for item in files:
+                rel = item["rel"]
+                self.guard.assert_allowed(posixpath.join(clean_dir, rel))
+                out = (tmp / rel).resolve()
+                if tmp.resolve() not in out.parents:
+                    raise SafetyRefusal(f"Relative path escaped staging dir: {rel!r}")
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(item["src"], out)
+                os.chmod(out, int(item["mode"]))
+            if dst.exists():
+                shutil.rmtree(dst)
+            tmp.rename(dst)
+        except Exception:
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            raise
+
     def sha256(self, tv_path: str) -> str:
         return sha256_file(self._map(tv_path))
 
@@ -296,6 +444,8 @@ class LocalTarget:
             mapped.unlink()
 
     def remove_tree(self, tv_dir: str):
+        if self.guard.assert_allowed(tv_dir) in BROAD_DELETE_REFUSED:
+            raise SafetyRefusal(f"Refusing broad recursive delete of {tv_dir!r}")
         mapped = self._map(tv_dir)
         if mapped.exists():
             shutil.rmtree(mapped)
@@ -327,12 +477,12 @@ class SshTarget:
             "PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; export PATH; " + remote_cmd,
         ]
 
-    def _run(self, remote_cmd: str, stdin_bytes: bytes | None = None) -> subprocess.CompletedProcess:
+    def _run(self, remote_cmd: str, stdin_bytes: bytes | None = None, timeout: int = 30) -> subprocess.CompletedProcess:
         res = subprocess.run(
             self._ssh_cmd(remote_cmd),
             input=stdin_bytes,
             capture_output=True,
-            timeout=30,
+            timeout=timeout,
         )
         return res
 
@@ -342,11 +492,14 @@ class SshTarget:
         return res.returncode == 0
 
     def read_text(self, tv_path: str) -> str:
+        return self.read_bytes(tv_path).decode("utf-8")
+
+    def read_bytes(self, tv_path: str) -> bytes:
         p = self.guard.assert_allowed(tv_path)
         res = self._run(f"cat {shlex.quote(p)}")
         if res.returncode != 0:
             raise FileNotFoundError(f"Remote read failed for {p}: {res.stderr.decode(errors='replace')}")
-        return res.stdout.decode("utf-8")
+        return res.stdout
 
     def write_text(self, tv_path: str, content: str, mode: int = 0o644):
         p = self.guard.assert_allowed(tv_path)
@@ -378,6 +531,68 @@ class SshTarget:
         if res.returncode != 0:
             raise RuntimeError(f"Remote copy failed for {p}: {res.stderr.decode(errors='replace')}")
 
+    def ensure_dir(self, tv_path: str, mode: int = 0o755, owner: str | None = None):
+        p = self.guard.assert_allowed(tv_path)
+        octal = f"{mode:04o}"
+        q = shlex.quote(p)
+        # chmod/chown follow links: never apply them to one.
+        parts = [f"mkdir -p {q}", f"[ -d {q} ]", f"[ ! -L {q} ]", f"chmod {octal} {q}"]
+        if owner is not None:
+            if not re.fullmatch(r"\d+:\d+", owner):
+                raise ValueError(f"Invalid numeric owner: {owner!r}")
+            parts.append(f"chown {owner} {q}")
+        res = self._run(" && ".join(parts))
+        if res.returncode != 0:
+            raise RuntimeError(f"Remote ensure_dir failed for {p}: {res.stderr.decode(errors='replace')}")
+
+    def ensure_shared_dirs(self, dirs: list[str]):
+        clean = [self.guard.assert_allowed(d) for d in dirs]
+        for anchor in sorted({posixpath.dirname(d) for d in clean}):
+            group = [d for d in clean if posixpath.dirname(d) == anchor]
+            res = self._run(shared_dirs_script(anchor, group))
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Cannot prepare {', '.join(group)}: {res.stderr.decode(errors='replace').strip()}"
+                )
+
+    def is_native_app_dir(self, tv_dir: str) -> bool:
+        d = shlex.quote(self.guard.assert_allowed(tv_dir))
+        res = self._run(f"[ -d {d} ] && [ ! -L {d} ] && [ -f {d}/app.json ] && [ ! -L {d}/app.json ]")
+        return res.returncode == 0
+
+    def write_app_tree(self, tv_app_dir: str, files: list[dict]):
+        clean_dir = self.guard.assert_allowed(tv_app_dir)
+        parent = posixpath.dirname(clean_dir)
+        name = posixpath.basename(clean_dir)
+        token = secrets.token_hex(6)
+        tmp_dir = self.guard.assert_allowed(posixpath.join(parent, f".{name}.tmp.{token}"))
+        old_dir = self.guard.assert_allowed(posixpath.join(parent, f".{name}.old.{token}"))
+        tar_bytes = native_app_pkg.build_app_tree_tar_bytes(files, guard=self.guard, tv_app_dir=clean_dir)
+        cmd = remote_applet("tar") + (
+            f"set -e; "
+            f"mkdir -p {shlex.quote(parent)}; "
+            # The apps directory and the app entry must be real directories, never links to somewhere else.
+            f"[ -d {shlex.quote(parent)} ] && [ ! -L {shlex.quote(parent)} ] || exit 1; "
+            f"if [ -L {shlex.quote(clean_dir)} ] || {{ [ -e {shlex.quote(clean_dir)} ] && [ ! -d {shlex.quote(clean_dir)} ]; }}; "
+            f"then echo 'target is not a plain directory' >&2; exit 1; fi; "
+            f"rm -rf {shlex.quote(tmp_dir)} {shlex.quote(old_dir)}; "
+            f"mkdir {shlex.quote(tmp_dir)}; "
+            f"tv_tar -xf - -C {shlex.quote(tmp_dir)}; "
+            f"chown -R 0:0 {shlex.quote(tmp_dir)} 2>/dev/null || true; "
+            f"chmod 0755 {shlex.quote(tmp_dir)}; "
+            f"if [ -e {shlex.quote(clean_dir)} ]; then mv {shlex.quote(clean_dir)} {shlex.quote(old_dir)}; fi; "
+            f"if mv {shlex.quote(tmp_dir)} {shlex.quote(clean_dir)}; then "
+            f"  rm -rf {shlex.quote(old_dir)}; "
+            f"else "
+            f"  if [ -e {shlex.quote(old_dir)} ]; then mv {shlex.quote(old_dir)} {shlex.quote(clean_dir)}; fi; "
+            f"  rm -rf {shlex.quote(tmp_dir)}; "
+            f"  exit 1; "
+            f"fi"
+        )
+        res = self._run(cmd, stdin_bytes=tar_bytes, timeout=180)
+        if res.returncode != 0:
+            raise RuntimeError(f"Remote write_app_tree failed for {clean_dir}: {res.stderr.decode(errors='replace')}")
+
     def sha256(self, tv_path: str) -> str:
         p = self.guard.assert_allowed(tv_path)
         # Dropbear/BusyBox TVs often lack sha256sum; stream back and hash host-side.
@@ -397,9 +612,42 @@ class SshTarget:
 
     def remove_tree(self, tv_dir: str):
         p = self.guard.assert_allowed(tv_dir)
-        if p in ("/", "/APPS", "/var", "/var/local"):
+        if p in BROAD_DELETE_REFUSED:
             raise SafetyRefusal(f"Refusing broad recursive delete of {p!r}")
         self._run(f"rm -rf {shlex.quote(p)}")
+
+
+def _download_verified_artifact(url: str, expected_sha256: str, dest_path: Path) -> str:
+    if not URL_RE.match(url):
+        raise ValueError(f"Invalid release URL: {url!r}")
+    want = expected_sha256.lower()
+    if not SHA256_RE.match(want):
+        raise ValueError(f"Invalid expected SHA-256 digest: {expected_sha256!r}")
+    h = hashlib.sha256()
+    total = 0
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "alvidaa-homebrew/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, dest_path.open("wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > native_app_pkg.MAX_NATIVE_APP_BYTES:
+                    raise SafetyRefusal(f"Downloaded artifact exceeds size limit ({native_app_pkg.MAX_NATIVE_APP_BYTES} bytes)")
+                h.update(chunk)
+                out.write(chunk)
+    except Exception:
+        if dest_path.exists():
+            dest_path.unlink()
+        raise
+    got = h.hexdigest()
+    if got != want:
+        if dest_path.exists():
+            dest_path.unlink()
+        raise SafetyRefusal(f"SHA-256 mismatch for {url}: expected {want}, got {got}")
+    return got
 
 
 def make_plan(
@@ -441,6 +689,28 @@ def make_plan(
                 "icon_url": icon_url,
             }
         )
+    elif pkg["kind"] == "native-app":
+        apps_dir = resolve_apps_dir(catalog, guard)
+        app_data_root = resolve_app_data_dir(catalog, guard)
+        app_id = pkg.get("app_id", pkg["id"])
+        install_dir = guard.assert_allowed(posixpath.join(apps_dir, app_id))
+        app_data_dir = guard.assert_allowed(posixpath.join(app_data_root, app_id))
+        teardown_script = guard.assert_allowed(posixpath.join(base_dir, "teardown", f"{pkg['id']}.sh"))
+        eff_sha = expected_sha256.lower() if expected_sha256 else (
+            pkg["sha256"].lower() if isinstance(pkg.get("sha256"), str) else None
+        )
+        plan.update(
+            {
+                "app_id": app_id,
+                "apps_dir": apps_dir,
+                "install_dir": install_dir,
+                "app_data_dir": app_data_dir,
+                "teardown_script": teardown_script,
+                "release_url": pkg.get("release_url"),
+                "artifact": str(artifact) if artifact else None,
+                "expected_sha256": eff_sha,
+            }
+        )
     else:
         install_dir = guard.assert_allowed(posixpath.join(base_dir, pkg["id"]))
         binary_dst = guard.assert_allowed(posixpath.join(install_dir, pkg["binary_name"]))
@@ -466,6 +736,8 @@ def install_package(
     url: str | None = None,
     artifact: Path | None = None,
     expected_sha256: str | None = None,
+    allow_any_arch: bool = False,
+    ui_uid: int = 311,
 ) -> dict:
     plan = make_plan(
         catalog,
@@ -478,6 +750,12 @@ def install_package(
     )
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # A Lane 4 install locks the shared base folder; these are created (and the lock restored) up front.
+    shared = [plan["base_dir"]]
+    if pkg["kind"] == "native-app":
+        shared += [plan["apps_dir"], posixpath.dirname(plan["app_data_dir"])]
+    target.ensure_shared_dirs(shared)
 
     if pkg["kind"] == "tile":
         appinfo_path = plan["appinfo_path"]
@@ -521,6 +799,93 @@ def install_package(
             "backup_path": backup_path,
             "tile_url": plan["tile_url"],
             "icon_url": plan["icon_url"],
+        }
+        target.write_text(plan["receipt_path"], json.dumps(receipt, indent=2) + "\n", mode=0o644)
+        return {"ok": True, "installed": pkg["id"], "receipt": receipt}
+
+    if pkg["kind"] == "native-app":
+        eff_sha = plan.get("expected_sha256")
+        archive_sha256: str | None = None
+        with tempfile.TemporaryDirectory(prefix="alvidaa-hb-native-") as td:
+            td_path = Path(td)
+            extract_dir = td_path / "pkg"
+            icon_work = td_path / "icon"
+
+            if artifact is not None:
+                if artifact.is_dir():
+                    pkg_dir = artifact
+                elif artifact.is_file():
+                    if not eff_sha or not SHA256_RE.match(eff_sha):
+                        raise ValueError(
+                            f"Package {pkg['id']!r} requires --sha256 <64-hex-digest> to pin the archive before install"
+                        )
+                    actual = sha256_file(artifact)
+                    if actual != eff_sha:
+                        raise SafetyRefusal(
+                            f"SHA-256 mismatch for {artifact}: expected {eff_sha}, got {actual}"
+                        )
+                    archive_sha256 = actual
+                    pkg_dir = native_app_pkg.extract_native_app_package(artifact, extract_dir)
+                else:
+                    raise ValueError(f"Native app artifact not found: {artifact}")
+            elif pkg.get("release_url"):
+                if not eff_sha or not SHA256_RE.match(eff_sha):
+                    raise ValueError(f"Package {pkg['id']!r} release_url requires a pinned 64-hex sha256")
+                dl_path = td_path / "package.tar.gz"
+                archive_sha256 = _download_verified_artifact(pkg["release_url"], eff_sha, dl_path)
+                pkg_dir = native_app_pkg.extract_native_app_package(dl_path, extract_dir)
+            else:
+                raise ValueError(
+                    f"Package {pkg['id']!r} (native-app) requires --artifact <dir-or-tar.gz> "
+                    f"(or a catalog release_url)"
+                )
+
+            summary, files = native_app_pkg.validate_native_app_dir(
+                pkg_dir,
+                allow_any_arch=allow_any_arch,
+                work_dir=icon_work,
+            )
+            if summary["id"] != plan["app_id"]:
+                raise ValueError(
+                    f"Package app.json id {summary['id']!r} does not match catalog app_id {plan['app_id']!r}"
+                )
+
+            target.write_app_tree(plan["install_dir"], files)
+            exec_tv_path = guard.assert_allowed(posixpath.join(plan["install_dir"], summary["exec"]))
+            remote_exec_sha = target.sha256(exec_tv_path)
+            if remote_exec_sha != summary["execSha256"]:
+                target.remove_tree(plan["install_dir"])
+                raise RuntimeError(
+                    f"Post-copy executable SHA-256 mismatch on target: "
+                    f"expected {summary['execSha256']}, got {remote_exec_sha}"
+                )
+
+            data_owner = "0:0" if summary["runAs"] == "root" else f"{ui_uid}:{ui_uid}"
+            target.ensure_dir(plan["app_data_dir"], mode=0o700, owner=data_owner)
+
+        teardown_body = render_teardown_script(pkg, plan["install_dir"], plan["receipt_path"])
+        target.write_text(plan["teardown_script"], teardown_body, mode=0o755)
+
+        receipt = {
+            "schema": 1,
+            "id": pkg["id"],
+            "app_id": summary["id"],
+            "tile_id": summary["tileId"],
+            "name": summary["name"],
+            "kind": "native-app",
+            "arch": pkg["arch"],
+            "version": pkg["version"],
+            "installed_at": now,
+            "install_dir": plan["install_dir"],
+            "app_data_dir": plan["app_data_dir"],
+            "exec_path": exec_tv_path,
+            "exec_sha256": summary["execSha256"],
+            "archive_sha256": archive_sha256,
+            "run_as": summary["runAs"],
+            "icon_staged": summary["iconStaged"],
+            "file_count": summary["fileCount"],
+            "total_bytes": summary["totalBytes"],
+            "teardown_script": plan["teardown_script"],
         }
         target.write_text(plan["receipt_path"], json.dumps(receipt, indent=2) + "\n", mode=0o644)
         return {"ok": True, "installed": pkg["id"], "receipt": receipt}
@@ -574,6 +939,7 @@ def uninstall_package(
     pkg_id: str,
     guard: NeverTouchGuard,
     selinux: bool = False,
+    purge_data: bool = False,
 ) -> dict:
     base_dir = resolve_base_dir(catalog, selinux, guard)
     receipt_path = guard.assert_allowed(posixpath.join(base_dir, "receipts", f"{pkg_id}.json"))
@@ -581,6 +947,7 @@ def uninstall_package(
         return {"ok": False, "error": f"{pkg_id!r} is not installed (no receipt at {receipt_path})"}
 
     receipt = json.loads(target.read_text(receipt_path))
+    data_purged = False
     if receipt.get("kind") == "tile":
         appinfo_path = guard.assert_allowed(receipt["appinfo_path"])
         if target.exists(appinfo_path):
@@ -594,12 +961,30 @@ def uninstall_package(
             still_there = [a for a in readback.get("AppInfo", []) if isinstance(a, dict) and a.get("Id") == pkg_id]
             if still_there:
                 raise RuntimeError(f"Tile {pkg_id!r} still present after uninstall")
+    elif receipt.get("kind") == "native-app":
+        install_dir = guard.assert_allowed(receipt["install_dir"])
+        if target.exists(install_dir):
+            if not target.is_native_app_dir(install_dir):
+                raise SafetyRefusal(
+                    f"{install_dir} is not a native app directory (no app.json, or a link); nothing removed"
+                )
+            target.remove_tree(install_dir)
+        teardown_script = receipt.get("teardown_script")
+        if teardown_script:
+            target.remove_file(guard.assert_allowed(teardown_script))
+        app_data_dir = receipt.get("app_data_dir")
+        if purge_data and app_data_dir:
+            target.remove_tree(guard.assert_allowed(app_data_dir))
+            data_purged = True
     else:
         install_dir = guard.assert_allowed(receipt["install_dir"])
         target.remove_tree(install_dir)
 
     target.remove_file(receipt_path)
-    return {"ok": True, "uninstalled": pkg_id}
+    out = {"ok": True, "uninstalled": pkg_id}
+    if receipt.get("kind") == "native-app":
+        out["data_purged"] = data_purged
+    return out
 
 
 def check_status(target, catalog: dict, guard: NeverTouchGuard, selinux: bool = False) -> dict:
@@ -630,6 +1015,24 @@ def check_status(target, catalog: dict, guard: NeverTouchGuard, selinux: bool = 
                 drift.append("missing from Appinfo.json")
             elif entry.get("URL") != receipt.get("tile_url"):
                 drift.append("tile URL changed in Appinfo.json")
+        elif receipt.get("kind") == "native-app":
+            install_dir = receipt.get("install_dir", "")
+            manifest_path = posixpath.join(install_dir, "app.json") if install_dir else ""
+            if not manifest_path or not target.exists(manifest_path):
+                drift.append("app.json missing")
+            else:
+                try:
+                    native_app_pkg.parse_app_manifest_bytes(
+                        target.read_bytes(manifest_path),
+                        expected_id=receipt.get("app_id"),
+                    )
+                except (ValueError, OSError):
+                    drift.append("app.json invalid")
+            epath = receipt.get("exec_path", "")
+            if not epath or not target.exists(epath):
+                drift.append("executable missing")
+            elif target.sha256(epath) != receipt.get("exec_sha256"):
+                drift.append("executable sha256 mismatch")
         else:
             bpath = receipt.get("binary_path", "")
             if not bpath or not target.exists(bpath):
@@ -683,15 +1086,16 @@ def main(argv: list[str] | None = None) -> int:
     p_plan.add_argument("--url")
     p_plan.add_argument("--artifact")
     p_plan.add_argument("--sha256")
-    p_plan.add_argument("--selinux", action="store_true")
+    p_plan.add_argument("--selinux", action="store_true", help="Compatibility flag (canonical base is already /APPS/alvidaa)")
     p_plan.add_argument("--json", action="store_true")
 
-    p_inst = sub.add_parser("install", help="Install a Homebrew tile, binary, or daemon")
+    p_inst = sub.add_parser("install", help="Install a Homebrew tile, native app, binary, or daemon")
     p_inst.add_argument("id")
     p_inst.add_argument("--url")
     p_inst.add_argument("--artifact")
     p_inst.add_argument("--sha256")
-    p_inst.add_argument("--selinux", action="store_true")
+    p_inst.add_argument("--allow-any-arch", action="store_true", help="Allow non-ARM native-app ELFs (host tests)")
+    p_inst.add_argument("--selinux", action="store_true", help="Compatibility flag (canonical base is already /APPS/alvidaa)")
     p_inst.add_argument("--execute", action="store_true", help="Actually write changes (default is dry-run)")
     p_inst.add_argument("--local-root", help="Stage into a local directory instead of SSH")
     p_inst.add_argument("--host", help="TV IP address for root SSH")
@@ -699,7 +1103,7 @@ def main(argv: list[str] | None = None) -> int:
     p_inst.add_argument("--key", help="SSH private key path")
 
     p_stat = sub.add_parser("status", help="Inspect installed Homebrew packages and drift")
-    p_stat.add_argument("--selinux", action="store_true")
+    p_stat.add_argument("--selinux", action="store_true", help="Compatibility flag (canonical base is already /APPS/alvidaa)")
     p_stat.add_argument("--local-root")
     p_stat.add_argument("--host")
     p_stat.add_argument("--port", type=int, default=2222)
@@ -708,7 +1112,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_un = sub.add_parser("uninstall", help="Reversibly remove an installed Homebrew package")
     p_un.add_argument("id")
-    p_un.add_argument("--selinux", action="store_true")
+    p_un.add_argument("--selinux", action="store_true", help="Compatibility flag (canonical base is already /APPS/alvidaa)")
+    p_un.add_argument("--purge-data", action="store_true", help="Also delete persistent app-data/<id> for native-app packages")
     p_un.add_argument("--execute", action="store_true")
     p_un.add_argument("--local-root")
     p_un.add_argument("--host")
@@ -738,7 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(pkgs, indent=2))
         else:
             for p in pkgs:
-                print(f"{p['id']:20s}  {p['kind']:6s}  {p['category']:9s}  [{p['evidence']}]  {p['name']}")
+                print(f"{p['id']:20s}  {p['kind']:10s}  {p['category']:9s}  [{p['evidence']}]  {p['name']}")
         return 0
 
     if args.cmd == "info":
@@ -748,6 +1153,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"{pkg['name']} ({pkg['id']} v{pkg['version']})")
             print(f"  kind: {pkg['kind']}  category: {pkg['category']}  arch: {pkg['arch']}  evidence: {pkg['evidence']}")
+            if pkg.get("testedSocs"):
+                print(f"  testedSocs: {', '.join(pkg['testedSocs'])}")
             print(f"  summary: {pkg['summary']}")
             print(f"  limitations: {pkg.get('limitations', 'none')}")
             print(f"  teardown: {pkg['teardown']}")
@@ -792,6 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
             url=args.url,
             artifact=artifact,
             expected_sha256=args.sha256,
+            allow_any_arch=args.allow_any_arch,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -804,10 +1212,17 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "uninstall":
         if not args.execute:
-            print(json.dumps({"dry_run": True, "action": "uninstall", "id": args.id}, indent=2))
+            print(json.dumps({"dry_run": True, "action": "uninstall", "id": args.id, "purge_data": args.purge_data}, indent=2))
             return 0
         target = make_target(args, guard)
-        res = uninstall_package(target, catalog, args.id, guard, selinux=args.selinux)
+        res = uninstall_package(
+            target,
+            catalog,
+            args.id,
+            guard,
+            selinux=args.selinux,
+            purge_data=args.purge_data,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 

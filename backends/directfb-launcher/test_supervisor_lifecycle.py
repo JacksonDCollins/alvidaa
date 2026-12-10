@@ -1499,13 +1499,16 @@ class SupervisorLifecycleTests(unittest.TestCase):
         apps_dir = env['dir'] / 'apps'
         apps_dir.mkdir(mode=0o755)
 
-        # 1) quick app: prints env, args, cwd, and exits 0.
+        # 1) quick app: prints env, args, cwd, writes into writable $HOME, and exits 0.
         quick = apps_dir / 'quick'
         quick.mkdir(mode=0o755)
         quick_bin = quick / 'run.sh'
         quick_bin.write_text(
             '#!/bin/sh\n'
             'echo "APP=$ALVIDAA_APP_ID FOO=$FOO ARG1=$1 PWD=$(pwd) LD=$LD_LIBRARY_PATH"\n'
+            'echo "HOME=$HOME XDG_CFG=$XDG_CONFIG_HOME XDG_DATA=$XDG_DATA_HOME XDG_CACHE=$XDG_CACHE_HOME APPDATA=$ALVIDAA_APP_DATA"\n'
+            'mkdir -p "$XDG_CONFIG_HOME/quick"\n'
+            'echo "saved=1" > "$XDG_CONFIG_HOME/quick/test.cfg"\n'
             'exit 0\n',
             encoding='utf-8',
         )
@@ -1567,11 +1570,18 @@ class SupervisorLifecycleTests(unittest.TestCase):
             self.assertTrue(ids['native_quick']['launchable'])
             self.assertEqual(ids['native_quick']['name'], 'Quick Test')
 
-            # Verify per-app stdout logs captured in runtime dir.
+            # Verify per-app stdout logs captured in runtime dir and writable app-data HOME.
+            expected_data = (env['dir'] / 'app-data' / 'quick').resolve()
             quick_log = (env['runtime'] / 'app-quick.log').read_text(encoding='utf-8')
             self.assertIn('APP=quick FOO=hello ARG1=--flag', quick_log)
             self.assertIn(f'PWD={quick.resolve()}', quick_log)
+            self.assertIn(f'HOME={expected_data}', quick_log)
+            self.assertIn(f'XDG_CFG={expected_data}/.config', quick_log)
+            self.assertIn(f'XDG_DATA={expected_data}/.local/share', quick_log)
+            self.assertIn(f'XDG_CACHE={expected_data}/.cache', quick_log)
+            self.assertIn(f'APPDATA={expected_data}', quick_log)
             self.assertIn('/vendor/lib/directfb', quick_log)
+            self.assertEqual((expected_data / '.config' / 'quick' / 'test.cfg').read_text(encoding='utf-8'), 'saved=1\n')
             sleeper_log = (env['runtime'] / 'app-sleeper.log').read_text(encoding='utf-8')
             self.assertIn('got-sigterm', sleeper_log)
 

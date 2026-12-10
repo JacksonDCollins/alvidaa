@@ -1410,7 +1410,8 @@ class NativeParityTests(unittest.TestCase):
             manifest = json.loads((out_dir / 'app.json').read_text(encoding='utf-8'))
             self.assertEqual(manifest['id'], 'starter')
             self.assertEqual(manifest['exec'], 'bin/starter')
-            self.assertTrue((out_dir / 'icon.svg').is_file())
+            self.assertEqual(manifest['icon'], 'icon.png')
+            self.assertTrue((out_dir / 'icon.png').is_file())
 
 
 if __name__ == '__main__':

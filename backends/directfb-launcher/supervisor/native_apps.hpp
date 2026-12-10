@@ -762,8 +762,94 @@ inline void gather_native_app_groups(std::vector<gid_t>& out) {
     }
 }
 
+inline std::string default_native_app_data_root(const std::string& apps_dir) {
+    if (apps_dir.empty()) return "";
+    std::string trimmed = apps_dir;
+    while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+    size_t slash = trimmed.rfind('/');
+    if (slash == std::string::npos || slash == 0) return "";
+    return trimmed.substr(0, slash) + "/app-data";
+}
+
+inline int ensure_owned_subdir_at(int parent_fd,
+                                  const char* name,
+                                  mode_t mode,
+                                  uid_t uid,
+                                  gid_t gid,
+                                  bool do_chown) {
+    if (mkdirat(parent_fd, name, mode) != 0 && errno != EEXIST) {
+        return -1;
+    }
+    int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    if (do_chown) {
+        if (fchown(fd, uid, gid) != 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    (void)fchmod(fd, mode);
+    return fd;
+}
+
+inline bool prepare_native_app_data_dir(const std::string& data_root,
+                                        const std::string& app_id,
+                                        uid_t trusted_uid,
+                                        bool enforce_ownership,
+                                        uid_t owner_uid,
+                                        gid_t owner_gid,
+                                        bool do_chown,
+                                        std::string& out_dir) {
+    out_dir.clear();
+    if (data_root.empty() || !is_valid_native_app_id(app_id)) return false;
+
+    std::string trimmed = data_root;
+    while (trimmed.size() > 1 && trimmed.back() == '/') trimmed.pop_back();
+    size_t slash = trimmed.rfind('/');
+    if (slash == std::string::npos || slash == 0) return false;
+    const std::string parent = trimmed.substr(0, slash);
+    const std::string leaf = trimmed.substr(slash + 1);
+    if (leaf.empty() || leaf == "." || leaf == "..") return false;
+
+    std::string real_parent;
+    std::string err;
+    if (!resolve_real_path_checked(parent, trusted_uid, enforce_ownership, real_parent, err)) {
+        return false;
+    }
+    int parent_fd = open(real_parent.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent_fd < 0) return false;
+    int root_fd = ensure_owned_subdir_at(parent_fd, leaf.c_str(), 0755, trusted_uid, 0, do_chown);
+    close(parent_fd);
+    if (root_fd < 0) return false;
+
+    int app_fd = ensure_owned_subdir_at(root_fd, app_id.c_str(), 0700, owner_uid, owner_gid, do_chown);
+    close(root_fd);
+    if (app_fd < 0) return false;
+
+    int cfg_fd = ensure_owned_subdir_at(app_fd, ".config", 0700, owner_uid, owner_gid, do_chown);
+    if (cfg_fd >= 0) close(cfg_fd);
+    int cache_fd = ensure_owned_subdir_at(app_fd, ".cache", 0700, owner_uid, owner_gid, do_chown);
+    if (cache_fd >= 0) close(cache_fd);
+    int local_fd = ensure_owned_subdir_at(app_fd, ".local", 0700, owner_uid, owner_gid, do_chown);
+    if (local_fd >= 0) {
+        int share_fd = ensure_owned_subdir_at(local_fd, "share", 0700, owner_uid, owner_gid, do_chown);
+        if (share_fd >= 0) close(share_fd);
+        close(local_fd);
+    }
+    close(app_fd);
+
+    out_dir = real_parent + "/" + leaf + "/" + app_id;
+    return true;
+}
+
 struct NativeAppRunnerConfig {
     std::string apps_dir;
+    std::string app_data_dir;
     std::string runtime_dir;
     uid_t ui_uid;
     gid_t ui_gid;
@@ -1201,10 +1287,32 @@ private:
             ld_path += cfg_.ld_library_path;
         }
 
+        const bool drop_privs = (m.run_as == "ui");
+        const bool is_root = (geteuid() == 0);
+        const bool enforce = cfg_.enforce_ownership;
+        const uid_t ui_uid = cfg_.ui_uid;
+        const gid_t ui_gid = cfg_.ui_gid;
+
+        std::string home_dir = m.app_dir;
+        const std::string data_root = cfg_.app_data_dir.empty()
+            ? default_native_app_data_root(cfg_.apps_dir)
+            : cfg_.app_data_dir;
+        std::string prepared_data;
+        if (!data_root.empty() &&
+            prepare_native_app_data_dir(data_root, m.id, cfg_.trusted_uid, enforce,
+                                        drop_privs ? ui_uid : 0,
+                                        drop_privs ? ui_gid : 0,
+                                        is_root, prepared_data)) {
+            home_dir = prepared_data;
+        }
+
         std::map<std::string, std::string> env_map;
         env_map["PATH"] = "/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin";
-        env_map["HOME"] = m.app_dir;
+        env_map["HOME"] = home_dir;
         env_map["PWD"] = m.app_dir;
+        env_map["XDG_CONFIG_HOME"] = home_dir + "/.config";
+        env_map["XDG_DATA_HOME"] = home_dir + "/.local/share";
+        env_map["XDG_CACHE_HOME"] = home_dir + "/.cache";
         if (!ld_path.empty()) env_map["LD_LIBRARY_PATH"] = ld_path;
         for (size_t i = 0; i < cfg_.extra_env.size(); ++i) {
             size_t eq = cfg_.extra_env[i].find('=');
@@ -1217,6 +1325,7 @@ private:
         }
         env_map["ALVIDAA_APP_ID"] = m.id;
         env_map["ALVIDAA_APP_DIR"] = m.app_dir;
+        env_map["ALVIDAA_APP_DATA"] = home_dir;
         if (!log_path.empty()) env_map["ALVIDAA_APP_LOG"] = log_path;
 
         std::vector<std::string> env_s;
@@ -1226,12 +1335,6 @@ private:
         std::vector<char*> env_p;
         for (size_t i = 0; i < env_s.size(); ++i) env_p.push_back(const_cast<char*>(env_s[i].c_str()));
         env_p.push_back(nullptr);
-
-        const bool drop_privs = (m.run_as == "ui");
-        const bool is_root = (geteuid() == 0);
-        const bool enforce = cfg_.enforce_ownership;
-        const uid_t ui_uid = cfg_.ui_uid;
-        const gid_t ui_gid = cfg_.ui_gid;
 
         const pid_t parent_pid = getpid();
         pid_t pid = fork();

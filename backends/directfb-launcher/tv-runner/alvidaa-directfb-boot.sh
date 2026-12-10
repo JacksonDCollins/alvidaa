@@ -7,7 +7,7 @@
 set -u
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd)
-ROOT=${ALVIDAA_DIRECTFB_ROOT:-${SCRIPT_DIR:-/var/local/alvidaa/directfb}}
+ROOT=${ALVIDAA_DIRECTFB_ROOT:-${SCRIPT_DIR:-/APPS/alvidaa/directfb}}
 PROC=${ALVIDAA_PROC_ROOT:-/proc}
 MAX_WAIT=${ALVIDAA_BOOT_WAIT_SEC:-90}
 MIN_UPTIME=${ALVIDAA_MIN_UPTIME_SEC:-15}
