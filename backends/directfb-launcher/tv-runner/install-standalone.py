@@ -2272,22 +2272,31 @@ def do_remove_app(app_id: str, apps_dir: str, backend, guard: NeverTouchGuard, *
     app_dir = guard.assert_allowed(posixpath.join(apps_dir, app_id))
     data_root = guard.assert_allowed(app_data_dir or default_app_data_dir(apps_dir))
     per_app_data = guard.assert_allowed(posixpath.join(data_root, app_id))
-    if not backend.exists(app_dir):
+    app_present = backend.exists(app_dir)
+    data_present = purge_data and backend.exists(per_app_data)
+    if not app_present and not data_present:
         raise SystemExit(f'Native app not installed: {app_dir}')
-    if not backend.is_real_dir(app_dir) or not backend.exists(posixpath.join(app_dir, 'app.json')):
-        raise SystemExit(f'Refusing to remove {app_dir}: not a real native app directory containing app.json')
-    backend.check_rollback_paths([app_dir])
-    backend.remove_tree(app_dir)
-    data_purged = False
-    if purge_data and backend.exists(per_app_data) and backend.is_real_dir(per_app_data):
-        backend.check_rollback_paths([per_app_data])
+    # Everything is checked before anything is removed.
+    if app_present:
+        if not backend.is_real_dir(app_dir) or not backend.exists(posixpath.join(app_dir, 'app.json')):
+            raise SystemExit(f'Refusing to remove {app_dir}: not a real native app directory containing app.json')
+        backend.check_rollback_paths([app_dir])
+    if data_present:
+        # The data folder belongs to the app's own user by design, so trust comes from its
+        # root-owned parent: only root can put an entry there, and it must be a real directory.
+        backend.check_rollback_paths([data_root])
+        if not backend.is_real_dir(per_app_data):
+            raise SystemExit(f'Refusing to purge {per_app_data}: not a real directory')
+    if app_present:
+        backend.remove_tree(app_dir)
+    if data_present:
         backend.remove_tree(per_app_data)
-        data_purged = True
+    data_purged = bool(data_present)
     backend.sync()
     return {
         'ok': True,
         'action': 'remove-app',
-        'removed': True,
+        'removed': bool(app_present),
         'id': app_id,
         'tileId': f'native_{app_id}',
         'appsDir': apps_dir,

@@ -1203,11 +1203,28 @@ class InstallStandaloneTests(unittest.TestCase):
         out_re = io.StringIO()
         with patch('sys.stdout', out_re):
             self.assertEqual(self.mod.main(['install-app', str(pkg_tgz), '--local-root', str(self.local_tv)]), 0)
+        # On a TV the data folder belongs to the app's user, so it can never pass the root-owned
+        # path check itself: purge must rely on its parent, and still work once the app is gone.
+        real_check = self.mod.LocalRootBackend.check_rollback_paths
+
+        def check(backend, paths, **kw):
+            if any(p.endswith('/app-data/demo') for p in paths):
+                raise RuntimeError('Untrusted rollback path; keep files and recover manually')
+            return real_check(backend, paths, **kw)
+
         out_purge = io.StringIO()
-        with patch('sys.stdout', out_purge):
+        with patch('sys.stdout', out_purge), patch.object(self.mod.LocalRootBackend, 'check_rollback_paths', check):
             rc_purge = self.mod.main(['remove-app', 'demo', '--purge-data', '--local-root', str(self.local_tv)])
         self.assertEqual(rc_purge, 0, out_purge.getvalue())
         self.assertTrue(json.loads(out_purge.getvalue())['dataPurged'])
+        self.assertFalse(app_data_dir.exists())
+
+        app_data_dir.mkdir(parents=True)
+        out_late = io.StringIO()
+        with patch('sys.stdout', out_late):
+            self.assertEqual(self.mod.main(['remove-app', 'demo', '--purge-data', '--local-root', str(self.local_tv)]), 0)
+        late = json.loads(out_late.getvalue())
+        self.assertEqual((late['removed'], late['dataPurged']), (False, True))
         self.assertFalse(app_data_dir.exists())
 
         with self.assertRaises(SystemExit):
