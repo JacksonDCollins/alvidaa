@@ -1461,7 +1461,11 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertIn('81:53:81;/APPS/installer.ipk;re.installer;', ph_patched)
         self.assertIn('require("worker_threads")', ph_patched)
         self.assertIn('new Worker(workerCode', ph_patched)
-        self.assertIn(self.mod.BOOT_CURTAIN_BEGIN, launcher_host.read_text(encoding='utf-8'))
+        launcher_patched = launcher_host.read_text(encoding='utf-8')
+        self.assertIn(self.mod.BOOT_CURTAIN_BEGIN, launcher_patched)
+        self.assertIn('"alvidaa"', launcher_patched)
+        self.assertIn('@keyframes alvidaa-splash-bar', launcher_patched)
+        self.assertIn('alvidaa-boot-splash-css', launcher_patched)
 
         # Verify valid JS syntax with node --check (including the embedded workerCode string).
         if shutil.which('node'):
@@ -1530,6 +1534,59 @@ class InstallStandaloneTests(unittest.TestCase):
         self.assertEqual(un['bootTweaksRestored'], ['launcher-boot-curtain'])
         self.assertEqual(launcher_host.read_bytes(), orig_launcher)
         self.assertEqual(hook_host.read_bytes(), orig_hook)
+
+    def test_boot_animation_maxtime_create_and_restore_lifecycle(self) -> None:
+        boot_anim = self.local_tv / 'usr/local/bin/boot_animation'
+        boot_anim.parent.mkdir(parents=True, exist_ok=True)
+        boot_anim.write_bytes(b'\x7fELF')
+        maxtime_conf = self.local_tv / 'var/local/debug_animation_maxtime.conf'
+        maxtime_conf.parent.mkdir(parents=True, exist_ok=True)
+
+        common = [
+            'python3', str(INSTALLER_PATH),
+            '--ui-dir', str(self.ui_dir),
+            '--supervisor-dir', str(self.sup_dir),
+            '--assets-dir', str(self.assets_dir),
+            '--local-root', str(self.local_tv),
+        ]
+
+        # 1) When debug_animation_maxtime.conf does not exist, install creates it with "0\n".
+        self.assertFalse(maxtime_conf.exists())
+        inst = json.loads(subprocess.run(common + ['install'], check=True, capture_output=True, text=True).stdout)
+        tweaks = {t['id']: t for t in inst['manifest']['bootTweaks']}
+        self.assertIn('boot-animation-maxtime', tweaks)
+        self.assertTrue(tweaks['boot-animation-maxtime']['created'])
+        self.assertIsNone(tweaks['boot-animation-maxtime']['backupPath'])
+        self.assertEqual(maxtime_conf.read_bytes(), b'0\n')
+
+        st = json.loads(subprocess.run(common + ['status'], check=True, capture_output=True, text=True).stdout)
+        self.assertTrue(st['bootTweaksIntact'])
+        self.assertIn('boot-animation-maxtime', st['bootTweaks'])
+
+        # External modification to the created file refuses uninstall safely.
+        maxtime_conf.write_bytes(b'9999\n')
+        refused = subprocess.run(common + ['uninstall'], capture_output=True, text=True)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('nothing was modified', refused.stderr)
+        self.assertEqual(maxtime_conf.read_bytes(), b'9999\n')
+        maxtime_conf.write_bytes(b'0\n')
+
+        # Clean uninstall deletes the created file.
+        un = json.loads(subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True).stdout)
+        self.assertIn('boot-animation-maxtime', un['bootTweaksRestored'])
+        self.assertFalse(maxtime_conf.exists())
+
+        # 2) When debug_animation_maxtime.conf already existed, install backs it up and uninstall restores it.
+        maxtime_conf.write_bytes(b'5000\n')
+        inst2 = json.loads(subprocess.run(common + ['install'], check=True, capture_output=True, text=True).stdout)
+        tweaks2 = {t['id']: t for t in inst2['manifest']['bootTweaks']}
+        self.assertFalse(tweaks2['boot-animation-maxtime'].get('created', False))
+        self.assertIsNotNone(tweaks2['boot-animation-maxtime']['backupPath'])
+        self.assertEqual(maxtime_conf.read_bytes(), b'0\n')
+
+        un2 = json.loads(subprocess.run(common + ['uninstall'], check=True, capture_output=True, text=True).stdout)
+        self.assertIn('boot-animation-maxtime', un2['bootTweaksRestored'])
+        self.assertEqual(maxtime_conf.read_bytes(), b'5000\n')
 
 
 class SshStagingTests(unittest.TestCase):

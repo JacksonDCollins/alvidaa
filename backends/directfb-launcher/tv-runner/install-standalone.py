@@ -70,6 +70,8 @@ LAUNCHER_APP_JS_CANDIDATES = (
 RE_SSHD_SERVICE_LIST = '/APPS/pkgs/tv.vidaa.jsservice.basic/CHA/services/serviceList.json'
 RE_SSHD_INDEX_JS = '/APPS/pkgs/tv.vidaa.jsservice.basic/CHA/services/re_sshd/index.js'
 PHOENIX_SERVER_JS = '/APPS/pkgs/tv.vidaa.jsservice.basic/CHA/phoenix.server.js'
+BOOT_ANIMATION_BIN = '/usr/local/bin/boot_animation'
+BOOT_ANIMATION_MAXTIME_CONF = '/var/local/debug_animation_maxtime.conf'
 COBALT_CACHE_DIRS = (
     '/var/local/hisenseUI/cobalt_home/.cache/cobalt/compiled_js',
     '/var/local/hisenseUI/cobalt_home/.cache/cobalt/uncompiled_js',
@@ -1191,6 +1193,29 @@ def render_boot_curtain_snippet(curtain_sec: int = DEFAULT_CURTAIN_SEC) -> str:
   var original = root._V_M_ && root._V_M_.launcher;
   if (typeof original !== "function") return;
   var wrapped = null;
+  var STYLE_ID = "alvidaa-boot-splash-css";
+  var SPLASH_CSS =
+    "@keyframes alvidaa-splash-in {{ from {{ opacity: 0; transform: translateY(10px) scale(0.985); }} to {{ opacity: 1; transform: translateY(0) scale(1); }} }} " +
+    "@keyframes alvidaa-splash-breathe {{ 0%, 100% {{ opacity: 0.78; }} 50% {{ opacity: 1; }} }} " +
+    "@keyframes alvidaa-splash-bar {{ 0% {{ transform: translateX(-96px); }} 100% {{ transform: translateX(228px); }} }}";
+  function mountStyle() {{
+    try {{
+      var doc = root.document;
+      if (!doc || doc.getElementById(STYLE_ID)) return;
+      var el = doc.createElement("style");
+      el.id = STYLE_ID;
+      el.type = "text/css";
+      el.appendChild(doc.createTextNode(SPLASH_CSS));
+      (doc.head || doc.documentElement || doc.body).appendChild(el);
+    }} catch (e) {{}}
+  }}
+  function unmountStyle() {{
+    try {{
+      var doc = root.document;
+      var el = doc && doc.getElementById(STYLE_ID);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    }} catch (e) {{}}
+  }}
   function getUptime() {{
     try {{
       var u = Number(root._V_SDK_.biz.system.getLinuxUpTime());
@@ -1213,14 +1238,17 @@ def render_boot_curtain_snippet(curtain_sec: int = DEFAULT_CURTAIN_SEC) -> str:
         data: function () {{ return {{ stockComp: null }}; }},
         mounted: function () {{
           var vm = this;
+          mountStyle();
           this._alvidaaTimer = setTimeout(function () {{
             Promise.resolve(stockFactory()).then(function (m) {{
+              unmountStyle();
               vm.stockComp = (m && m.default) ? m.default : m;
             }});
           }}, delayMs);
         }},
         beforeDestroy: function () {{
           if (this._alvidaaTimer) {{ clearTimeout(this._alvidaaTimer); this._alvidaaTimer = null; }}
+          unmountStyle();
         }},
         render: function (h) {{
           if (this.stockComp) return h(this.stockComp);
@@ -1228,9 +1256,52 @@ def render_boot_curtain_snippet(curtain_sec: int = DEFAULT_CURTAIN_SEC) -> str:
             style: {{
               position: "fixed", left: "0", top: "0",
               width: "1920px", height: "1080px",
-              backgroundColor: "#000000", zIndex: "99999"
+              backgroundColor: "#000000", zIndex: "99999",
+              display: "flex", flexDirection: "column",
+              alignItems: "center", justifyContent: "center"
             }}
-          }});
+          }}, [
+            h("div", {{
+              style: {{
+                display: "flex", flexDirection: "column",
+                alignItems: "center", justifyContent: "center",
+                animation: "alvidaa-splash-in 0.55s ease-out forwards"
+              }}
+            }}, [
+              h("div", {{
+                style: {{
+                  color: "#f4f6fa",
+                  fontFamily: "sans-serif",
+                  fontSize: "92px",
+                  fontWeight: "300",
+                  letterSpacing: "14px",
+                  paddingLeft: "14px",
+                  animation: "alvidaa-splash-breathe 2.8s ease-in-out infinite"
+                }}
+              }}, "alvidaa"),
+              h("div", {{
+                style: {{
+                  marginTop: "34px",
+                  width: "220px",
+                  height: "4px",
+                  borderRadius: "2px",
+                  backgroundColor: "rgba(255,255,255,0.12)",
+                  overflow: "hidden"
+                }}
+              }}, [
+                h("div", {{
+                  style: {{
+                    width: "88px",
+                    height: "4px",
+                    borderRadius: "2px",
+                    backgroundImage: "linear-gradient(90deg, #3b82f6, #60a5fa, #93c5fd)",
+                    boxShadow: "0 0 12px rgba(96,165,250,0.45)",
+                    animation: "alvidaa-splash-bar 1.45s ease-in-out infinite"
+                  }}
+                }})
+              ])
+            ])
+          ]);
         }}
       }});
     }};
@@ -1243,7 +1314,7 @@ def render_boot_curtain_snippet(curtain_sec: int = DEFAULT_CURTAIN_SEC) -> str:
 
 
 def transform_launcher_boot_curtain(raw: bytes, curtain_sec: int = DEFAULT_CURTAIN_SEC) -> bytes | None:
-    """Wrap stock hisenseUI /Launcher route with a solid black boot curtain while uptime < curtain_sec."""
+    """Wrap stock hisenseUI /Launcher route with an animated alvidaa boot splash while uptime < curtain_sec."""
     text = raw.decode('utf-8')
     snippet = render_boot_curtain_snippet(curtain_sec).strip()
     if BOOT_CURTAIN_BEGIN in text and BOOT_CURTAIN_END in text:
@@ -2009,24 +2080,45 @@ def protected_anchor(install_dir: str, backend) -> str | None:
 
 def _prepare_boot_tweaks(install_dir: str, backend, *, hook_type: str, hook_target: str | None,
                          curtain_sec: int = DEFAULT_CURTAIN_SEC) -> tuple[list[dict], list[tuple[dict, bytes]]]:
-    """Auto-detect and back up default fast-boot + boot-curtain tweaks for any root method."""
-    candidates: list[tuple[str, str, bytes | None, bool]] = []
+    """Auto-detect and back up default fast-boot + boot-curtain + boot-animation tweaks for any root method."""
+    # (tweak_id, target, patched_bytes_or_None, clear_cobalt_cache, allow_create)
+    candidates: list[tuple[str, str, bytes | None, bool, bool]] = []
 
     for launcher_js in LAUNCHER_APP_JS_CANDIDATES:
         if backend.exists(launcher_js):
             raw = backend.read_bytes(launcher_js)
             patched = transform_launcher_boot_curtain(raw, curtain_sec=curtain_sec)
-            candidates.append(('launcher-boot-curtain', launcher_js, patched, True))
+            candidates.append(('launcher-boot-curtain', launcher_js, patched, True, False))
             break
+
+    if backend.exists(BOOT_ANIMATION_BIN):
+        desired_maxtime = b'0\n'
+        if backend.exists(BOOT_ANIMATION_MAXTIME_CONF):
+            raw = backend.read_bytes(BOOT_ANIMATION_MAXTIME_CONF)
+            candidates.append((
+                'boot-animation-maxtime',
+                BOOT_ANIMATION_MAXTIME_CONF,
+                None if raw == desired_maxtime else desired_maxtime,
+                False,
+                False,
+            ))
+        else:
+            candidates.append((
+                'boot-animation-maxtime',
+                BOOT_ANIMATION_MAXTIME_CONF,
+                desired_maxtime,
+                False,
+                True,
+            ))
 
     if backend.exists(RE_SSHD_SERVICE_LIST):
         raw = backend.read_bytes(RE_SSHD_SERVICE_LIST)
-        candidates.append(('re-sshd-service-list', RE_SSHD_SERVICE_LIST, transform_service_list(raw), False))
+        candidates.append(('re-sshd-service-list', RE_SSHD_SERVICE_LIST, transform_service_list(raw), False, False))
 
     re_sshd_present = backend.exists(RE_SSHD_INDEX_JS)
     if re_sshd_present:
         raw = backend.read_bytes(RE_SSHD_INDEX_JS)
-        candidates.append(('re-sshd-index', RE_SSHD_INDEX_JS, transform_re_sshd_index(raw), False))
+        candidates.append(('re-sshd-index', RE_SSHD_INDEX_JS, transform_re_sshd_index(raw), False, False))
 
     ipk_for_early_arm = hook_target if (hook_type == 'ipk' and hook_target) else '/APPS/installer.ipk'
     if re_sshd_present and backend.exists(PHOENIX_SERVER_JS) and backend.exists(ipk_for_early_arm):
@@ -2036,31 +2128,45 @@ def _prepare_boot_tweaks(install_dir: str, backend, *, hook_type: str, hook_targ
             PHOENIX_SERVER_JS,
             transform_phoenix_early_arm(raw, ipk_path=ipk_for_early_arm),
             False,
+            False,
         ))
 
     records: list[dict] = []
     pending_writes: list[tuple[dict, bytes]] = []
-    for tweak_id, target, patched, clear_cache in candidates:
+    for tweak_id, target, patched, clear_cache, allow_create in candidates:
         if patched is None:
             continue
         backend.guard.assert_allowed(target)
         backend.check_rollback_paths([target], vendor_tree_file=target)
-        orig_bytes = backend.read_bytes(target)
-        backup_path = f'{install_dir}/backup/tweak-{tweak_id}.orig'
-        if not backend.exists(backup_path):
-            backend.write_bytes(backup_path, orig_bytes, 0o600)
-        if backend.read_bytes(backup_path) != orig_bytes:
-            raise RuntimeError(f'Boot tweak backup verification failed for {tweak_id}; target unchanged')
-        rec = {
-            'id': tweak_id,
-            'target': target,
-            'owner': backend.stat_owner(target),
-            'mode': backend.stat_mode(target) or 0o644,
-            'backupPath': backup_path,
-            'originalSha256': sha256_bytes(orig_bytes),
-            'patchedSha256': sha256_bytes(patched),
-            'clearCobaltCache': clear_cache,
-        }
+        if allow_create and not backend.exists(target):
+            rec = {
+                'id': tweak_id,
+                'target': target,
+                'owner': '0:0',
+                'mode': 0o644,
+                'created': True,
+                'backupPath': None,
+                'originalSha256': None,
+                'patchedSha256': sha256_bytes(patched),
+                'clearCobaltCache': clear_cache,
+            }
+        else:
+            orig_bytes = backend.read_bytes(target)
+            backup_path = f'{install_dir}/backup/tweak-{tweak_id}.orig'
+            if not backend.exists(backup_path):
+                backend.write_bytes(backup_path, orig_bytes, 0o600)
+            if backend.read_bytes(backup_path) != orig_bytes:
+                raise RuntimeError(f'Boot tweak backup verification failed for {tweak_id}; target unchanged')
+            rec = {
+                'id': tweak_id,
+                'target': target,
+                'owner': backend.stat_owner(target),
+                'mode': backend.stat_mode(target) or 0o644,
+                'backupPath': backup_path,
+                'originalSha256': sha256_bytes(orig_bytes),
+                'patchedSha256': sha256_bytes(patched),
+                'clearCobaltCache': clear_cache,
+            }
         records.append(rec)
         pending_writes.append((rec, patched))
     return records, pending_writes
@@ -2174,8 +2280,12 @@ def _install_files(plan: dict, backend, enable: bool, anchor: str | None, was_im
     clear_cobalt = False
     for rec, tweak_bytes in pending_tweaks:
         t_target = rec['target']
-        if sha256_bytes(backend.read_bytes(t_target)) != rec['originalSha256']:
-            raise RuntimeError(f'Boot tweak target changed during install: {t_target}')
+        if rec.get('created'):
+            if backend.exists(t_target):
+                raise RuntimeError(f'Boot tweak target appeared during install: {t_target}')
+        else:
+            if sha256_bytes(backend.read_bytes(t_target)) != rec['originalSha256']:
+                raise RuntimeError(f'Boot tweak target changed during install: {t_target}')
         backend.write_bytes(t_target, tweak_bytes, rec['mode'], owner=rec.get('owner'))
         backend.sync()
         if sha256_bytes(backend.read_bytes(t_target)) != rec['patchedSha256']:
@@ -2408,11 +2518,17 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
         if sha256_bytes(backend.read_bytes(hook['target'])) not in (hook['originalSha256'], hook['patchedSha256']):
             raise RuntimeError('Hook target changed by something else; nothing was modified. '
                                'Restore that change first, then retry uninstall')
-    tweak_restores: list[tuple[dict, bytes]] = []
+    tweak_restores: list[tuple[dict, bytes | None]] = []
     for tweak in (manifest.get('bootTweaks') or []):
         t_target = tweak['target']
-        t_bak = tweak['backupPath']
         backend.check_rollback_paths([t_target], vendor_tree_file=t_target)
+        if tweak.get('created'):
+            if backend.exists(t_target) and sha256_bytes(backend.read_bytes(t_target)) != tweak['patchedSha256']:
+                raise RuntimeError(f'Boot tweak target {t_target} changed by something else; nothing was modified. '
+                                   'Restore that change first, then retry uninstall')
+            tweak_restores.append((tweak, None))
+            continue
+        t_bak = tweak['backupPath']
         backend.check_rollback_paths([t_bak])
         t_orig = backend.read_bytes(t_bak)
         if sha256_bytes(t_orig) != tweak['originalSha256']:
@@ -2437,10 +2553,17 @@ def do_uninstall(install_dir: str, backend, keep_prefs: bool, profile: dict | No
     clear_cobalt = False
     for tweak, t_orig in tweak_restores:
         t_target = tweak['target']
-        backend.write_bytes(t_target, t_orig, int(tweak.get('mode') or 0o644), owner=tweak.get('owner'))
-        backend.sync()
-        if sha256_bytes(backend.read_bytes(t_target)) != tweak['originalSha256']:
-            raise RuntimeError(f'Restored boot tweak SHA-256 verification failed: {t_target}')
+        if tweak.get('created'):
+            backend.remove_file(t_target)
+            backend.sync()
+            if backend.exists(t_target):
+                raise RuntimeError(f'Created boot tweak removal failed: {t_target}')
+        else:
+            assert t_orig is not None
+            backend.write_bytes(t_target, t_orig, int(tweak.get('mode') or 0o644), owner=tweak.get('owner'))
+            backend.sync()
+            if sha256_bytes(backend.read_bytes(t_target)) != tweak['originalSha256']:
+                raise RuntimeError(f'Restored boot tweak SHA-256 verification failed: {t_target}')
         restored_tweaks.append(tweak['id'])
         clear_cobalt = clear_cobalt or bool(tweak.get('clearCobaltCache'))
     if clear_cobalt:
